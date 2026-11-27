@@ -217,6 +217,7 @@ impl DatagramTx {
         pkt.prepend_header(&aad)?;
         let tag_bytes: [u8; 16] = tag.into();
         pkt.append_tag(&tag_bytes)?;
+        pkt.clear_sensitive_after_in_place_encrypt();
         Ok(seq)
     }
 
@@ -573,7 +574,7 @@ mod tests {
         dg_tx.seal(E2E_DG_RENEW_OPCODE, &mut pkt1).unwrap();
         let (_seq1, op1) = dg_rx.open(&mut pkt1).unwrap();
         assert_eq!(op1, E2E_DG_RENEW_OPCODE);
-        assert!(pkt1.has_sensitive_range());
+        assert!(pkt1.is_sensitive());
         assert_eq!(&pkt1.payload()[8..], secret);
         pkt1.zeroize_payload();
         assert!(
@@ -585,7 +586,7 @@ mod tests {
         dg_tx.seal(E2E_DG_RENEW_OPCODE, &mut pkt2).unwrap();
         let (_seq2, op2) = dg_rx.open(&mut pkt2).unwrap();
         assert_eq!(op2, E2E_DG_RENEW_OPCODE);
-        assert!(pkt2.has_sensitive_range());
+        assert!(pkt2.is_sensitive());
         pkt2.reset();
         assert!(
             !pkt2.raw_backing_bytes().windows(secret.len()).any(|w| w == secret),
@@ -611,5 +612,162 @@ mod tests {
             record[2..3 + renew_body.len()].iter().all(|&b| b == 0),
             "StreamCipher::open_record must zeroize decrypted ST_RENEW plaintext in place on drop"
         );
+    }
+
+    #[test]
+    fn from_vec_seal_open_roundtrip_and_post_open_partial_eq() {
+        use crate::types::Cid;
+        use crate::wire::datagram::{prepend_dg_data_header, strip_dg_data_header};
+
+        let key = [0xA1u8; 32];
+        let mut tx = DatagramTx::new(&key);
+        let mut rx = DatagramRx::new(&key);
+        let cid = Cid::from_parts(2, 42).unwrap();
+        let plain = b"from-vec-roundtrip-payload";
+
+        let mut pkt = PacketBuf::from_vec(plain.to_vec());
+        tx.seal(0x01, &mut pkt).unwrap();
+        prepend_dg_data_header(&mut pkt, cid).unwrap();
+        assert_eq!(strip_dg_data_header(&mut pkt).unwrap(), cid);
+        let (seq, op) = rx.open(&mut pkt).unwrap();
+        assert_eq!((seq, op), (0, 0x01));
+        assert_eq!(pkt.payload(), plain);
+        // Post-open PacketBuf retains stripped header/tag residue, yet MUST equal fresh PacketBuf.
+        let fresh = PacketBuf::from_payload(plain);
+        assert_eq!(pkt, fresh);
+        assert_eq!(fresh, pkt);
+    }
+
+    #[test]
+    fn datagram_tx_seal_clears_sensitivity_wipes_out_of_payload_residue_and_preserves_on_errors() {
+        use crate::constants::{HEADROOM_BYTES, TAILROOM_BYTES};
+
+        let key = [0xC3u8; 32];
+        let mut tx = DatagramTx::new(&key);
+        let mut rx = DatagramRx::new(&key);
+
+        // 1. Marked sensitive payload -> seal -> is_sensitive() == false -> into_vec() succeeds
+        //    and matches wire ciphertext that opens cleanly via DatagramRx::open.
+        let token = b"bearer-token-super-secret-012345";
+        let mut pkt = PacketBuf::from_payload(token);
+        pkt.mark_payload_sensitive();
+        assert!(pkt.is_sensitive());
+        let seq0 = tx.seal(0x01, &mut pkt).unwrap();
+        assert_eq!(seq0, 0);
+        assert!(!pkt.is_sensitive());
+        let expected_wire = pkt.payload().to_vec();
+        let wire_vec = pkt.into_vec().unwrap();
+        assert_eq!(wire_vec, expected_wire);
+
+        let mut rx_pkt = PacketBuf::from_vec(wire_vec);
+        assert_eq!(rx.open(&mut rx_pkt).unwrap(), (0, 0x01));
+        assert_eq!(rx_pkt.payload(), token);
+
+        // 2. Truncated & stripped out-of-payload residual zeroization:
+        //    Strip 16 B (> 9 B opcode+aad) from front AND strip 24 B (> 16 B tag) from tail so
+        //    sensitive_range extends strictly before `head` and strictly after `tail` after seal.
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xB1u8; 16]); // left secret prefix
+        full.extend_from_slice(b"ACTIVE-SECRET!!"); // 15 B active payload
+        full.extend_from_slice(&[0xB2u8; 24]); // right secret suffix
+        let mut stripped = PacketBuf::from_payload(&full);
+        let s = HEADROOM_BYTES;
+        let e = HEADROOM_BYTES + full.len();
+        stripped.mark_payload_sensitive();
+        stripped.strip_header(16).unwrap();
+        stripped.strip_tail(24).unwrap();
+        assert_eq!(stripped.payload(), b"ACTIVE-SECRET!!");
+        assert!(stripped.is_sensitive());
+
+        tx.seal(0x01, &mut stripped).unwrap();
+        assert!(!stripped.is_sensitive());
+        // After seal: head = (HEADROOM_BYTES + 16) - 9 = HEADROOM_BYTES + 7;
+        //             tail = (HEADROOM_BYTES + 31) + 16 = HEADROOM_BYTES + 47;
+        //             e    = HEADROOM_BYTES + 55.
+        let head = stripped.headroom();
+        let tail = head + stripped.len();
+        assert!(s < head, "expected non-empty left sensitive residual");
+        assert!(tail < e, "expected non-empty right sensitive residual");
+        assert!(
+            stripped.raw_backing_bytes()[s..head].iter().all(|&b| b == 0),
+            "left out-of-payload sensitive residue MUST be zeroized by DatagramTx::seal"
+        );
+        assert!(
+            stripped.raw_backing_bytes()[tail..e].iter().all(|&b| b == 0),
+            "right out-of-payload sensitive residue MUST be zeroized by DatagramTx::seal"
+        );
+        let sealed_vec = stripped.into_vec().unwrap();
+        let mut reopened = PacketBuf::from_vec(sealed_vec);
+        assert_eq!(rx.open(&mut reopened).unwrap(), (1, 0x01));
+        assert_eq!(reopened.payload(), b"ACTIVE-SECRET!!");
+
+        // Also test truncate() right-tail residual zeroization.
+        let mut trunc_pkt = PacketBuf::from_payload(&[0xD4u8; 64]);
+        let ts = HEADROOM_BYTES;
+        let te = HEADROOM_BYTES + 64;
+        trunc_pkt.mark_payload_sensitive();
+        trunc_pkt.truncate(10).unwrap();
+        tx.seal(0x01, &mut trunc_pkt).unwrap();
+        assert!(!trunc_pkt.is_sensitive());
+        let t_head = trunc_pkt.headroom();
+        let t_tail = t_head + trunc_pkt.len();
+        assert!(t_head < ts, "prepended header precedes original sensitive start");
+        assert!(t_tail < te, "expected non-empty truncated right sensitive residual");
+        assert!(
+            trunc_pkt.raw_backing_bytes()[t_tail..te]
+                .iter()
+                .all(|&b| b == 0),
+            "truncated tail sensitive residue MUST be zeroized by DatagramTx::seal"
+        );
+
+        // 3. Failure-path sensitivity preservation proofs:
+        // (a) Insufficient headroom (< 9) -> Err(InvalidParameter), sensitivity preserved.
+        let mut low_head = PacketBuf::from_payload(b"secret-low-head");
+        low_head.mark_payload_sensitive();
+        low_head.prepend_header(&[0x11; HEADROOM_BYTES - 8]).unwrap();
+        assert_eq!(low_head.headroom(), 8);
+        assert_eq!(tx.seal(0x01, &mut low_head), Err(CoreError::InvalidParameter));
+        assert!(low_head.is_sensitive());
+        let low_head_clone = low_head.clone();
+        assert_eq!(low_head_clone.into_vec(), Err(CoreError::InvalidParameter));
+        low_head.reset();
+        assert!(!low_head.is_sensitive());
+        assert!(
+            !low_head
+                .raw_backing_bytes()
+                .windows(b"secret-low-head".len())
+                .any(|w| w == b"secret-low-head")
+        );
+
+        // (b) Insufficient tailroom (< 16) -> Err(InvalidParameter), sensitivity preserved.
+        let mut low_tail = PacketBuf::from_payload(b"secret-low-tail");
+        low_tail.mark_payload_sensitive();
+        low_tail.extend_tail(&[0x22; TAILROOM_BYTES - 15]).unwrap();
+        assert_eq!(low_tail.tailroom(), 15);
+        assert_eq!(tx.seal(0x01, &mut low_tail), Err(CoreError::InvalidParameter));
+        assert!(low_tail.is_sensitive());
+        let low_tail_clone = low_tail.clone();
+        assert_eq!(low_tail_clone.into_vec(), Err(CoreError::InvalidParameter));
+        low_tail.reset();
+        assert!(!low_tail.is_sensitive());
+        assert!(
+            !low_tail
+                .raw_backing_bytes()
+                .windows(b"secret-low-tail".len())
+                .any(|w| w == b"secret-low-tail")
+        );
+
+        // (c) Sequence exhaustion -> Err(Closed), sensitivity preserved.
+        let mut exhausted_tx = DatagramTx::new(&key);
+        exhausted_tx.set_seq_for_test(u64::MAX);
+        let mut seq_pkt = PacketBuf::from_payload(b"secret-seq-exhaust");
+        seq_pkt.mark_payload_sensitive();
+        assert_eq!(exhausted_tx.seal(0x01, &mut seq_pkt), Err(CoreError::Closed));
+        assert!(seq_pkt.is_sensitive());
+        let seq_pkt_clone = seq_pkt.clone();
+        assert_eq!(seq_pkt_clone.into_vec(), Err(CoreError::InvalidParameter));
+        seq_pkt.reset();
+        assert!(!seq_pkt.is_sensitive());
+        assert!(seq_pkt.raw_backing_bytes().iter().all(|&b| b == 0));
     }
 }

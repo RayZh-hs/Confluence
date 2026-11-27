@@ -12,8 +12,8 @@ use event_listener::{Event, EventListener};
 use crate::error::CoreError;
 use crate::runtime::sync::Watch;
 use crate::runtime::{Clock, MonotonicTime};
-use crate::seam::auth::{Lease, LeaseSnapshot, SessionAuth, SessionGuard, TrafficGate};
-use crate::types::PublicKey;
+use crate::seam::auth::{Lease, LeaseSnapshot, OwnedTarget, SessionAuth, SessionGuard, TrafficGate};
+use crate::types::{PublicationId, PublicKey, SessionId, TargetRef};
 
 /// Cache-line-aligned lock-free hot-path state shared between data plane and control plane.
 #[repr(align(64))]
@@ -24,15 +24,23 @@ struct HotLeaseState {
 
 struct SlowLeaseState {
     guards: Vec<Box<dyn SessionGuard>>,
+    lease_guards: Vec<Box<dyn SessionGuard>>,
     revoked_reason: Option<CoreError>,
+}
+
+struct VerifierContext {
+    session_id: SessionId,
+    publication_id: PublicationId,
+    target: OwnedTarget,
 }
 
 /// Active session/circuit lease handle with lock-free hot-path validity checks,
 /// atomically committed `TrafficGate` + `AuthExtensions` + TTL renewal snapshots,
-/// preserved RAII `SessionGuard`s, and live `SessionAuth` updates.
+/// preserved session-scoped `guards`, epoch-replaced `lease_guards`, and live `SessionAuth` updates.
 pub struct LeaseHandle {
     hot: HotLeaseState,
     peer: PublicKey,
+    verifier: Option<VerifierContext>,
     clock: Arc<dyn Clock>,
     snapshot_watch: Watch<Arc<LeaseSnapshot>>,
     state_event: Event,
@@ -65,6 +73,35 @@ impl LeaseHandle {
         max_ttl: Duration,
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, CoreError> {
+        Self::new_inner(peer, None, lease, max_ttl, clock)
+    }
+
+    /// Creates an active verifier `LeaseHandle` pinning immutable `SessionId`, `PublicationId`,
+    /// and Core-certified `TargetRef` for renewals and Seam 4 `SessionAuth`.
+    pub(crate) fn new_verifier(
+        peer: PublicKey,
+        session_id: SessionId,
+        publication_id: PublicationId,
+        target: TargetRef<'_>,
+        lease: Lease,
+        max_ttl: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, CoreError> {
+        let verifier = VerifierContext {
+            session_id,
+            publication_id,
+            target: OwnedTarget::from_ref(target),
+        };
+        Self::new_inner(peer, Some(verifier), lease, max_ttl, clock)
+    }
+
+    fn new_inner(
+        peer: PublicKey,
+        verifier: Option<VerifierContext>,
+        lease: Lease,
+        max_ttl: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, CoreError> {
         if lease.ttl.as_millis() == 0 || lease.ttl > max_ttl {
             return Err(CoreError::Denied);
         }
@@ -79,11 +116,13 @@ impl LeaseHandle {
                 revoked: AtomicBool::new(false),
             },
             peer,
+            verifier,
             clock,
             snapshot_watch,
             state_event: Event::new(),
             slow: Mutex::new(SlowLeaseState {
                 guards: lease.guards,
+                lease_guards: lease.lease_guards,
                 revoked_reason: None,
             }),
         }))
@@ -97,6 +136,14 @@ impl LeaseHandle {
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, CoreError> {
         Self::new(peer, Lease::new(ttl), max_ttl, clock)
+    }
+
+    /// Returns the pinned `(SessionId, PublicationId)` for verifier leases.
+    #[must_use]
+    pub(crate) fn verifier_ids(&self) -> Option<(SessionId, PublicationId)> {
+        self.verifier
+            .as_ref()
+            .map(|v| (v.session_id, v.publication_id))
     }
 
     /// Lock-free hot-path check returning `true` iff unrevoked and strictly before expiration.
@@ -133,7 +180,11 @@ impl LeaseHandle {
     /// Returns a live [`SessionAuth`] handle whose claims update atomically on renewal.
     #[must_use]
     pub fn session_auth(&self) -> SessionAuth {
-        SessionAuth::from_watch(self.peer, self.snapshot_watch.subscribe())
+        let (session_id, target) = match &self.verifier {
+            Some(v) => (Some(v.session_id), Some(v.target.clone())),
+            None => (None, None),
+        };
+        SessionAuth::from_watch(self.peer, session_id, target, self.snapshot_watch.subscribe())
     }
 
     /// Atomically applies a renewed [`Lease`] in place (Spec §6.7 & §7.3):
@@ -141,9 +192,10 @@ impl LeaseHandle {
     /// - Publishes the new `TrafficGate`, `AuthExtensions`, and `expires_at` through a single
     ///   versioned commit so `TrafficGateCache`, `SessionAuth`, and `is_active()` never observe
     ///   a split renewal state.
-    /// - Preserves all existing `SessionGuard`s while appending any newly returned guards.
+    /// - Preserves all existing session-scoped `guards` while appending any newly returned
+    ///   session-scoped `guards`, and atomically replaces epoch-scoped `lease_guards`.
     /// - Releases all internal locks BEFORE waking observers or dropping retired gates/claims
-    ///   (preventing re-entrant destructor deadlocks).
+    ///   and retired `lease_guards` (preventing re-entrant destructor deadlocks).
     pub fn renew_lease_with_max_ttl(
         &self,
         lease: Lease,
@@ -153,7 +205,7 @@ impl LeaseHandle {
             return Err(CoreError::Denied);
         }
 
-        let old_snap = {
+        let (old_snap, retired_lease_guards) = {
             let mut slow = self
                 .slow
                 .lock()
@@ -178,22 +230,26 @@ impl LeaseHandle {
                 extensions: lease.extensions,
             });
             slow.guards.extend(lease.guards);
+            let retired_lease_guards =
+                core::mem::replace(&mut slow.lease_guards, lease.lease_guards);
 
             // Commit gate + extensions + version + expires_at_ns atomically under Watch::state:
             // Watch::version is stored with Release BEFORE expires_at_ns (also Release),
             // guaranteeing that observing any one of {expires_at_ns, TrafficGate, SessionAuth}
             // at the new version forces causally-subsequent reads of the others to see >= new.
-            self.snapshot_watch.replace_with_commit(new_snap, |_| {
+            let old_snap = self.snapshot_watch.replace_with_commit(new_snap, |_| {
                 self.hot
                     .expires_at_ns
                     .store(new_expires_ns, Ordering::Release);
-            })
+            });
+            (old_snap, retired_lease_guards)
         };
 
         // All internal locks (`slow` and `Watch::state`) are released BEFORE notifying or dropping!
         self.snapshot_watch.notify_waiters();
         self.state_event.notify(usize::MAX);
         drop(old_snap);
+        drop(retired_lease_guards);
         Ok(lease.ttl)
     }
 
@@ -434,8 +490,10 @@ mod tests {
 
         let clock = VirtualClock::new();
         let peer = PublicKey::from_bytes([9u8; 32]);
+        let lease_guard_dropped = Arc::new(AtomicUsize::new(0));
         let initial = Lease::new(Duration::from_secs(10))
             .with_gate(Arc::new(VersionGate(1)))
+            .with_lease_guard(DropCounter(Arc::clone(&lease_guard_dropped)))
             .with_context(1u64);
         let handle =
             LeaseHandle::new(peer, initial, Duration::from_secs(3600), clock.clone()).unwrap();
@@ -503,6 +561,7 @@ mod tests {
         for v in 2..=2_000u64 {
             let renewed = Lease::new(Duration::from_millis(10_000 + v))
                 .with_gate(Arc::new(VersionGate(v)))
+                .with_lease_guard(DropCounter(Arc::clone(&lease_guard_dropped)))
                 .with_context(v);
             handle
                 .renew_lease_with_max_ttl(renewed, Duration::from_secs(3600))
@@ -512,6 +571,10 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
         t3.join().unwrap();
+        assert_eq!(lease_guard_dropped.load(Ordering::SeqCst), 1_999);
+        assert_eq!(handle.slow.lock().unwrap().lease_guards.len(), 1);
+        drop(handle);
+        assert_eq!(lease_guard_dropped.load(Ordering::SeqCst), 2_000);
     }
 
     #[test]
@@ -638,5 +701,176 @@ mod tests {
         assert!(cache.get(&handle2).is_none());
         assert!(cache_gate_dropped.load(Ordering::SeqCst));
         assert_eq!(handle2.remaining(), Err(CoreError::Revoked));
+
+        // Case 3 (PR-0010): Re-entrant retired `lease_guard` Drop reads newly committed `v2`
+        // claims via `auth.context()` AND calls `handle.revoke()` without deadlocking!
+        struct ReentrantLeaseGuard {
+            lease: StdMutex<Option<Weak<LeaseHandle>>>,
+            auth: StdMutex<Option<SessionAuth>>,
+            saw_v2: Arc<AtomicBool>,
+            ran: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantLeaseGuard {
+            fn drop(&mut self) {
+                if let Some(auth) = self.auth.lock().unwrap().as_ref() {
+                    let is_v2 = auth
+                        .context::<String>()
+                        .as_deref()
+                        .map(String::as_str)
+                        == Some("v2");
+                    self.saw_v2.store(is_v2, Ordering::SeqCst);
+                }
+                if let Some(weak) = self.lease.lock().unwrap().as_ref() {
+                    if let Some(h) = weak.upgrade() {
+                        h.revoke(CoreError::Revoked);
+                    }
+                }
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let lg_saw_v2 = Arc::new(AtomicBool::new(false));
+        let lg_ran = Arc::new(AtomicBool::new(false));
+        let clock3 = VirtualClock::new();
+        let lg_ref = Arc::new(ReentrantLeaseGuard {
+            lease: StdMutex::new(None),
+            auth: StdMutex::new(None),
+            saw_v2: Arc::clone(&lg_saw_v2),
+            ran: Arc::clone(&lg_ran),
+        });
+        let handle3 = LeaseHandle::new(
+            peer,
+            Lease::new(Duration::from_secs(60))
+                .with_lease_guard(Arc::clone(&lg_ref))
+                .with_context("v1".to_string()),
+            Duration::from_secs(60),
+            clock3,
+        )
+        .unwrap();
+        *lg_ref.lease.lock().unwrap() = Some(Arc::downgrade(&handle3));
+        *lg_ref.auth.lock().unwrap() = Some(handle3.session_auth());
+        drop(lg_ref);
+
+        handle3
+            .renew_lease_with_max_ttl(
+                Lease::new(Duration::from_secs(60)).with_context("v2".to_string()),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(lg_ran.load(Ordering::SeqCst));
+        assert!(
+            lg_saw_v2.load(Ordering::SeqCst),
+            "retired lease_guard Drop must observe newly committed v2 claims outside locks"
+        );
+        assert_eq!(handle3.remaining(), Err(CoreError::Revoked));
+    }
+
+    #[test]
+    fn lease_guards_swap_clear_bounded_memory_and_failed_renewal_rollback() {
+        let clock = VirtualClock::new();
+        let peer = PublicKey::from_bytes([11u8; 32]);
+
+        let session_dropped = Arc::new(AtomicUsize::new(0));
+        let lease_g1_dropped = Arc::new(AtomicUsize::new(0));
+        let lease_g2_dropped = Arc::new(AtomicUsize::new(0));
+
+        let initial = Lease::new(Duration::from_secs(30))
+            .with_guard(DropCounter(Arc::clone(&session_dropped)))
+            .with_lease_guard(DropCounter(Arc::clone(&lease_g1_dropped)));
+        let handle =
+            LeaseHandle::new(peer, initial, Duration::from_secs(60), clock.clone()).unwrap();
+        assert_eq!(session_dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(lease_g1_dropped.load(Ordering::SeqCst), 0);
+
+        // Renew with a new lease_guard and no new session guard.
+        handle
+            .renew_lease_with_max_ttl(
+                Lease::new(Duration::from_secs(30))
+                    .with_lease_guard(DropCounter(Arc::clone(&lease_g2_dropped))),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(session_dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(lease_g1_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(lease_g2_dropped.load(Ordering::SeqCst), 0);
+
+        // Renew returning empty lease_guards drops prior lease_guard while keeping session guard alive.
+        handle
+            .renew_lease_with_max_ttl(Lease::new(Duration::from_secs(30)), Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(session_dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(lease_g2_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.slow.lock().unwrap().lease_guards.len(), 0);
+
+        // 1,000 renewals attaching one lease_guard each keep O(1) memory (`len == 1`).
+        let iter_dropped = Arc::new(AtomicUsize::new(0));
+        for i in 0..1_000usize {
+            handle
+                .renew_lease_with_max_ttl(
+                    Lease::new(Duration::from_secs(30))
+                        .with_lease_guard(DropCounter(Arc::clone(&iter_dropped))),
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+            assert_eq!(handle.slow.lock().unwrap().lease_guards.len(), 1);
+            assert_eq!(iter_dropped.load(Ordering::SeqCst), i);
+        }
+
+        // Failed renewal (invalid TTL 0ms & > max_ttl) drops incoming lease_guard immediately
+        // without disturbing the committed active lease_guard!
+        let rejected_dropped = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            handle.renew_lease_with_max_ttl(
+                Lease::new(Duration::ZERO)
+                    .with_lease_guard(DropCounter(Arc::clone(&rejected_dropped))),
+                Duration::from_secs(60),
+            ),
+            Err(CoreError::Denied)
+        );
+        assert_eq!(rejected_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(iter_dropped.load(Ordering::SeqCst), 999);
+
+        assert_eq!(
+            handle.renew_lease_with_max_ttl(
+                Lease::new(Duration::from_secs(61))
+                    .with_lease_guard(DropCounter(Arc::clone(&rejected_dropped))),
+                Duration::from_secs(60),
+            ),
+            Err(CoreError::Denied)
+        );
+        assert_eq!(rejected_dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(iter_dropped.load(Ordering::SeqCst), 999);
+
+        // Failed renewal on expired lease drops incoming lease_guard without dropping committed guard.
+        clock.advance(Duration::from_secs(31));
+        assert_eq!(
+            handle.renew_lease_with_max_ttl(
+                Lease::new(Duration::from_secs(30))
+                    .with_lease_guard(DropCounter(Arc::clone(&rejected_dropped))),
+                Duration::from_secs(60),
+            ),
+            Err(CoreError::Expired)
+        );
+        assert_eq!(rejected_dropped.load(Ordering::SeqCst), 3);
+        assert_eq!(iter_dropped.load(Ordering::SeqCst), 999);
+
+        // Failed renewal on revoked lease drops incoming lease_guard without dropping committed guard.
+        handle.revoke(CoreError::Revoked);
+        assert_eq!(
+            handle.renew_lease_with_max_ttl(
+                Lease::new(Duration::from_secs(30))
+                    .with_lease_guard(DropCounter(Arc::clone(&rejected_dropped))),
+                Duration::from_secs(60),
+            ),
+            Err(CoreError::Revoked)
+        );
+        assert_eq!(rejected_dropped.load(Ordering::SeqCst), 4);
+        assert_eq!(iter_dropped.load(Ordering::SeqCst), 999);
+        assert_eq!(session_dropped.load(Ordering::SeqCst), 0);
+
+        // Dropping final handle drops both remaining session guard and final active lease_guard!
+        drop(handle);
+        assert_eq!(session_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(iter_dropped.load(Ordering::SeqCst), 1_000);
     }
 }

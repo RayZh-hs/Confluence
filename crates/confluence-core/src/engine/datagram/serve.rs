@@ -6,7 +6,7 @@ use core::task::Poll;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::constants::SETUP_TIMEOUT;
+use crate::constants::DG_OVERHEAD;
 use crate::crypto::cipher::{DatagramRx, DatagramTx};
 use crate::engine::admission::AdmittedEndpoint;
 use crate::engine::context::{
@@ -23,7 +23,7 @@ use crate::packet::PacketBuf;
 use crate::protocol::mtu::DestPathMtu;
 use crate::runtime::sync::WatchReceiver;
 use crate::seam::auth::DatagramAction;
-use crate::seam::channel::{DatagramLink, DatagramLinkExt};
+use crate::seam::channel::{DatagramLink, DatagramLinkExt, MtuWatch};
 use crate::seam::handler::DatagramEndpointHandler;
 use crate::trust::lease::TrafficGateCache;
 use crate::types::{Cid, Direction, Plane, Role};
@@ -73,24 +73,40 @@ pub(crate) async fn serve_datagram_destination(
     }
     .encode_base(&reply);
 
-    let confirm_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
-    binding
-        .send_reliable_until(PacketBuf::from_payload(&ok_wire), &*clock, confirm_deadline)
-        .await?;
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
+    match race2(
+        wait_shutdown(&mut shutdown_rx),
+        binding.send_reliable_until(PacketBuf::from_payload(&ok_wire), &*clock, confirm_deadline),
+    )
+    .await
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    }
 
     let mut tx = DatagramTx::new(session_keys.tx_key());
     let mut rx = DatagramRx::new(session_keys.rx_key());
-    let mut shutdown_rx = scope.subscribe_shutdown();
+
+    enum ConfirmAbortNotify {
+        None,
+        BestEffort,
+        SyncNow,
+    }
 
     // Phase 1: AwaitingConfirm (retaining pending_permit, node_pending_permit, pending_setup!).
     // Prioritize lease cancellation and scope shutdown over queued receive packets (DG-01).
-    let confirm_res: Result<Option<PacketBuf>, (CoreError, bool)> = async {
+    let confirm_res: Result<Option<PacketBuf>, (CoreError, ConfirmAbortNotify)> = async {
         loop {
             if let Err(err) = lease.remaining() {
-                return Err((err, true));
+                return Err((err, ConfirmAbortNotify::BestEffort));
             }
             if scope.is_shutting_down() {
-                return Err((CoreError::Closed, true));
+                return Err((CoreError::Closed, ConfirmAbortNotify::SyncNow));
             }
 
             let step = with_deadline_val(
@@ -102,13 +118,17 @@ pub(crate) async fn serve_datagram_destination(
                 ),
             )
             .await
-            .map_err(|err| (err, false))?;
+            .map_err(|err| (err, ConfirmAbortNotify::None))?;
 
             let mut pkt = match step {
-                Either::Left(Either::Left(err)) => return Err((err, true)),
-                Either::Left(Either::Right(())) => return Err((CoreError::Closed, true)),
+                Either::Left(Either::Left(err)) => {
+                    return Err((err, ConfirmAbortNotify::BestEffort));
+                }
+                Either::Left(Either::Right(())) => {
+                    return Err((CoreError::Closed, ConfirmAbortNotify::SyncNow));
+                }
                 Either::Right(Ok(p)) => p,
-                Either::Right(Err(err)) => return Err((err, false)),
+                Either::Right(Err(err)) => return Err((err, ConfirmAbortNotify::None)),
             };
 
             // Spec §5.7.1 & §6.3: Silently ignore all non-DG_DATA packets (including 0x23..=0x27)
@@ -126,15 +146,15 @@ pub(crate) async fn serve_datagram_destination(
             match opcode {
                 e2e_dg::DG_CLOSE => {
                     // Authenticated e2e::DG_CLOSE aborts AwaitingConfirm WITHOUT invoking handler!
-                    return Err((CoreError::Closed, false));
+                    return Err((CoreError::Closed, ConfirmAbortNotify::None));
                 }
                 e2e_dg::DG_DATA => {
                     // DG-01: Verify active lease AND non-shutdown even on empty seq == 0 marker!
                     if let Err(err) = lease.remaining() {
-                        return Err((err, true));
+                        return Err((err, ConfirmAbortNotify::BestEffort));
                     }
                     if scope.is_shutting_down() {
-                        return Err((CoreError::Closed, true));
+                        return Err((CoreError::Closed, ConfirmAbortNotify::SyncNow));
                     }
                     if seq == 0 && pkt.is_empty() {
                         // Spec §5.8.1 & §6.3: Confirmed with first = None (suppressed!).
@@ -160,8 +180,22 @@ pub(crate) async fn serve_datagram_destination(
                 error = err.static_code(),
                 "datagram destination aborted before confirmation"
             );
-            if notify_peer {
-                send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+            match notify_peer {
+                ConfirmAbortNotify::None => {}
+                ConfirmAbortNotify::SyncNow => {
+                    send_dest_e2e_close_now(&binding, &mut tx, upstream_cid, &err);
+                }
+                ConfirmAbortNotify::BestEffort => {
+                    send_dest_e2e_close(
+                        &binding,
+                        &mut tx,
+                        upstream_cid,
+                        &err,
+                        &scope,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                }
             }
             return Err(err);
         }
@@ -186,7 +220,15 @@ pub(crate) async fn serve_datagram_destination(
                     first_packet = None;
                 }
                 DatagramAction::Close(err) => {
-                    send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+                    send_dest_e2e_close(
+                        &binding,
+                        &mut tx,
+                        upstream_cid,
+                        &err,
+                        &scope,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return Err(err);
                 }
             }
@@ -195,23 +237,38 @@ pub(crate) async fn serve_datagram_destination(
 
     // DG-01: Re-check lease and scope shutdown BEFORE invoking `handler.open()`.
     if let Err(err) = lease.remaining() {
-        send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+        send_dest_e2e_close(
+            &binding,
+            &mut tx,
+            upstream_cid,
+            &err,
+            &scope,
+            &mut shutdown_rx,
+        )
+        .await;
         return Err(err);
     }
     if scope.is_shutting_down() {
-        send_dest_e2e_close(&binding, &mut tx, upstream_cid, &CoreError::Closed).await;
+        send_dest_e2e_close_now(&binding, &mut tx, upstream_cid, &CoreError::Closed);
         return Err(CoreError::Closed);
     }
 
-    // Step 4: Invoke DatagramEndpointHandler::open strictly AFTER confirmation,
-    // bounded by SETUP_TIMEOUT and raced against BOTH lease.cancelled() and scope shutdown (DG-01).
-    let open_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+    // Step 4: Initialize live wire-MTU watch backing Destination's application payload-MTU watch
+    // (provisional `min(forwarded_mtu, inbound_mtu)` until reconciled by Origin's startup
+    // authenticated `e2e::DG_MTU`), then invoke `DatagramEndpointHandler::open` strictly AFTER
+    // confirmation, bounded by `scope.setup_timeout` and raced against BOTH `lease.cancelled()`
+    // and scope shutdown (DG-01).
+    let path_mtu = DestPathMtu::new(forwarded_mtu, inbound_mtu, floor);
+    let (wire_mtu_tx, wire_mtu_watch) = MtuWatch::channel(path_mtu.current_mtu());
+    let payload_mtu_watch = wire_mtu_watch.with_overhead(DG_OVERHEAD as u16);
+
+    let open_deadline = clock.now().saturating_add(scope.setup_timeout);
     let open_res = with_deadline_val(
         &*clock,
         open_deadline,
         race2(
             race2(lease.cancelled(), wait_shutdown(&mut shutdown_rx)),
-            handler.open(lease.session_auth()),
+            handler.open(lease.session_auth(), payload_mtu_watch),
         ),
     )
     .await;
@@ -219,32 +276,74 @@ pub(crate) async fn serve_datagram_destination(
     let app_link = match open_res {
         Ok(Either::Right(Ok(link))) => link,
         Ok(Either::Right(Err(err))) => {
-            send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+            drop(wire_mtu_tx);
+            if err == CoreError::Closed && scope.is_shutting_down() {
+                send_dest_e2e_close_now(&binding, &mut tx, upstream_cid, &CoreError::Closed);
+            } else {
+                send_dest_e2e_close(
+                    &binding,
+                    &mut tx,
+                    upstream_cid,
+                    &err,
+                    &scope,
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
             return Err(err);
         }
         Ok(Either::Left(Either::Left(err))) => {
-            send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+            drop(wire_mtu_tx);
+            send_dest_e2e_close(
+                &binding,
+                &mut tx,
+                upstream_cid,
+                &err,
+                &scope,
+                &mut shutdown_rx,
+            )
+            .await;
             return Err(err);
         }
         Ok(Either::Left(Either::Right(()))) => {
-            send_dest_e2e_close(&binding, &mut tx, upstream_cid, &CoreError::Closed).await;
+            drop(wire_mtu_tx);
+            send_dest_e2e_close_now(&binding, &mut tx, upstream_cid, &CoreError::Closed);
             return Err(CoreError::Closed);
         }
         Err(err) => {
-            send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+            drop(wire_mtu_tx);
+            send_dest_e2e_close(
+                &binding,
+                &mut tx,
+                upstream_cid,
+                &err,
+                &scope,
+                &mut shutdown_rx,
+            )
+            .await;
             return Err(err);
         }
     };
 
     // Final re-check after `handler.open()` returned before recording established.
     if let Err(err) = lease.remaining() {
+        drop(wire_mtu_tx);
         drop(app_link);
-        send_dest_e2e_close(&binding, &mut tx, upstream_cid, &err).await;
+        send_dest_e2e_close(
+            &binding,
+            &mut tx,
+            upstream_cid,
+            &err,
+            &scope,
+            &mut shutdown_rx,
+        )
+        .await;
         return Err(err);
     }
     if scope.is_shutting_down() {
+        drop(wire_mtu_tx);
         drop(app_link);
-        send_dest_e2e_close(&binding, &mut tx, upstream_cid, &CoreError::Closed).await;
+        send_dest_e2e_close_now(&binding, &mut tx, upstream_cid, &CoreError::Closed);
         return Err(CoreError::Closed);
     }
 
@@ -253,7 +352,6 @@ pub(crate) async fn serve_datagram_destination(
         .record_setup_established(Plane::Datagram, Role::Destination);
 
     let mtu_watch = binding.mtu_watch();
-    let path_mtu = DestPathMtu::new(forwarded_mtu, inbound_mtu, floor);
 
     // Acquire BridgeGuard BEFORE spawning the Datagram session worker so `is_drained()` can NEVER
     // transiently observe `true` during concurrent shutdown if the worker exits and releases
@@ -266,6 +364,7 @@ pub(crate) async fn serve_datagram_destination(
         binding,
         remote_cid: upstream_cid,
         mtu_watch,
+        wire_mtu_channel: Some((wire_mtu_tx, wire_mtu_watch)),
         tx,
         rx,
         lease,
@@ -282,7 +381,7 @@ pub(crate) async fn serve_datagram_destination(
     Ok(())
 }
 
-async fn send_dest_e2e_close(
+fn send_dest_e2e_close_now(
     binding: &Binding,
     tx: &mut DatagramTx,
     upstream_cid: Cid,
@@ -290,7 +389,25 @@ async fn send_dest_e2e_close(
 ) {
     let bytes = encode_wire_error_bytes(err);
     if let Ok(close_pkt) = build_e2e_packet(tx, e2e_dg::DG_CLOSE, &bytes, upstream_cid) {
-        binding.send_best_effort(close_pkt).await;
+        let _ = binding.send_now(close_pkt);
+    }
+}
+
+async fn send_dest_e2e_close(
+    binding: &Binding,
+    tx: &mut DatagramTx,
+    upstream_cid: Cid,
+    err: &CoreError,
+    scope: &ScopeCore,
+    shutdown_rx: &mut WatchReceiver<bool>,
+) {
+    if scope.is_shutting_down() {
+        send_dest_e2e_close_now(binding, tx, upstream_cid, err);
+        return;
+    }
+    let bytes = encode_wire_error_bytes(err);
+    if let Ok(close_pkt) = build_e2e_packet(tx, e2e_dg::DG_CLOSE, &bytes, upstream_cid) {
+        let _ = race2(wait_shutdown(shutdown_rx), binding.send_best_effort(close_pkt)).await;
     }
 }
 

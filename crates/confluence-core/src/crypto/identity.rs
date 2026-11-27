@@ -68,6 +68,17 @@ pub fn derive_scope_kid(pk: &PublicKey) -> ScopeKid {
     ScopeKid::from_bytes(kid)
 }
 
+impl PublicKey {
+    /// Derives the normative 8-byte unlinkable [`ScopeKid`] for this public key:
+    /// `BLAKE3_derive_key("confluence-v1-kid", self.as_bytes())[0..8]` (Spec §4.2).
+    ///
+    /// Executes on the stack with zero heap allocations.
+    #[must_use]
+    pub fn scope_kid(&self) -> ScopeKid {
+        derive_scope_kid(self)
+    }
+}
+
 /// Derives the normative 32-byte `mac1` key for a public key:
 /// `BLAKE3_derive_key("confluence-v1-mac1", pk)`.
 #[must_use]
@@ -268,6 +279,16 @@ mod tests {
 
         let expected_kid = &blake3::derive_key("confluence-v1-kid", pk.as_bytes())[0..8];
         assert_eq!(kp.scope_kid().as_bytes(), expected_kid);
+        assert_eq!(pk.scope_kid(), kp.scope_kid());
+        assert_eq!(pk.scope_kid().as_bytes(), expected_kid);
+        let fn_ptr: fn(&PublicKey) -> ScopeKid = PublicKey::scope_kid;
+        assert_eq!(fn_ptr(&pk), kp.scope_kid());
+
+        let raw_pk = PublicKey::from_bytes([0xA5; 32]);
+        assert_eq!(
+            raw_pk.scope_kid().as_bytes(),
+            &blake3::derive_key("confluence-v1-kid", raw_pk.as_bytes())[0..8]
+        );
 
         let expected_mac1_key = blake3::derive_key("confluence-v1-mac1", pk.as_bytes());
         assert_eq!(kp.mac1_key(), &expected_mac1_key);

@@ -1461,6 +1461,9 @@ async fn run_stream_session(
                             pending_dest_renew_ack = Some(ack_id);
                         }
                         VerifierRenewalAction::AuthorizeNew(new_id) => {
+                            let Some((session_id, publication_id)) = lease.verifier_ids() else {
+                                break CoreError::Closed;
+                            };
                             let scope_c = Arc::clone(&scope);
                             let ep_name = dest.endpoint.clone();
                             let cred_owned = match Credential::from_slice(cred) {
@@ -1478,6 +1481,8 @@ async fn run_stream_session(
                                         },
                                         credential: cred_owned.as_bytes(),
                                         is_renewal: true,
+                                        session_id,
+                                        publication_id,
                                     })
                                     .await;
                                 (new_id, res)

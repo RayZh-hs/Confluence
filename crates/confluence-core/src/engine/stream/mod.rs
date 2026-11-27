@@ -13,7 +13,9 @@ use crate::constants::SETUP_TIMEOUT;
 use crate::crypto::cookie::CookieDecision;
 use crate::crypto::noise::Responder;
 use crate::engine::admission::{admit_endpoint, admit_transit};
-use crate::engine::context::{NodePendingPermit, PendingPermit, ScopeCore, ScopeResolver};
+use crate::engine::context::{
+    NodePendingPermit, PendingPermit, ScopeCore, ScopeResolver, race2, wait_shutdown,
+};
 use crate::engine::stream::framing::{read_setup_fwd, write_frame_best_effort};
 use crate::error::CoreError;
 use crate::protocol::setup::compute_tail_aad;
@@ -79,13 +81,21 @@ pub(crate) fn spawn_inbound_stream(
                     .metrics
                     .mac2_challenges_total
                     .fetch_add(1, Ordering::Relaxed);
+                let mut shutdown_rx = scope.subscribe_shutdown();
+                if scope.is_shutting_down() {
+                    return;
+                }
                 let frame = SetupCookieFrame {
                     distance: 0,
                     target_cid: Cid::UNBOUND,
                     challenge,
                 }
                 .encode();
-                write_frame_best_effort(&mut *writer, &frame, &*clock).await;
+                let _ = race2(
+                    wait_shutdown(&mut shutdown_rx),
+                    write_frame_best_effort(&mut *writer, &frame, &*clock),
+                )
+                .await;
                 return;
             }
             CookieDecision::Verified(base) => base,
@@ -263,6 +273,13 @@ async fn record_and_send_stream_setup_err<W: StreamWrite + ?Sized>(
     scope
         .metrics
         .record_setup_failure(Plane::Stream, role, err.failure_class());
+    if *err == CoreError::Closed && scope.is_shutting_down() {
+        return;
+    }
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return;
+    }
     let (code, arg) = encode_wire_error(err);
     let frame = SetupErrFrame {
         distance: 0,
@@ -270,5 +287,9 @@ async fn record_and_send_stream_setup_err<W: StreamWrite + ?Sized>(
         body: hop_key.seal_setup_error(code, arg),
     }
     .encode();
-    write_frame_best_effort(writer, &frame, &*scope.runtime.clock).await;
+    let _ = race2(
+        wait_shutdown(&mut shutdown_rx),
+        write_frame_best_effort(writer, &frame, &*scope.runtime.clock),
+    )
+    .await;
 }

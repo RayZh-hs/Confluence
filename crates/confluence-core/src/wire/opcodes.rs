@@ -5,11 +5,25 @@ use crate::error::CoreError;
 /// Outer frame opcodes (byte 0 of every outer wire frame, Spec §5.1).
 #[allow(dead_code)]
 pub mod outer {
+    /// Opening setup forward flight (`0x11`, both Stream and Datagram planes; Spec §5.1).
+    ///
+    /// The sole byte-0 value accepted at the start of an inbound Stream connection
+    /// (`accept_stream`) and one of two opening byte-0 values accepted by
+    /// `precheck_datagram_setup`.
     pub const SETUP_FWD: u8 = 0x11;
+
+    // Crate-private post-opening setup constants (NOT publicly re-exported):
     pub const SETUP_OK: u8 = 0x12;
     pub const SETUP_ERR: u8 = 0x13;
     pub const SETUP_COOKIE: u8 = 0x14;
+
+    /// Opening link-local datagram setup fragment (`0x15`, Datagram plane only; Spec §5.1).
+    ///
+    /// Along with [`SETUP_FWD`], identifies an opening Datagram setup flight eligible for
+    /// `precheck_datagram_setup` (fragment 0) or reassembly on an attached `DatagramLink`.
     pub const SETUP_FRAG: u8 = 0x15;
+
+    // Crate-private post-opening & steady-state constants (NOT publicly re-exported):
     pub const SETUP_FRAG_ACK: u8 = 0x16;
 
     pub const DG_DATA: u8 = 0x20;
@@ -24,11 +38,70 @@ pub mod outer {
     pub const ST_RENEW: u8 = 0x34;
     pub const ST_RENEW_OK: u8 = 0x35;
 
-    /// Returns `true` for reserved outer opcodes that MUST be rejected/ignored.
+    /// Returns `true` for normatively reserved v1 outer opcodes (`0x21`, `0x22`, `0x31`, `0x32`)
+    /// that Core rejects/ignores and outer protocols MUST NOT claim (Spec §5.1).
     #[inline]
     #[must_use]
     pub const fn is_reserved(op: u8) -> bool {
         matches!(op, 0x21 | 0x22 | 0x31 | 0x32)
+    }
+
+    /// Returns `true` iff `op` is an active v1 Datagram Plane outer frame opcode
+    /// (`0x11..=0x16`, `0x20`, `0x23..=0x27` — the exact opcode domain accepted by Core's
+    /// datagram router, Spec §5.1 & §5.7.1).
+    #[inline]
+    #[must_use]
+    pub const fn is_datagram(op: u8) -> bool {
+        matches!(
+            op,
+            SETUP_FWD
+                | SETUP_OK
+                | SETUP_ERR
+                | SETUP_COOKIE
+                | SETUP_FRAG
+                | SETUP_FRAG_ACK
+                | DG_DATA
+                | DG_CLOSE
+                | DG_MTU
+                | DG_RENEW
+                | DG_RENEW_OK
+                | DG_MTU_ACK
+        )
+    }
+
+    /// Returns `true` iff `op` is an active v1 Stream Plane outer frame opcode
+    /// (`0x11..=0x14`, `0x30`, `0x33..=0x35`, Spec §5.1 & §5.7.2).
+    #[inline]
+    #[must_use]
+    pub const fn is_stream(op: u8) -> bool {
+        matches!(
+            op,
+            SETUP_FWD
+                | SETUP_OK
+                | SETUP_ERR
+                | SETUP_COOKIE
+                | ST_DATA
+                | ST_CLOSE
+                | ST_RENEW
+                | ST_RENEW_OK
+        )
+    }
+
+    /// Returns `true` iff `op` is any active or normatively reserved Confluence Core v1
+    /// outer frame opcode (`0x11..=0x16`, `0x20..=0x27`, `0x30..=0x35`, Spec §5.1).
+    ///
+    /// Shared-socket outer protocols MUST NOT assign byte-0 discriminators for which
+    /// `is_core(op)` is `true` (and SHOULD conservatively use `0x40..=0xFF` or non-colliding
+    /// standard bands such as STUN `0x00..=0x03`).
+    ///
+    /// Note: byte `0x16` (TLS ClientHello) is a Datagram-only opcode (`is_datagram(0x16) == true`,
+    /// `is_core(0x16) == true`), NOT a Stream opcode (`is_stream(0x16) == false`). Shared Stream
+    /// listeners hosting TLS MUST match `0x16` before `!is_core(b)` or guard with
+    /// `!is_stream(b) && !is_reserved(b)`.
+    #[inline]
+    #[must_use]
+    pub const fn is_core(op: u8) -> bool {
+        is_datagram(op) || is_stream(op) || is_reserved(op)
     }
 
     /// Returns `true` for valid Datagram hop control opcodes (`0x23..=0x27`).
@@ -255,5 +328,69 @@ mod tests {
             decode_wire_error_bytes(&[0, 2, 0, 0, 0]),
             Err(CoreError::Malformed)
         );
+    }
+
+    #[test]
+    fn outer_demux_classifiers_match_spec_and_route_cid_exhaustively() {
+        use crate::wire::outer as pub_outer;
+        use crate::wire::setup::route_cid;
+
+        const _: () = {
+            assert!(pub_outer::SETUP_FWD == 0x11);
+            assert!(pub_outer::SETUP_FRAG == 0x15);
+            assert!(pub_outer::is_datagram(pub_outer::SETUP_FWD));
+            assert!(pub_outer::is_datagram(pub_outer::SETUP_FRAG));
+            assert!(pub_outer::is_datagram(0x16));
+            assert!(pub_outer::is_stream(pub_outer::SETUP_FWD));
+            assert!(!pub_outer::is_stream(pub_outer::SETUP_FRAG));
+            assert!(!pub_outer::is_stream(0x16));
+            assert!(pub_outer::is_reserved(0x21));
+            assert!(pub_outer::is_reserved(0x22));
+            assert!(pub_outer::is_reserved(0x31));
+            assert!(pub_outer::is_reserved(0x32));
+            assert!(pub_outer::is_core(0x16));
+            assert!(!pub_outer::is_core(0x00));
+            assert!(!pub_outer::is_core(0x40));
+        };
+
+        for op in 0u8..=255u8 {
+            let expected_dg = matches!(op, 0x11..=0x16 | 0x20 | 0x23..=0x27);
+            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x33..=0x35);
+            let expected_res = matches!(op, 0x21 | 0x22 | 0x31 | 0x32);
+            let expected_core = expected_dg || expected_st || expected_res;
+
+            assert_eq!(pub_outer::is_datagram(op), expected_dg, "is_datagram({op:#04x})");
+            assert_eq!(pub_outer::is_stream(op), expected_st, "is_stream({op:#04x})");
+            assert_eq!(pub_outer::is_reserved(op), expected_res, "is_reserved({op:#04x})");
+            assert_eq!(pub_outer::is_core(op), expected_core, "is_core({op:#04x})");
+
+            // Reserved opcodes MUST be disjoint from active Datagram and Stream opcodes.
+            if pub_outer::is_reserved(op) {
+                assert!(!pub_outer::is_datagram(op));
+                assert!(!pub_outer::is_stream(op));
+            }
+
+            // `is_datagram(op)` MUST match `route_cid` on an 8-byte probe slice.
+            let probe = [op, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(
+                pub_outer::is_datagram(op),
+                route_cid(&probe).is_some(),
+                "route_cid equivalence failed for {op:#04x}"
+            );
+        }
+
+        // Explicit TLS 0x16 & STUN / outer-space assertions.
+        assert!(!pub_outer::is_stream(0x15));
+        assert!(!pub_outer::is_stream(0x16));
+        assert!(pub_outer::is_datagram(0x16));
+        assert!(pub_outer::is_core(0x16));
+        assert!(!pub_outer::is_reserved(0x16));
+
+        for op in 0x00u8..=0x03u8 {
+            assert!(!pub_outer::is_core(op), "STUN byte {op:#04x} must not be core");
+        }
+        for op in 0x40u8..=0xFFu8 {
+            assert!(!pub_outer::is_core(op), "outer byte {op:#04x} must not be core");
+        }
     }
 }

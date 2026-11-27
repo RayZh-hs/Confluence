@@ -3,6 +3,7 @@
 use core::fmt;
 use core::ops::Range;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::constants::{HEADROOM_BYTES, TAILROOM_BYTES};
@@ -32,8 +33,16 @@ impl Clone for PacketBuf {
 }
 
 impl PartialEq for PacketBuf {
+    /// Compares active payload bytes only (ignoring capacity, cursor offsets, and unused
+    /// headroom/tailroom residue). Uses constant-time comparison if either buffer is marked
+    /// sensitive via [`Self::mark_payload_sensitive`].
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.head == other.head && self.tail == other.tail && self.buf == other.buf
+        if self.sensitive_range.is_some() || other.sensitive_range.is_some() {
+            bool::from(self.payload().ct_eq(other.payload()))
+        } else {
+            self.payload() == other.payload()
+        }
     }
 }
 
@@ -79,6 +88,88 @@ impl PacketBuf {
         pkt.buf[HEADROOM_BYTES..end].copy_from_slice(payload);
         pkt.tail = end;
         pkt
+    }
+
+    /// Constructs a `PacketBuf` taking ownership of `payload` while reserving
+    /// [`HEADROOM_BYTES`] (`64 B`) leading headroom and [`TAILROOM_BYTES`] (`64 B`)
+    /// trailing tailroom so the buffer is immediately valid for in-place E2E sealing
+    /// and stacked Seam 1 framing.
+    ///
+    /// Performs **zero heap allocations** whenever
+    /// `payload.capacity() >= payload.len() + HEADROOM_BYTES + TAILROOM_BYTES` (such as a
+    /// pre-reserved `Vec<u8>` or one previously returned by [`Self::into_vec`]); otherwise
+    /// reallocates `payload` to reserve framing margins, which may free the prior backing
+    /// buffer without zeroizing it. Shifts `payload` right by `HEADROOM_BYTES` in place
+    /// and zeroizes any overlapping leading headroom prefix.
+    ///
+    /// The resulting buffer has `headroom() == HEADROOM_BYTES` (`64 B`),
+    /// `tailroom() == TAILROOM_BYTES` (`64 B`), and reusable [`Self::spare_payload`]
+    /// length after [`Self::reset`] equal to `payload.len()` (not `payload.capacity()`),
+    /// while the underlying `Vec::capacity()` is preserved across [`Self::into_vec`].
+    ///
+    /// # Security
+    ///
+    /// Callers holding pre-existing secrets that must never be left in a freed prior
+    /// allocation should construct the buffer directly via [`Self::with_capacity`] or
+    /// pre-reserve at least `payload.len() + HEADROOM_BYTES + TAILROOM_BYTES` capacity
+    /// before calling `from_vec`.
+    #[must_use]
+    pub fn from_vec(mut payload: Vec<u8>) -> Self {
+        let len = payload.len();
+        let total = HEADROOM_BYTES
+            .saturating_add(len)
+            .saturating_add(TAILROOM_BYTES);
+        payload.resize(total, 0);
+        if len > 0 {
+            payload.copy_within(0..len, HEADROOM_BYTES);
+            payload[..HEADROOM_BYTES.min(len)].zeroize();
+        }
+        Self {
+            buf: payload,
+            head: HEADROOM_BYTES,
+            tail: HEADROOM_BYTES + len,
+            sensitive_range: None,
+        }
+    }
+
+    /// Consumes `self` and returns its active payload as an owned `Vec<u8>` with
+    /// **zero heap allocations** (reusing the backing allocation in place and preserving
+    /// its `Vec::capacity()`).
+    ///
+    /// # Security (Fail-Closed Zeroization Invariant)
+    ///
+    /// If this buffer has a tracked sensitive range (`self.is_sensitive() == true`),
+    /// `into_vec` **fails closed** with `Err(CoreError::InvalidParameter)` and drops `self`,
+    /// automatically zeroizing the sensitive backing range in place. Sensitive buffers
+    /// cannot silently escape into an unguarded non-zeroizing `Vec<u8>`.
+    ///
+    /// When a sensitive `PacketBuf` is transmitted through Core's E2E encryption
+    /// (`E2eDatagram::send` / `E2eDatagram::send_wait`), Core wipes any residual
+    /// out-of-payload sensitive bytes and clears sensitivity once the plaintext is sealed
+    /// in place into authenticated ciphertext—allowing downstream Seam 1 carriers to call
+    /// `into_vec()` on the sealed wire packet cleanly. Conversely, a
+    /// [`DatagramLink::try_send`](crate::channel::DatagramLink::try_send) receiving
+    /// unsealed sensitive plaintext (e.g., a Seam 4 local application link or unencrypted
+    /// link-handshake frame) must expect `into_vec()` to fail closed with
+    /// `Err(CoreError::InvalidParameter)`.
+    ///
+    /// To recycle a sensitive buffer's allocation after reading its payload via
+    /// [`Self::payload`], explicitly wipe it first with [`Self::zeroize_payload`] or
+    /// [`Self::reset`], which clears [`Self::is_sensitive`].
+    pub fn into_vec(mut self) -> Result<Vec<u8>, CoreError> {
+        if self.sensitive_range.is_some() {
+            // `self` drops here, invoking `PacketBuf::drop` -> `wipe_sensitive()`.
+            return Err(CoreError::InvalidParameter);
+        }
+        let head = self.head;
+        let tail = self.tail;
+        let len = tail - head;
+        let mut buf = core::mem::take(&mut self.buf);
+        if head > 0 && len > 0 {
+            buf.copy_within(head..tail, 0);
+        }
+        buf.truncate(len);
+        Ok(buf)
     }
 
     /// Returns the active payload bytes.
@@ -233,10 +324,27 @@ impl PacketBuf {
         }
     }
 
-    /// Marks the active payload range (plus any immediately preceding E2E opcode byte if present)
-    /// as sensitive so [`Self::reset`] and [`Drop`] automatically zeroize it in place.
+    /// Marks the current active payload range as sensitive so [`Self::reset`] and [`Drop`]
+    /// automatically zeroize those backing bytes in place with zero heap allocations.
+    ///
+    /// Repeated calls expand the tracked backing-buffer envelope (`min(start)..max(end)`),
+    /// ensuring bytes later stripped into headroom or truncated into tailroom are still
+    /// wiped on `reset()` or `Drop`. No-op if [`Self::is_empty`] is `true`.
+    /// Clones inherit the tracked sensitive range.
+    ///
+    /// # Interaction with E2E Encryption & [`Self::into_vec`]
+    ///
+    /// While sensitive (`self.is_sensitive() == true`), [`Self::into_vec`] fails closed
+    /// with `Err(CoreError::InvalidParameter)` and wipes the buffer on drop. When sent via
+    /// Core's E2E encryption (`E2eDatagram::send` / `E2eDatagram::send_wait`), Core's
+    /// in-place AEAD seal wipes any residual out-of-payload sensitive bytes and clears
+    /// sensitivity once plaintext has been replaced with authenticated ciphertext, so
+    /// downstream Seam 1 carriers may safely call [`Self::into_vec`]. Any
+    /// [`DatagramLink::try_send`](crate::channel::DatagramLink::try_send) receiving
+    /// unsealed sensitive plaintext (e.g., Seam 4 local application links) still sees
+    /// `is_sensitive() == true` and must expect [`Self::into_vec`] to fail closed.
     #[inline]
-    pub(crate) fn mark_payload_sensitive(&mut self) {
+    pub fn mark_payload_sensitive(&mut self) {
         let start = self.head;
         let end = self.tail;
         if start >= end {
@@ -246,6 +354,36 @@ impl PacketBuf {
             Some((prev_start, prev_end)) => (prev_start.min(start), prev_end.max(end)),
             None => (start, end),
         });
+    }
+
+    /// Returns `true` if this buffer has an active tracked sensitive range that will be
+    /// automatically zeroized on [`Self::reset`] or [`Drop`].
+    #[must_use]
+    #[inline]
+    pub const fn is_sensitive(&self) -> bool {
+        self.sensitive_range.is_some()
+    }
+
+    /// Wipes any residual tracked sensitive bytes lying outside `[self.head..self.tail]`
+    /// and clears `sensitive_range`.
+    ///
+    /// Invoked exclusively at the end of [`crate::crypto::cipher::DatagramTx::seal`] strictly AFTER
+    /// in-place AEAD encryption, `prepend_header(&aad)`, and `append_tag(&tag_bytes)` succeed,
+    /// guaranteeing zero unencrypted sensitive residue remains anywhere in `self.buf`.
+    #[inline]
+    pub(crate) fn clear_sensitive_after_in_place_encrypt(&mut self) {
+        if let Some((s, e)) = self.sensitive_range {
+            let left_end = e.min(self.head);
+            if s < left_end {
+                self.buf[s..left_end].zeroize();
+            }
+            let right_start = s.max(self.tail);
+            let right_end = e.min(self.buf.len());
+            if right_start < right_end {
+                self.buf[right_start..right_end].zeroize();
+            }
+            self.sensitive_range = None;
+        }
     }
 
     #[inline]
@@ -272,10 +410,21 @@ impl PacketBuf {
     pub(crate) fn raw_backing_bytes(&self) -> &[u8] {
         &self.buf
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn has_sensitive_range(&self) -> bool {
-        self.sensitive_range.is_some()
+impl From<Vec<u8>> for PacketBuf {
+    #[inline]
+    fn from(payload: Vec<u8>) -> Self {
+        Self::from_vec(payload)
+    }
+}
+
+impl TryFrom<PacketBuf> for Vec<u8> {
+    type Error = CoreError;
+
+    #[inline]
+    fn try_from(pkt: PacketBuf) -> Result<Self, Self::Error> {
+        pkt.into_vec()
     }
 }
 
@@ -359,12 +508,233 @@ mod tests {
         // Sensitive range automatically wipes backing storage on reset().
         let mut sens = PacketBuf::from_payload(b"sensitive-renew-token");
         sens.mark_payload_sensitive();
-        assert!(sens.has_sensitive_range());
+        assert!(sens.is_sensitive());
         sens.reset();
-        assert!(!sens.has_sensitive_range());
+        assert!(!sens.is_sensitive());
         assert!(
             sens.raw_backing_bytes().iter().all(|&b| b == 0),
             "backing storage must be zeroed on reset of sensitive PacketBuf"
         );
+    }
+
+    #[test]
+    fn mark_payload_sensitive_envelope_empty_noop_and_clone_inheritance() {
+        // Empty payload is a no-op.
+        let mut empty = PacketBuf::with_capacity(64);
+        empty.mark_payload_sensitive();
+        assert!(!empty.is_sensitive());
+
+        // Repeated calls expand tracked envelope across prepend/strip/extend/truncate.
+        let mut pkt = PacketBuf::from_payload(b"middle-secret");
+        pkt.mark_payload_sensitive();
+        assert!(pkt.is_sensitive());
+        pkt.prepend_header(b"HEAD-SECRET").unwrap();
+        pkt.extend_tail(b"TAIL-SECRET").unwrap();
+        pkt.mark_payload_sensitive();
+        // Strip header & truncate payload so secrets reside outside active [head..tail].
+        pkt.strip_header(11).unwrap();
+        pkt.strip_tail(11).unwrap();
+        pkt.truncate(4).unwrap();
+        assert!(pkt.is_sensitive());
+
+        // Clone inherits tracked sensitive range independently.
+        let mut cloned = pkt.clone();
+        assert!(cloned.is_sensitive());
+        pkt.reset();
+        assert!(!pkt.is_sensitive());
+        assert!(
+            pkt.raw_backing_bytes().iter().all(|&b| b == 0),
+            "expanded sensitive envelope (stripped headroom + truncated tail) MUST be zeroed"
+        );
+        // Clone stays sensitive and still wipes its own backing storage on reset.
+        assert!(cloned.is_sensitive());
+        cloned.reset();
+        assert!(!cloned.is_sensitive());
+        assert!(cloned.raw_backing_bytes().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn from_vec_margins_prefix_zeroize_spare_payload_and_capacity_preservation() {
+        // Empty Vec::new() reserves full headroom and tailroom.
+        let mut empty = PacketBuf::from_vec(Vec::new());
+        assert_eq!(empty.headroom(), HEADROOM_BYTES);
+        assert_eq!(empty.tailroom(), TAILROOM_BYTES);
+        assert!(empty.is_empty());
+        empty.reset();
+        assert_eq!(empty.spare_payload().len(), 0);
+
+        // Short payload (< HEADROOM_BYTES): leading 0..len prefix in headroom is zeroized.
+        let short_data = vec![0xAAu8; 17];
+        let short_pkt = PacketBuf::from_vec(short_data.clone());
+        assert_eq!(short_pkt.headroom(), HEADROOM_BYTES);
+        assert_eq!(short_pkt.tailroom(), TAILROOM_BYTES);
+        assert_eq!(short_pkt.payload(), short_data.as_slice());
+        assert!(
+            short_pkt.raw_backing_bytes()[..HEADROOM_BYTES]
+                .iter()
+                .all(|&b| b == 0),
+            "leading headroom prefix must be zeroized after right-shift"
+        );
+        assert!(
+            short_pkt.raw_backing_bytes()[HEADROOM_BYTES + 17..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // Long payload (> HEADROOM_BYTES) with pre-reserved capacity > len + 128.
+        let mut pre_reserved = Vec::with_capacity(512);
+        let long_payload: Vec<u8> = (0..100u8).map(|i| i.wrapping_add(1)).collect();
+        pre_reserved.extend_from_slice(&long_payload);
+        let orig_cap = pre_reserved.capacity();
+        assert!(orig_cap >= long_payload.len() + HEADROOM_BYTES + TAILROOM_BYTES);
+
+        let long_pkt: PacketBuf = pre_reserved.into();
+        assert_eq!(long_pkt.headroom(), HEADROOM_BYTES);
+        assert_eq!(long_pkt.tailroom(), TAILROOM_BYTES);
+        assert_eq!(long_pkt.payload(), long_payload.as_slice());
+        assert!(
+            long_pkt.raw_backing_bytes()[..HEADROOM_BYTES]
+                .iter()
+                .all(|&b| b == 0),
+            "overlapping leading headroom bytes must be zeroized after shift"
+        );
+
+        // Post-reset spare_payload() equals payload.len() (100), not Vec::capacity() (512).
+        let mut reset_copy = long_pkt.clone();
+        reset_copy.reset();
+        assert_eq!(reset_copy.spare_payload().len(), long_payload.len());
+
+        // Preserves Vec::capacity() across into_vec().
+        let extracted = long_pkt.into_vec().unwrap();
+        assert_eq!(extracted, long_payload);
+        assert_eq!(extracted.capacity(), orig_cap);
+    }
+
+    #[test]
+    fn into_vec_non_sensitive_and_fail_closed_sensitive_security_proofs() {
+        // Non-sensitive: fresh, prepended, stripped, empty, and TryFrom.
+        let mut pkt = PacketBuf::with_capacity(256);
+        pkt.spare_payload()[..8].copy_from_slice(b"12345678");
+        pkt.advance_payload(8).unwrap();
+        pkt.prepend_header(b"HDR:").unwrap();
+        pkt.extend_tail(b":TAG").unwrap();
+        let expected_cap = pkt.raw_backing_bytes().len();
+        let v1: Vec<u8> = Vec::try_from(pkt).unwrap();
+        assert_eq!(v1, b"HDR:12345678:TAG");
+        assert!(v1.capacity() >= expected_cap);
+
+        let mut stripped = PacketBuf::from_payload(b"XXpayloadYY");
+        stripped.strip_header(2).unwrap();
+        stripped.strip_tail(2).unwrap();
+        assert_eq!(stripped.into_vec().unwrap(), b"payload");
+
+        let empty = PacketBuf::with_capacity(32);
+        assert_eq!(empty.into_vec().unwrap(), Vec::<u8>::new());
+
+        // Sensitive fail-closed security proofs:
+        // 1. Marked packet -> InvalidParameter.
+        let mut s1 = PacketBuf::from_payload(b"secret-1");
+        s1.mark_payload_sensitive();
+        assert_eq!(s1.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 2. Marked then truncate(0) -> InvalidParameter.
+        let mut s2 = PacketBuf::from_payload(b"secret-2");
+        s2.mark_payload_sensitive();
+        s2.truncate(0).unwrap();
+        assert!(s2.is_empty());
+        assert!(s2.is_sensitive());
+        assert_eq!(s2.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 3. Marked then strip_header(len) -> InvalidParameter.
+        let mut s3 = PacketBuf::from_payload(b"secret-3");
+        s3.mark_payload_sensitive();
+        let n3 = s3.len();
+        s3.strip_header(n3).unwrap();
+        assert!(s3.is_empty());
+        assert!(s3.is_sensitive());
+        assert_eq!(s3.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 4. Marked then strip_tail(len) -> InvalidParameter.
+        let mut s3b = PacketBuf::from_payload(b"secret-3b");
+        s3b.mark_payload_sensitive();
+        let n3b = s3b.len();
+        s3b.strip_tail(n3b).unwrap();
+        assert!(s3b.is_sensitive());
+        assert_eq!(s3b.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 5. Marked then partial zeroize_range(0..half) -> InvalidParameter.
+        let mut s4 = PacketBuf::from_payload(b"secret-4");
+        s4.mark_payload_sensitive();
+        let half = s4.len() / 2;
+        s4.zeroize_range(0..half);
+        assert!(s4.is_sensitive());
+        assert_eq!(s4.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 6. Cloned marked packet -> InvalidParameter.
+        let mut s5 = PacketBuf::from_payload(b"secret-5");
+        s5.mark_payload_sensitive();
+        let s5_clone = s5.clone();
+        assert_eq!(Vec::try_from(s5_clone), Err(CoreError::InvalidParameter));
+        assert_eq!(s5.into_vec(), Err(CoreError::InvalidParameter));
+
+        // 7. Marked then zeroize_payload() -> is_sensitive() == false, into_vec() returns all-zero Ok.
+        let mut s6 = PacketBuf::from_payload(b"secret-6");
+        s6.mark_payload_sensitive();
+        s6.zeroize_payload();
+        assert!(!s6.is_sensitive());
+        let wiped = s6.into_vec().unwrap();
+        assert_eq!(wiped, vec![0u8; 8]);
+
+        // 8. Marked then reset() -> is_sensitive() == false, into_vec() returns empty Ok.
+        let mut s7 = PacketBuf::from_payload(b"secret-7");
+        s7.mark_payload_sensitive();
+        s7.reset();
+        assert!(!s7.is_sensitive());
+        let recycled = s7.into_vec().unwrap();
+        assert!(recycled.is_empty());
+    }
+
+    #[test]
+    fn partial_eq_is_payload_scoped_and_equivalence_relation_across_sensitivity() {
+        let a = PacketBuf::from_payload(b"same-payload");
+
+        // Different backing capacity (with_capacity(1500) + stale tail bytes after reset).
+        let mut b = PacketBuf::with_capacity(1500);
+        b.spare_payload()[..24].copy_from_slice(b"STALE-DATA-THAT-LINGERS!");
+        b.advance_payload(24).unwrap();
+        b.reset();
+        b.spare_payload()[..12].copy_from_slice(b"same-payload");
+        b.advance_payload(12).unwrap();
+
+        // Different head/tail offsets with dirty stripped headroom/tailroom residue.
+        let mut c = PacketBuf::from_payload(b"DIRTY-HDR-same-payload-DIRTY-TAG");
+        c.strip_header(10).unwrap();
+        c.strip_tail(10).unwrap();
+
+        // Sensitive copy of identical payload.
+        let mut d = PacketBuf::from_payload(b"same-payload");
+        d.mark_payload_sensitive();
+
+        // Reflexivity, symmetry, transitivity across all four representations.
+        let all = [&a, &b, &c, &d];
+        for x in all {
+            assert_eq!(x, x);
+            for y in all {
+                assert_eq!(x, y);
+                assert_eq!(y, x);
+            }
+        }
+
+        // Different payload content and different lengths with sensitive and non-sensitive operands.
+        let mut diff_same_len = PacketBuf::from_payload(b"same-payloaX");
+        let diff_len = PacketBuf::from_payload(b"same-payload!");
+        assert_ne!(a, diff_same_len);
+        assert_ne!(d, diff_same_len);
+        assert_ne!(diff_same_len, d);
+        assert_ne!(d, diff_len);
+        assert_ne!(diff_len, d);
+        diff_same_len.mark_payload_sensitive();
+        assert_ne!(d, diff_same_len);
+        assert_ne!(a, diff_same_len);
     }
 }

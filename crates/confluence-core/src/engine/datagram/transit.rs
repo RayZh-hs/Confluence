@@ -298,6 +298,11 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                         emit_hop_renew_ok(&mut ctrl, &left, caller_cid, ack_id, rem_ms);
                                     }
                                     VerifierRenewalAction::AuthorizeNew(new_id) => {
+                                        let Some((session_id, publication_id)) =
+                                            lease.verifier_ids()
+                                        else {
+                                            break Err(CoreError::Closed);
+                                        };
                                         let Ok(cred_owned) = Credential::from_slice(cred) else {
                                             continue;
                                         };
@@ -314,6 +319,8 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                                     },
                                                     credential: cred_owned.as_bytes(),
                                                     is_renewal: true,
+                                                    session_id,
+                                                    publication_id,
                                                 })
                                                 .await;
                                             (new_id, res)

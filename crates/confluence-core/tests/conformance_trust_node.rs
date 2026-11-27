@@ -18,7 +18,7 @@ use confluence_core::auth::{
 };
 use confluence_core::channel::{
     BoxedStream, ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, DatagramListener,
-    IntoStreamHalves, StreamReadExt, StreamWriteExt,
+    IntoStreamHalves, MtuWatch, StreamReadExt, StreamWriteExt, TrySendError,
 };
 use confluence_core::constants::DG_OVERHEAD;
 use confluence_core::handler::{
@@ -127,7 +127,11 @@ struct DatagramEcho {
 }
 
 impl DatagramEndpointHandler for DatagramEcho {
-    fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+    fn open(
+        &self,
+        _auth: SessionAuth,
+        _payload_mtu: MtuWatch,
+    ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
         let spawner = Arc::clone(&self.rt.runtime.spawner);
         Box::pin(async move {
             let pair = MemoryDatagramPair::pair(65_535);
@@ -287,7 +291,11 @@ fn intersect_authorizer_end_to_end_veto_ttl_gate_guards_and_live_claims() {
         observed: Arc<Mutex<Vec<(RoleClaim, ExtOnlyClaim)>>>,
     }
     impl DatagramEndpointHandler for ClaimObserverDg {
-        fn open(&self, mut auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            mut auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let obs = Arc::clone(&self.observed);
             let spawner = Arc::clone(&self.rt.runtime.spawner);
             Box::pin(async move {
@@ -1079,9 +1087,17 @@ fn outer_crate_pure_public_api_framed_carrier_custom_authorizer_and_multiscope_n
             self.inner.poll_send_ready(cx)
         }
 
-        fn try_send(&self, mut packet: PacketBuf) -> Result<(), CoreError> {
-            packet.prepend_header(&MAGIC)?;
-            self.inner.try_send(packet)
+        fn try_send(&self, mut packet: PacketBuf) -> Result<(), TrySendError> {
+            if let Err(err) = packet.prepend_header(&MAGIC) {
+                return Err(TrySendError::new(err, packet));
+            }
+            self.inner.try_send(packet).map_err(|mut err| {
+                let _ = err.packet.strip_header(FRAME_HDR_LEN);
+                if let CoreError::MtuTooSmall(m) = err.error {
+                    err.error = CoreError::MtuTooSmall(m.saturating_sub(FRAME_HDR_LEN as u16));
+                }
+                err
+            })
         }
 
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -1160,7 +1176,11 @@ fn outer_crate_pure_public_api_framed_carrier_custom_authorizer_and_multiscope_n
         seen: Arc<Mutex<Option<TenantId>>>,
     }
     impl DatagramEndpointHandler for TenantEcho {
-        fn open(&self, auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let t = auth.context::<TenantId>().map(|v| (*v).clone());
             *self.seen.lock().unwrap() = t;
             let spawner = Arc::clone(&self.rt.runtime.spawner);
@@ -1412,7 +1432,7 @@ fn regression_dg04_dying_port_during_adoption_never_blocks_link_id() {
         fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             self.inner.try_send(packet)
         }
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -1567,7 +1587,7 @@ fn regression_dg05_drop_standalone_scope_and_node_stops_pumps_and_releases_scope
         fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             Poll::Ready(Ok(()))
         }
-        fn try_send(&self, _packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, _packet: PacketBuf) -> Result<(), TrySendError> {
             Ok(())
         }
         fn poll_recv(&self, _cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -1947,4 +1967,2767 @@ fn regression_r2_dg02_unmount_prevents_duplicate_receive_pumps_for_same_link_id(
         .attach_datagram(Arc::clone(&dg_b2))
         .expect("R2-DG-02: reattach MUST succeed after last active circuit retires port");
     assert_eq!(scope_c.stats().active_datagram_ports, 1);
+}
+
+#[test]
+fn node_remove_scope_using_public_key_scope_kid() {
+    let tr = TestRuntime::new();
+    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_pk = scope.public_key();
+    let node = Node::builder(tr.runtime.clone()).build();
+
+    node.add_scope(Arc::clone(&scope)).unwrap();
+    assert_eq!(node.stats().mounted_scopes, 1);
+
+    // Derive ScopeKid strictly from PublicKey (no ScopeKeypair required) and unmount.
+    let removed = node.remove_scope(scope_pk.scope_kid());
+    assert!(removed.is_some());
+    assert_eq!(removed.unwrap().public_key(), scope_pk);
+    assert_eq!(node.stats().mounted_scopes, 0);
+    assert!(node.remove_scope(scope_pk.scope_kid()).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// PR-0001 — Blanket Arc<T> Sharing Across Scopes, Non-Clone Carriers/Listeners & Live Revocation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn blanket_arc_multiscope_non_clone_carriers_listeners_and_authorizer_revocation() {
+    use confluence_core::channel::{StreamCarrier, StreamListener};
+    use confluence_core::handler::DynamicTransit;
+    use confluence_core::testing::{
+        MemoryDatagramCarrier, MemoryDatagramListener, MemoryStreamCarrier, MemoryStreamListener,
+        memory_datagram_channel,
+    };
+
+    // Strictly non-Clone wrappers around MemoryStream*/MemoryDatagram* carriers and listeners.
+    struct NonCloneStreamCarrier(MemoryStreamCarrier);
+    impl StreamCarrier for NonCloneStreamCarrier {
+        type Stream = <MemoryStreamCarrier as StreamCarrier>::Stream;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            self.0.dial_stream(locator).await
+        }
+    }
+
+    struct NonCloneStreamListener(MemoryStreamListener);
+    impl StreamListener for NonCloneStreamListener {
+        type Stream = <MemoryStreamListener as StreamListener>::Stream;
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            self.0.accept().await
+        }
+    }
+
+    struct NonCloneDatagramCarrier(MemoryDatagramCarrier);
+    impl DatagramCarrier for NonCloneDatagramCarrier {
+        type Link = <MemoryDatagramCarrier as DatagramCarrier>::Link;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+            self.0.open_link(locator).await
+        }
+    }
+
+    struct NonCloneDatagramListener(MemoryDatagramListener);
+    impl DatagramListener for NonCloneDatagramListener {
+        type Link = <MemoryDatagramListener as DatagramListener>::Link;
+        async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+            self.0.accept_link().await
+        }
+    }
+
+    // Generic outer Authorizer decorator wrapping Arc<dyn Authorizer> and preserving revocations.
+    struct AuditAuthorizer<A: Authorizer> {
+        inner: A,
+        calls: Arc<AtomicUsize>,
+    }
+    impl<A: Authorizer> Authorizer for AuditAuthorizer<A> {
+        fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.authorize(req)
+        }
+        fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+            self.inner.revocation_streams()
+        }
+    }
+
+    struct RevocableAuth(RevocationSender);
+    impl Authorizer for RevocableAuth {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(60))) })
+        }
+        fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+            vec![self.0.subscribe()]
+        }
+    }
+
+    let tr = TestRuntime::new();
+
+    // Wire Arc<dyn Authorizer> -> AuditAuthorizer<Arc<dyn Authorizer>> into dest scope.
+    let (rev_tx, _rev_rx) = revocation_channel(8);
+    let base_auth: Arc<dyn Authorizer> = Arc::new(RevocableAuth(rev_tx.clone()));
+    let audit_calls = Arc::new(AtomicUsize::new(0));
+    let wrapped_auth = Arc::new(AuditAuthorizer {
+        inner: Arc::clone(&base_auth),
+        calls: Arc::clone(&audit_calls),
+    });
+
+    let origin_1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin_2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(wrapped_auth)
+        .build();
+    let node = Node::builder(tr.runtime.clone()).build();
+    node.add_scope(Arc::clone(&dest)).unwrap();
+
+    // Share ONE non-Clone StreamCarrier across TWO scopes AND StaticTransit/DynamicTransit,
+    // and pass Arc<NonCloneStreamListener> to Node::serve_stream_listener while retaining an Arc!
+    let (st_c_raw, st_l_raw, _st_mtu) = memory_stream_channel(16_384);
+    let st_carrier = Arc::new(NonCloneStreamCarrier(st_c_raw));
+    let st_listener = Arc::new(NonCloneStreamListener(st_l_raw));
+    origin_1
+        .register_stream_carrier("st", Arc::clone(&st_carrier))
+        .unwrap();
+    origin_2
+        .register_stream_carrier("st", Arc::clone(&st_carrier))
+        .unwrap();
+    let _st_static = StaticTransit::new(Arc::clone(&st_carrier), b"loc".to_vec());
+    let _st_dyn = DynamicTransit::new(Arc::clone(&st_carrier));
+
+    let node_st = Arc::clone(&node);
+    let st_l_srv = Arc::clone(&st_listener);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = node_st.serve_stream_listener(st_l_srv).await;
+    }));
+
+    // Share ONE non-Clone DatagramCarrier across TWO scopes AND StaticTransit/DynamicTransit,
+    // and pass Arc<NonCloneDatagramListener> to Node::serve_datagram_listener while retaining an Arc!
+    let (dg_c_raw, dg_l_raw, _dg_mtu) = memory_datagram_channel(1_500);
+    let dg_carrier = Arc::new(NonCloneDatagramCarrier(dg_c_raw));
+    let dg_listener = Arc::new(NonCloneDatagramListener(dg_l_raw));
+    origin_1
+        .register_datagram_carrier("dg", Arc::clone(&dg_carrier))
+        .unwrap();
+    origin_2
+        .register_datagram_carrier("dg", Arc::clone(&dg_carrier))
+        .unwrap();
+    let _dg_static = StaticTransit::new(Arc::clone(&dg_carrier), b"loc".to_vec());
+    let _dg_dyn = DynamicTransit::new(Arc::clone(&dg_carrier));
+
+    let node_dg = Arc::clone(&node);
+    let dg_l_srv = Arc::clone(&dg_listener);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = node_dg.serve_datagram_listener(dg_l_srv).await;
+    }));
+
+    // Publish Stream and Datagram echo endpoints on dest.
+    let _ep_st = dest
+        .publish_stream_endpoint("echo-st", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _ep_dg = dest
+        .publish_datagram_endpoint("echo-dg", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Both isolated origin scopes dial successfully through the shared non-Clone Arc carriers!
+    let mut st1 = tr
+        .spawner
+        .try_block_on(origin_1.dial_stream_via(
+            dest.public_key(),
+            "echo-st",
+            ExplicitPath::direct(1, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let mut st2 = tr
+        .spawner
+        .try_block_on(origin_2.dial_stream_via(
+            dest.public_key(),
+            "echo-st",
+            ExplicitPath::direct(2, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let dg1 = tr
+        .spawner
+        .try_block_on(origin_1.dial_datagram_via(
+            dest.public_key(),
+            "echo-dg",
+            1_200,
+            ExplicitPath::direct(3, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let dg2 = tr
+        .spawner
+        .try_block_on(origin_2.dial_datagram_via(
+            dest.public_key(),
+            "echo-dg",
+            1_200,
+            ExplicitPath::direct(4, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(audit_calls.load(Ordering::SeqCst), 4);
+
+    // Smoke echo on both scopes before revocation.
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            st1.write_all(b"hi1").await?;
+            let mut b = [0u8; 3];
+            st1.read_exact(&mut b).await?;
+            assert_eq!(&b, b"hi1");
+            dg2.send(PacketBuf::from_payload(b"dg2"))?;
+            assert_eq!(dg2.recv().await?.payload(), b"dg2");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // Emit Revocation::Peer(origin_1) -> MUST forward through AuditAuthorizer<Arc<dyn Authorizer>>
+    // and instantly revoke origin_1's sessions while leaving origin_2 alive!
+    rev_tx.send(Revocation::Peer(origin_1.public_key()));
+    tr.drive_until_idle();
+
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        tr.spawner.try_block_on(st1.read(&mut buf)),
+        Some(Err(CoreError::Revoked)),
+        "PR-0001: Revocation::Peer MUST forward through Arc<dyn Authorizer> into ScopeInstance"
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(dg1.recv()),
+        Some(Err(CoreError::Revoked)),
+        "PR-0001: Revocation::Peer MUST instantly close origin_1 datagram session"
+    );
+
+    // origin_2 is still alive until Revocation::All fires!
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            st2.write_all(b"ok2").await?;
+            let mut b = [0u8; 3];
+            st2.read_exact(&mut b).await?;
+            assert_eq!(&b, b"ok2");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    rev_tx.send(Revocation::All);
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(st2.read(&mut buf)),
+        Some(Err(CoreError::Revoked)),
+        "PR-0001: Revocation::All MUST forward through Arc<dyn Authorizer>"
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(dg2.recv()),
+        Some(Err(CoreError::Revoked)),
+        "PR-0001: Revocation::All MUST close origin_2 datagram session"
+    );
+
+    // Retained Arc listener handles remain accessible cleanly.
+    assert!(Arc::strong_count(&st_listener) >= 1);
+    assert!(Arc::strong_count(&dg_listener) >= 1);
+}
+
+// ---------------------------------------------------------------------------
+// PR-0004 — Multi-Scope / Node-Wide Detach Isolation, Adoption & Draining-Pump Handoff
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0004_multiscope_and_node_wide_detach_isolation_and_adoption_continuity() {
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let node = Node::builder(tr.runtime.clone()).build();
+    node.add_scope(Arc::clone(&scope_a)).unwrap();
+    node.add_scope(Arc::clone(&scope_b)).unwrap();
+
+    let (dg_c, _dg_l, _a, link_b, _af, _bf) = dg_pair_channel(1_500);
+    origin.register_datagram_carrier("dg", dg_c).unwrap();
+    let _ep_a = scope_a
+        .publish_datagram_endpoint("echo", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+    let _ep_b = scope_b
+        .publish_datagram_endpoint("echo", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+
+    // Attach the exact same LinkId via scope_a, scope_b, AND node (all deduplicated into 1 port).
+    let link_id = link_b.link_id();
+    let _ing_a = scope_a.attach_datagram(Arc::clone(&link_b)).unwrap();
+    let ing_b = scope_b.attach_datagram(Arc::clone(&link_b)).unwrap();
+    let _ing_node = node.attach_datagram(Arc::clone(&link_b)).unwrap();
+    tr.drive_until_idle();
+    assert_eq!(node.stats().active_datagram_ports, 1);
+
+    // 1. Detach scope_a via `scope_a.detach_datagram(link_id)`: removes ONLY scope_a.
+    assert!(scope_a.detach_datagram(link_id));
+    assert!(!scope_a.detach_datagram(link_id));
+    assert_eq!(node.stats().active_datagram_ports, 1);
+
+    // 2. Detach node-wide via `node.detach_datagram(link_id)`: clears ONLY `node_wide`, leaving
+    //    `scope_b` intact while `scope_a` can no longer receive inbound setups on `link_id`!
+    assert!(node.detach_datagram(link_id));
+    assert!(!node.detach_datagram(link_id));
+    assert_eq!(node.stats().active_datagram_ports, 1);
+
+    // `scope_b` still accepts inbound setups cleanly!
+    let dg_b = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            scope_b.public_key(),
+            "echo",
+            1_200,
+            ExplicitPath::direct(1, "dg", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            dg_b.send(PacketBuf::from_payload(b"b-still-ok"))?;
+            assert_eq!(dg_b.recv().await?.payload(), b"b-still-ok");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(dg_b);
+    tr.drive_until_idle();
+
+    // `scope_a` is no longer reachable on `link_id` -> unknown-scope drop -> Timeout!
+    let mut dial_a = Box::pin(origin.dial_datagram_via(
+        scope_a.public_key(),
+        "echo",
+        1_200,
+        ExplicitPath::direct(2, "dg", b"a".to_vec()),
+    ));
+    let mut res_a = None;
+    for _ in 0..8 {
+        tr.drive_until_idle();
+        let w = core::task::Waker::noop();
+        let mut cx = Context::from_waker(w);
+        if let Poll::Ready(r) = core::future::Future::poll(dial_a.as_mut(), &mut cx) {
+            res_a = Some(r);
+            break;
+        }
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+    assert_eq!(res_a.unwrap().unwrap_err(), CoreError::Timeout);
+
+    // 3. Detaching `scope_b` via `ing_b.detach()` finally retires the idle port!
+    ing_b.detach();
+    assert_eq!(node.stats().active_datagram_ports, 0);
+    assert_eq!(
+        tr.spawner.try_block_on(ing_b.closed()),
+        Some(CoreError::Closed)
+    );
+
+    // 4. Standalone-to-Node adoption continuity: attach links standalone, retain `DatagramIngress`,
+    //    mount onto `Node`, then detach via BOTH `ingress.detach()` and `scope.detach_datagram()`!
+    let scope_s = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let link_s1 = MemoryDatagramPair::pair(1_500).a;
+    let link_s2 = MemoryDatagramPair::pair(1_500).a;
+    let ing_s1 = scope_s.attach_datagram(Arc::clone(&link_s1)).unwrap();
+    let ing_s2 = scope_s.attach_datagram(Arc::clone(&link_s2)).unwrap();
+    tr.drive_until_idle();
+    assert_eq!(scope_s.stats().active_datagram_ports, 2);
+
+    node.add_scope(Arc::clone(&scope_s)).unwrap();
+    assert_eq!(node.stats().active_datagram_ports, 2);
+
+    // Adopted port 1 detaches cleanly via pre-adoption `DatagramIngress::detach()`!
+    ing_s1.detach();
+    assert_eq!(node.stats().active_datagram_ports, 1);
+    assert_eq!(
+        tr.spawner.try_block_on(ing_s1.closed()),
+        Some(CoreError::Closed)
+    );
+
+    // Adopted port 2 detaches cleanly via `ScopeInstance::detach_datagram()`!
+    assert!(scope_s.detach_datagram(link_s2.link_id()));
+    assert!(!scope_s.detach_datagram(link_s2.link_id()));
+    assert_eq!(node.stats().active_datagram_ports, 0);
+    assert_eq!(
+        tr.spawner.try_block_on(ing_s2.closed()),
+        Some(CoreError::Closed)
+    );
+}
+
+#[test]
+fn pr0004_same_tick_unmount_node_drop_and_add_scope_draining_pump_busy() {
+    struct SingleLinkCarrier(Arc<MemoryDatagramLink>);
+    impl DatagramCarrier for SingleLinkCarrier {
+        type Link = Arc<MemoryDatagramLink>;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    // Part A: `Node::remove_scope` (followed immediately by `drop(node)`!) retires scope's port ->
+    // same-tick inbound `attach_datagram` AND outbound dial over the same `LinkId` on the restored
+    // standalone scope BOTH fail with `CoreError::Busy`, then succeed once pump exits!
+    {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        node.add_scope(Arc::clone(&scope)).unwrap();
+
+        let pair = MemoryDatagramPair::pair(1_500);
+        let link_0 = pair.a;
+        scope
+            .register_datagram_carrier("same", SingleLinkCarrier(Arc::clone(&link_0)))
+            .unwrap();
+        let ing = scope.attach_datagram(Arc::clone(&link_0)).unwrap();
+        tr.drive_until_idle();
+
+        // Remove scope AND drop node on the exact same tick before driving woken pump!
+        let _removed = node.remove_scope(scope.scope_kid()).unwrap();
+        drop(node);
+
+        // Same-tick inbound re-attach MUST return Busy!
+        assert_eq!(
+            scope.attach_datagram(Arc::clone(&link_0)).err(),
+            Some(CoreError::Busy),
+            "same-tick inbound re-attach after remove_scope + Node::drop must return Busy"
+        );
+        // Same-tick outbound dial over the exact same `link_0` MUST return Busy (never spawn 2nd pump)!
+        // Use a single poll before driving the executor so the woken pump hasn't exited yet!
+        let dummy_peer = ScopeKeypair::generate().public_key();
+        let mut dial_fut = Box::pin(scope.dial_datagram_staged_via(
+            dummy_peer,
+            "ep",
+            1_200,
+            ExplicitPath::direct(1, "same", b"x".to_vec()),
+        ));
+        let dial_poll = {
+            let w = core::task::Waker::noop();
+            let mut cx = Context::from_waker(w);
+            core::future::Future::poll(dial_fut.as_mut(), &mut cx)
+        };
+        assert!(
+            matches!(dial_poll, Poll::Ready(Err(CoreError::Busy))),
+            "same-tick outbound attach after remove_scope must return Busy, got {dial_poll:?}"
+        );
+
+        // Once woken pump finishes exiting, re-attach succeeds immediately!
+        assert_eq!(
+            tr.spawner.try_block_on(ing.closed()),
+            Some(CoreError::Closed)
+        );
+        let ing2 = scope
+            .attach_datagram(Arc::clone(&link_0))
+            .expect("re-attach after pump exit must succeed");
+        ing2.detach();
+        assert_eq!(
+            tr.spawner.try_block_on(ing2.closed()),
+            Some(CoreError::Closed)
+        );
+    }
+
+    // Part B: `Node::drop` directly while scope is mounted -> same-tick inbound & outbound
+    // re-attach on restored standalone scope BOTH return Busy, then succeed after pump exits!
+    {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        node.add_scope(Arc::clone(&scope)).unwrap();
+
+        let link_0 = MemoryDatagramPair::pair(1_500).a;
+        scope
+            .register_datagram_carrier("same", SingleLinkCarrier(Arc::clone(&link_0)))
+            .unwrap();
+        let ing = scope.attach_datagram(Arc::clone(&link_0)).unwrap();
+        tr.drive_until_idle();
+
+        drop(node); // triggers shutdown_ingress + unmount_from_dropped_node!
+
+        assert_eq!(
+            scope.attach_datagram(Arc::clone(&link_0)).err(),
+            Some(CoreError::Busy),
+            "same-tick inbound re-attach after Node::drop must return Busy"
+        );
+        let dummy_peer = ScopeKeypair::generate().public_key();
+        let mut dial_fut = Box::pin(scope.dial_datagram_staged_via(
+            dummy_peer,
+            "ep",
+            1_200,
+            ExplicitPath::direct(2, "same", b"x".to_vec()),
+        ));
+        let dial_poll = {
+            let w = core::task::Waker::noop();
+            let mut cx = Context::from_waker(w);
+            core::future::Future::poll(dial_fut.as_mut(), &mut cx)
+        };
+        assert!(
+            matches!(dial_poll, Poll::Ready(Err(CoreError::Busy))),
+            "same-tick outbound attach after Node::drop must return Busy, got {dial_poll:?}"
+        );
+
+        assert_eq!(
+            tr.spawner.try_block_on(ing.closed()),
+            Some(CoreError::Closed)
+        );
+        let ing2 = scope
+            .attach_datagram(Arc::clone(&link_0))
+            .expect("re-attach after Node::drop pump exit must succeed");
+        ing2.detach();
+        assert_eq!(
+            tr.spawner.try_block_on(ing2.closed()),
+            Some(CoreError::Closed)
+        );
+    }
+
+    // Part C: `Node::add_scope` (`adopt_from` Step 1) fails with `CoreError::Busy` when `Node`
+    // has a live draining pump for a `LinkId` currently active on the standalone scope!
+    {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+
+        let link_0 = MemoryDatagramPair::pair(1_500).a;
+        let node_ing = node.attach_datagram(Arc::clone(&link_0)).unwrap();
+        tr.drive_until_idle();
+        node_ing.detach(); // `node` has live draining pump for `link_0` (not yet driven)!
+
+        let scope_ing = scope.attach_datagram(Arc::clone(&link_0)).unwrap();
+        assert_eq!(
+            node.add_scope(Arc::clone(&scope)),
+            Err(CoreError::Busy),
+            "Node::add_scope must return Busy when Node has a live draining pump for scope's LinkId"
+        );
+
+        // Drive `node`'s woken pump to exit -> `Node::add_scope` now succeeds cleanly!
+        assert_eq!(
+            tr.spawner.try_block_on(node_ing.closed()),
+            Some(CoreError::Closed)
+        );
+        node.add_scope(Arc::clone(&scope))
+            .expect("Node::add_scope must succeed once draining pump exits");
+        scope_ing.detach();
+        assert_eq!(
+            tr.spawner.try_block_on(scope_ing.closed()),
+            Some(CoreError::Closed)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR-0003 — Scope & Node Lifecycle Management (3A, 3B, 3C)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0003_3a_carrier_unregistration_re_registration_active_drain_and_transit_isolation() {
+    use confluence_core::auth::{CredentialProvider, CredentialRequest};
+    use confluence_core::channel::StreamCarrier;
+    use confluence_core::handler::DynamicTransit;
+    use confluence_core::testing::{MemoryStreamCarrier, memory_datagram_channel};
+    use confluence_core::Credential;
+
+    struct CountingCreds(Arc<AtomicUsize>);
+    impl CredentialProvider for CountingCreds {
+        fn credential<'a>(
+            &'a self,
+            _req: CredentialRequest<'a>,
+        ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Credential::empty()) })
+        }
+    }
+
+    struct DropTrackStreamCarrier {
+        inner: MemoryStreamCarrier,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropTrackStreamCarrier {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl StreamCarrier for DropTrackStreamCarrier {
+        type Stream = <MemoryStreamCarrier as StreamCarrier>::Stream;
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            self.inner.dial_stream(locator).await
+        }
+    }
+
+    // Distinct concrete Stream carrier type for hot-swap verification.
+    struct AltStreamCarrier(MemoryStreamCarrier, Arc<AtomicUsize>);
+    impl StreamCarrier for AltStreamCarrier {
+        type Stream = <MemoryStreamCarrier as StreamCarrier>::Stream;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.dial_stream(locator).await
+        }
+    }
+
+    struct DropTrackDgCarrier {
+        inner: SharedDgCarrier,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropTrackDgCarrier {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl DatagramCarrier for DropTrackDgCarrier {
+        type Link = <SharedDgCarrier as DatagramCarrier>::Link;
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+            self.inner.open_link(locator).await
+        }
+    }
+
+    // Distinct concrete Datagram carrier type for hot-swap verification.
+    struct AltDgCarrier(SharedDgCarrier, Arc<AtomicUsize>);
+    impl DatagramCarrier for AltDgCarrier {
+        type Link = <SharedDgCarrier as DatagramCarrier>::Link;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.open_link(locator).await
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let cred_calls = Arc::new(AtomicUsize::new(0));
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_credentials(Arc::new(CountingCreds(Arc::clone(&cred_calls))))
+        .build();
+    let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    // Absent / invalid names return false with zero side effects.
+    assert!(!origin.unregister_stream_carrier("nonexistent"));
+    assert!(!origin.unregister_stream_carrier(""));
+    assert!(!origin.unregister_stream_carrier(&"a".repeat(256)));
+    assert!(!origin.unregister_datagram_carrier("nonexistent"));
+    assert!(!origin.unregister_datagram_carrier(""));
+    assert!(!origin.unregister_datagram_carrier(&"b".repeat(256)));
+
+    // Set up origin -> dest Stream & Datagram channels + relay -> dest shared Arc channels.
+    let (st_c1, st_l1, _) = memory_stream_channel(16_384);
+    let (st_c2, st_l2, _) = memory_stream_channel(16_384);
+    let (dg_c1, _dg_l1, _, dg_b1, _, _) = dg_pair_channel(1_500);
+    let (dg_c2, _dg_l2, _, dg_b2, _, _) = dg_pair_channel(1_500);
+
+    let st_drops = Arc::new(AtomicUsize::new(0));
+    let dg_drops = Arc::new(AtomicUsize::new(0));
+    origin
+        .register_stream_carrier(
+            "st",
+            DropTrackStreamCarrier {
+                inner: st_c1,
+                drops: Arc::clone(&st_drops),
+            },
+        )
+        .unwrap();
+    origin
+        .register_datagram_carrier(
+            "dg",
+            DropTrackDgCarrier {
+                inner: dg_c1,
+                drops: Arc::clone(&dg_drops),
+            },
+        )
+        .unwrap();
+
+    // Also register a shared Arc<MemoryStreamCarrier> & Arc<MemoryDatagramCarrier> on `relay`
+    // AND publish StaticTransit + DynamicTransit sharing those exact Arcs!
+    let (r_st_c, r_st_l, _) = memory_stream_channel(16_384);
+    let (r_dg_c, r_dg_l, _) = memory_datagram_channel(1_500);
+    let shared_st_arc = Arc::new(r_st_c);
+    let shared_dg_arc = Arc::new(r_dg_c);
+    relay
+        .register_stream_carrier("out-st", Arc::clone(&shared_st_arc))
+        .unwrap();
+    relay
+        .register_datagram_carrier("out-dg", Arc::clone(&shared_dg_arc))
+        .unwrap();
+    let _g_st_static = relay
+        .publish_stream_transit("hop-st", Arc::new(StaticTransit::new(Arc::clone(&shared_st_arc), b"d".to_vec())))
+        .unwrap();
+    let _g_st_dyn = relay
+        .publish_stream_transit_prefix("dyn-st/", Arc::new(DynamicTransit::new(Arc::clone(&shared_st_arc))))
+        .unwrap();
+    let _g_dg_static = relay
+        .publish_datagram_transit("hop-dg", Arc::new(StaticTransit::new(Arc::clone(&shared_dg_arc), b"d".to_vec())))
+        .unwrap();
+    let _g_dg_dyn = relay
+        .publish_datagram_transit_prefix("dyn-dg/", Arc::new(DynamicTransit::new(Arc::clone(&shared_dg_arc))))
+        .unwrap();
+
+    let (o_to_r_st_c, o_to_r_st_l, _) = memory_stream_channel(16_384);
+    let (o_to_r_dg_c, _o_to_r_dg_l, _, o_to_r_dg_b, _, _) = dg_pair_channel(1_500);
+    origin.register_stream_carrier("to-r-st", o_to_r_st_c).unwrap();
+    origin.register_datagram_carrier("to-r-dg", o_to_r_dg_c).unwrap();
+
+    let _ep_st = dest
+        .publish_stream_endpoint("echo-st", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _ep_dg = dest
+        .publish_datagram_endpoint("echo-dg", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+
+    for l in [st_l1, st_l2, r_st_l] {
+        let d = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d.serve_stream_listener(l).await;
+        }));
+    }
+    {
+        let r = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = r.serve_stream_listener(o_to_r_st_l).await;
+        }));
+    }
+    let _ing_b1 = dest.attach_datagram(dg_b1).unwrap();
+    let _ing_b2 = dest.attach_datagram(dg_b2).unwrap();
+    {
+        let d = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d.serve_datagram_listener(r_dg_l).await;
+        }));
+    }
+    let _ing_r = relay.attach_datagram(o_to_r_dg_b).unwrap();
+    tr.drive_until_idle();
+
+    // Establish active Stream & Datagram sessions on origin before unregistering.
+    let mut active_st = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo-st",
+            ExplicitPath::direct(1, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let active_dg = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo-dg",
+            1_200,
+            ExplicitPath::direct(2, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    assert_eq!(st_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(dg_drops.load(Ordering::SeqCst), 0);
+
+    // Unregister both carriers -> returns true once, then false idempotently, and drops old carrier Arcs!
+    assert!(origin.unregister_stream_carrier("st"));
+    assert!(!origin.unregister_stream_carrier("st"));
+    assert!(origin.unregister_datagram_carrier("dg"));
+    assert!(!origin.unregister_datagram_carrier("dg"));
+    assert_eq!(
+        st_drops.load(Ordering::SeqCst),
+        1,
+        "Stream carrier Arc must drop immediately once unregistered and no in-flight dial holds it"
+    );
+    assert_eq!(
+        dg_drops.load(Ordering::SeqCst),
+        1,
+        "Datagram carrier Arc must drop immediately once unregistered and no in-flight dial holds it"
+    );
+
+    // Already-established Stream and Datagram sessions continue exchanging payloads cleanly!
+    let active_ok = tr.spawner.try_block_on(async {
+        active_st.write_all(b"still-live").await?;
+        let mut buf = [0u8; 10];
+        active_st.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"still-live");
+
+        active_dg.send(PacketBuf::from_payload(b"dg-live"))?;
+        assert_eq!(active_dg.recv().await?.payload(), b"dg-live");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(active_ok, Some(Ok(())));
+
+    // Subsequent dials fail with Unpublished BEFORE invoking CredentialProvider (0 credential calls)!
+    let creds_before = cred_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        tr.spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "echo-st",
+                ExplicitPath::direct(3, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .err(),
+        Some(CoreError::Unpublished)
+    );
+    assert_eq!(
+        tr.spawner
+            .try_block_on(origin.dial_datagram_via(
+                dest.public_key(),
+                "echo-dg",
+                1_200,
+                ExplicitPath::direct(4, "dg", b"d".to_vec()),
+            ))
+            .unwrap()
+            .err(),
+        Some(CoreError::Unpublished)
+    );
+    assert_eq!(
+        cred_calls.load(Ordering::SeqCst),
+        creds_before,
+        "Unregistered carrier must fail with Unpublished BEFORE invoking CredentialProvider"
+    );
+
+    // Re-register the EXACT same logical names with DIFFERENT concrete carrier types -> routes to new!
+    let alt_st_dials = Arc::new(AtomicUsize::new(0));
+    let alt_dg_dials = Arc::new(AtomicUsize::new(0));
+    origin
+        .register_stream_carrier("st", AltStreamCarrier(st_c2, Arc::clone(&alt_st_dials)))
+        .unwrap();
+    origin
+        .register_datagram_carrier("dg", AltDgCarrier(dg_c2, Arc::clone(&alt_dg_dials)))
+        .unwrap();
+
+    let mut st2 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo-st",
+            ExplicitPath::direct(5, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let dg2 = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo-dg",
+            1_200,
+            ExplicitPath::direct(6, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(alt_st_dials.load(Ordering::SeqCst), 1);
+    assert_eq!(alt_dg_dials.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            st2.write_all(b"new-st").await?;
+            let mut b = [0u8; 6];
+            st2.read_exact(&mut b).await?;
+            assert_eq!(&b, b"new-st");
+            dg2.send(PacketBuf::from_payload(b"new-dg"))?;
+            assert_eq!(dg2.recv().await?.payload(), b"new-dg");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // Unregistering outbound carriers on `relay` MUST NOT affect published StaticTransit or DynamicTransit!
+    assert!(relay.unregister_stream_carrier("out-st"));
+    assert!(relay.unregister_datagram_carrier("out-dg"));
+    let relay_path_st_static = ExplicitPath::direct(7, "to-r-st", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "hop-st")]);
+    let relay_path_st_dyn = ExplicitPath::direct(8, "to-r-st", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "dyn-st/d")]);
+    let relay_path_dg_static = ExplicitPath::direct(9, "to-r-dg", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "hop-dg")]);
+    let relay_path_dg_dyn = ExplicitPath::direct(10, "to-r-dg", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "dyn-dg/d")]);
+
+    for p in [relay_path_st_static, relay_path_st_dyn] {
+        let mut s = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(dest.public_key(), "echo-st", p))
+            .unwrap()
+            .unwrap();
+        let res = tr.spawner.try_block_on(async {
+            s.write_all(b"tr-ok").await?;
+            let mut b = [0u8; 5];
+            s.read_exact(&mut b).await?;
+            assert_eq!(&b, b"tr-ok");
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(res, Some(Ok(())));
+    }
+    for p in [relay_path_dg_static, relay_path_dg_dyn] {
+        let d = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(dest.public_key(), "echo-dg", 1_200, p))
+            .unwrap()
+            .unwrap();
+        let res = tr.spawner.try_block_on(async {
+            d.send(PacketBuf::from_payload(b"dg-tr"))?;
+            assert_eq!(d.recv().await?.payload(), b"dg-tr");
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(res, Some(Ok(())));
+    }
+
+    drop(active_st);
+    drop(active_dg);
+    drop(st2);
+    drop(dg2);
+    tr.drive_until_idle();
+}
+
+#[test]
+fn pr0003_3a_reentrant_carrier_drop_does_not_deadlock() {
+    use confluence_core::channel::StreamCarrier;
+    use confluence_core::testing::{MemoryStreamCarrier, memory_datagram_channel};
+    use confluence_core::PublishGuard;
+
+    struct ReentrantStreamCarrier {
+        inner: MemoryStreamCarrier,
+        scope: confluence_core::WeakScope,
+        sibling: &'static str,
+        guard: Mutex<Option<PublishGuard>>,
+        ran: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantStreamCarrier {
+        fn drop(&mut self) {
+            if let Some(scope) = self.scope.upgrade() {
+                assert!(scope.unregister_stream_carrier(self.sibling));
+            }
+            let _ = self.guard.lock().unwrap().take();
+            self.ran.store(true, Ordering::SeqCst);
+        }
+    }
+    impl StreamCarrier for ReentrantStreamCarrier {
+        type Stream = <MemoryStreamCarrier as StreamCarrier>::Stream;
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            self.inner.dial_stream(locator).await
+        }
+    }
+
+    struct ReentrantDgCarrier {
+        inner: confluence_core::testing::MemoryDatagramCarrier,
+        scope: confluence_core::WeakScope,
+        sibling: &'static str,
+        guard: Mutex<Option<PublishGuard>>,
+        ran: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantDgCarrier {
+        fn drop(&mut self) {
+            if let Some(scope) = self.scope.upgrade() {
+                assert!(scope.unregister_datagram_carrier(self.sibling));
+            }
+            let _ = self.guard.lock().unwrap().take();
+            self.ran.store(true, Ordering::SeqCst);
+        }
+    }
+    impl DatagramCarrier for ReentrantDgCarrier {
+        type Link = <confluence_core::testing::MemoryDatagramCarrier as DatagramCarrier>::Link;
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+            self.inner.open_link(locator).await
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+
+    let (st_c1, _, _) = memory_stream_channel(16_384);
+    let (st_c2, _, _) = memory_stream_channel(16_384);
+    let (dg_c1, _, _) = memory_datagram_channel(1_500);
+    let (dg_c2, _, _) = memory_datagram_channel(1_500);
+
+    let g_st = scope
+        .publish_stream_endpoint("ep-st", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let g_dg = scope
+        .publish_datagram_endpoint("ep-dg", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+
+    let st_ran = Arc::new(AtomicBool::new(false));
+    let dg_ran = Arc::new(AtomicBool::new(false));
+
+    scope.register_stream_carrier("sib-st", st_c2).unwrap();
+    scope
+        .register_stream_carrier(
+            "outer-st",
+            ReentrantStreamCarrier {
+                inner: st_c1,
+                scope: scope.downgrade(),
+                sibling: "sib-st",
+                guard: Mutex::new(Some(g_st)),
+                ran: Arc::clone(&st_ran),
+            },
+        )
+        .unwrap();
+
+    scope.register_datagram_carrier("sib-dg", dg_c2).unwrap();
+    scope
+        .register_datagram_carrier(
+            "outer-dg",
+            ReentrantDgCarrier {
+                inner: dg_c1,
+                scope: scope.downgrade(),
+                sibling: "sib-dg",
+                guard: Mutex::new(Some(g_dg)),
+                ran: Arc::clone(&dg_ran),
+            },
+        )
+        .unwrap();
+
+    // Must drop retired Arc strictly outside TrustState write lock -> zero deadlock!
+    assert!(scope.unregister_stream_carrier("outer-st"));
+    assert!(st_ran.load(Ordering::SeqCst));
+    assert!(!scope.unregister_stream_carrier("sib-st"));
+
+    assert!(scope.unregister_datagram_carrier("outer-dg"));
+    assert!(dg_ran.load(Ordering::SeqCst));
+    assert!(!scope.unregister_datagram_carrier("sib-dg"));
+
+    // Both PublishGuards were dropped inside the carrier destructors -> names can be re-published!
+    let _g_st2 = scope
+        .publish_stream_endpoint("ep-st", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _g_dg2 = scope
+        .publish_datagram_endpoint("ep-dg", 1_200, Arc::new(DatagramEcho { rt: tr }))
+        .unwrap();
+}
+
+#[test]
+fn pr0003_3b_revoke_endpoint_synchronous_toctou_and_is_vetoed() {
+    struct RevocableAllow {
+        tx: RevocationSender,
+    }
+    impl Authorizer for RevocableAllow {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(60))) })
+        }
+        fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+            vec![self.tx.subscribe()]
+        }
+    }
+
+    struct GatedAuthorizer {
+        entered: Arc<AtomicBool>,
+        gate: Mutex<Option<async_channel::Receiver<()>>>,
+    }
+    impl Authorizer for GatedAuthorizer {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            self.entered.store(true, Ordering::SeqCst);
+            let rx = self.gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(rx) = rx {
+                    let _ = rx.recv().await;
+                }
+                Ok(Lease::new(Duration::from_secs(60)))
+            })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let (rev_tx, _rev_rx) = revocation_channel(8);
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(RevocableAllow { tx: rev_tx.clone() }))
+        .build();
+
+    let (st_c, st_l, _) = memory_stream_channel(16_384);
+    let (dg_c, _dg_l, _, dg_b, _, _) = dg_pair_channel(1_500);
+    origin.register_stream_carrier("st", st_c).unwrap();
+    origin.register_datagram_carrier("dg", dg_c).unwrap();
+    let d_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d_srv.serve_stream_listener(st_l).await;
+    }));
+    let _ing = dest.attach_datagram(dg_b).unwrap();
+
+    let _g_ep = dest
+        .publish_stream_endpoint("ep", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _g_other = dest
+        .publish_stream_endpoint("other", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _g_dg = dest
+        .publish_datagram_endpoint("ep-dg", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Open active sessions on "ep", "other", and "ep-dg".
+    let mut s_ep = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep",
+            ExplicitPath::direct(1, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let mut s_other = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "other",
+            ExplicitPath::direct(2, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_ep = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg",
+            1_200,
+            ExplicitPath::direct(3, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Synchronous `revoke_endpoint("ep")` revokes "ep" with Unpublished, leaves "other" & "ep-dg"
+    // alive, increments `revocations_endpoint_total`, and keeps "ep" published!
+    let before_rev = dest.stats().revocations_endpoint_total;
+    dest.revoke_endpoint("ep");
+    assert_eq!(dest.stats().revocations_endpoint_total, before_rev + 1);
+    tr.drive_until_idle();
+
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        tr.spawner.try_block_on(s_ep.read(&mut buf)),
+        Some(Err(CoreError::Unpublished))
+    );
+    // "other" unaffected!
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            s_other.write_all(b"ping").await?;
+            let mut b = [0u8; 4];
+            s_other.read_exact(&mut b).await?;
+            assert_eq!(&b, b"ping");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    // "ep" remains published so fresh dial succeeds immediately!
+    let mut s_ep_fresh = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep",
+            ExplicitPath::direct(4, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            s_ep_fresh.write_all(b"ok").await?;
+            let mut b = [0u8; 2];
+            s_ep_fresh.read_exact(&mut b).await?;
+            assert_eq!(&b, b"ok");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // Synchronous `revoke_endpoint("ep-dg")` terminates active Datagram session with Unpublished
+    // and allows immediate re-dial!
+    dest.revoke_endpoint("ep-dg");
+    assert_eq!(dest.stats().revocations_endpoint_total, before_rev + 2);
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(d_ep.recv()),
+        Some(Err(CoreError::Unpublished))
+    );
+    let d_ep_fresh = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg",
+            1_200,
+            ExplicitPath::direct(5, "dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            d_ep_fresh.send(PacketBuf::from_payload(b"dg-ok"))?;
+            assert_eq!(d_ep_fresh.recv().await?.payload(), b"dg-ok");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // TOCTOU race check: calling `revoke_endpoint("ep")` while `Authorizer::authorize` is in flight
+    // aborts the racing admission with `CoreError::Revoked`!
+    let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
+    let entered = Arc::new(AtomicBool::new(false));
+    let dest_toctou = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuthorizer {
+            entered: Arc::clone(&entered),
+            gate: Mutex::new(Some(gate_rx)),
+        }))
+        .build();
+    let (st_tc, st_tl, _) = memory_stream_channel(16_384);
+    origin.register_stream_carrier("toctou", st_tc).unwrap();
+    let dt_srv = Arc::clone(&dest_toctou);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dt_srv.serve_stream_listener(st_tl).await;
+    }));
+    let _g_toctou = dest_toctou
+        .publish_stream_endpoint("ep", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    tr.drive_until_idle();
+
+    let (dial_res_tx, dial_res_rx) = async_channel::bounded(1);
+    let orig_c = Arc::clone(&origin);
+    let dt_pk = dest_toctou.public_key();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let res = orig_c
+            .dial_stream_via(dt_pk, "ep", ExplicitPath::direct(6, "toctou", b"d".to_vec()))
+            .await
+            .map(|_| ());
+        let _ = dial_res_tx.try_send(res);
+    }));
+    tr.drive_until_idle();
+    assert!(entered.load(Ordering::SeqCst), "Authorizer must be paused in flight");
+
+    // Fire synchronous `revoke_endpoint("ep")` during authorize(), then release the gate!
+    dest_toctou.revoke_endpoint("ep");
+    let _ = gate_tx.try_send(());
+    tr.drive_until_idle();
+    assert_eq!(
+        dial_res_rx.try_recv().unwrap(),
+        Err(CoreError::Revoked),
+        "racing admission must fail TOCTOU epoch check with CoreError::Revoked"
+    );
+    // Subsequent dial succeeds cleanly because "ep" remained published!
+    let _s_after = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dt_pk,
+            "ep",
+            ExplicitPath::direct(7, "toctou", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+
+    // `is_vetoed(pk)` semantics: false -> revoke_peer -> true -> unrevoke_peer -> false,
+    // and authorizer `Revocation::Peer(pk)` revokes active sessions WITHOUT setting veto!
+    let peer = origin.public_key();
+    assert!(!dest.is_vetoed(peer));
+    dest.revoke_peer(peer);
+    assert!(dest.is_vetoed(peer));
+    dest.unrevoke_peer(peer);
+    assert!(!dest.is_vetoed(peer));
+
+    let mut s_pre_auth_rev = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep",
+            ExplicitPath::direct(8, "st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    rev_tx.send(Revocation::Peer(peer));
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(s_pre_auth_rev.read(&mut buf)),
+        Some(Err(CoreError::Revoked))
+    );
+    assert!(
+        !dest.is_vetoed(peer),
+        "Authorizer Revocation::Peer must NOT add peer to local hard veto set"
+    );
+}
+
+#[test]
+fn pr0003_3c_node_scope_lookup_coordinated_shutdown_close_admission_compat_and_drain() {
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let scope_extra = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+
+    // Backward compatibility: `close_admission()` alone closes ingress WITHOUT blocking `add_scope`!
+    let compat_node = Node::builder(tr.runtime.clone()).build();
+    compat_node.close_admission();
+    assert!(!compat_node.stats().accepting);
+    assert_eq!(
+        compat_node.accept_stream(MemoryStreamPair::pair(4_096).a),
+        Err(CoreError::Closed)
+    );
+    assert_eq!(
+        compat_node
+            .attach_datagram(MemoryDatagramPair::pair(1_500).a)
+            .err(),
+        Some(CoreError::Closed)
+    );
+    compat_node
+        .add_scope(Arc::clone(&scope_extra))
+        .expect("close_admission() alone must NOT block Node::add_scope()");
+    assert!(compat_node.remove_scope(scope_extra.scope_kid()).is_some());
+    drop(compat_node);
+
+    // `scope(kid)` and `scopes()` lookup and enumeration.
+    let node = Node::builder(tr.runtime.clone()).build();
+    assert!(node.scope(scope_a.scope_kid()).is_none());
+    assert!(node.scopes().is_empty());
+    assert!(node.is_drained());
+
+    node.add_scope(Arc::clone(&scope_a)).unwrap();
+    assert!(Arc::ptr_eq(
+        &node.scope(scope_a.scope_kid()).unwrap(),
+        &scope_a
+    ));
+    assert_eq!(node.scopes().len(), 1);
+
+    node.add_scope(Arc::clone(&scope_b)).unwrap();
+    assert!(Arc::ptr_eq(
+        &node.scope(scope_b.scope_kid()).unwrap(),
+        &scope_b
+    ));
+    assert_eq!(node.scopes().len(), 2);
+
+    assert!(node.remove_scope(scope_b.scope_kid()).is_some());
+    assert!(node.scope(scope_b.scope_kid()).is_none());
+    assert_eq!(node.scopes().len(), 1);
+    node.add_scope(Arc::clone(&scope_b)).unwrap();
+    assert_eq!(node.scopes().len(), 2);
+
+    // Pre-demux pending stream holds NodePendingPermit while ALL mounted scopes report is_drained == true!
+    let stalled_pair = MemoryStreamPair::pair(4_096);
+    node.accept_stream(stalled_pair.b).unwrap();
+    tr.drive_until_idle();
+    assert!(scope_a.is_drained());
+    assert!(scope_b.is_drained());
+    assert!(
+        !node.is_drained(),
+        "Node::is_drained() must be false while a pre-demux inbound stream holds NodePendingPermit"
+    );
+    drop(stalled_pair.a);
+    tr.drive_until_idle();
+    assert!(node.is_drained());
+
+    // Set up active Stream session on scope_a, active Datagram session on scope_b, AND active
+    // Stream Transit on scope_a -> scope_b!
+    let (st_c, st_l, _) = memory_stream_channel(16_384);
+    let (dg_c, _dg_l, _, dg_b, _, _) = dg_pair_channel(1_500);
+    let (hop_c, hop_l, _) = memory_stream_channel(16_384);
+    origin.register_stream_carrier("st", st_c).unwrap();
+    origin.register_datagram_carrier("dg", dg_c).unwrap();
+    let _g_ep_a = scope_a
+        .publish_stream_endpoint("echo-st", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _g_tr_a = scope_a
+        .publish_stream_transit("to-b", Arc::new(StaticTransit::new(Arc::new(hop_c), b"b".to_vec())))
+        .unwrap();
+    let _g_ep_b_st = scope_b
+        .publish_stream_endpoint("echo-b", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+    let _g_ep_b_dg = scope_b
+        .publish_datagram_endpoint("echo-dg", 1_200, Arc::new(DatagramEcho { rt: tr.clone() }))
+        .unwrap();
+
+    for l in [st_l, hop_l] {
+        let n = Arc::clone(&node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = n.serve_stream_listener(l).await;
+        }));
+    }
+    let _ing_node = node.attach_datagram(dg_b).unwrap();
+    tr.drive_until_idle();
+
+    let mut st_direct = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            scope_a.public_key(),
+            "echo-st",
+            ExplicitPath::direct(1, "st", b"a".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let dg_direct = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            scope_b.public_key(),
+            "echo-dg",
+            1_200,
+            ExplicitPath::direct(2, "dg", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let mut st_via_transit = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            scope_b.public_key(),
+            "echo-b",
+            ExplicitPath::direct(3, "st", b"a".to_vec()).with_hops(vec![HopSpec::new(scope_a.public_key(), "to-b")]),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    assert!(!node.is_drained());
+
+    // Initiate coordinated shutdown (call twice to prove idempotency).
+    node.begin_shutdown_all();
+    node.begin_shutdown_all();
+    assert!(!node.stats().accepting);
+    assert!(!scope_a.stats().accepting);
+    assert!(!scope_b.stats().accepting);
+    assert_eq!(
+        node.accept_stream(MemoryStreamPair::pair(4_096).a),
+        Err(CoreError::Closed)
+    );
+    assert_eq!(
+        node.attach_datagram(MemoryDatagramPair::pair(1_500).a).err(),
+        Some(CoreError::Closed)
+    );
+
+    // `add_scope` after `begin_shutdown_all` atomically fails with Closed WITHOUT claiming scope!
+    assert_eq!(node.add_scope(Arc::clone(&scope_extra)), Err(CoreError::Closed));
+    assert!(node.scope(scope_extra.scope_kid()).is_none());
+    let fresh_node = Node::builder(tr.runtime.clone()).build();
+    fresh_node
+        .add_scope(Arc::clone(&scope_extra))
+        .expect("rejected scope must not remain claimed by shut-down Node");
+    drop(fresh_node);
+
+    tr.drive_until_idle();
+
+    // Active Datagram session closed cleanly; active Stream transit closed; active Stream direct
+    // receives ST_FIN (EOF == 0) and drains cleanly once peer shuts down its write half!
+    assert_eq!(
+        tr.spawner.try_block_on(dg_direct.recv()),
+        Some(Err(CoreError::Closed))
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(tr.spawner.try_block_on(st_direct.read(&mut buf)), Some(Ok(0)));
+    assert!(
+        !node.is_drained(),
+        "Node::is_drained() must remain false while Stream session awaits peer ST_FIN"
+    );
+    assert_eq!(tr.spawner.try_block_on(st_direct.shutdown()), Some(Ok(())));
+    // Transit shutdown closes the multi-hop stream cleanly (Hop 0 rejects with Closed or EOF).
+    let via_res = tr.spawner.try_block_on(st_via_transit.read(&mut buf));
+    assert!(
+        matches!(
+            via_res,
+            Some(Err(CoreError::Closed))
+                | Some(Err(CoreError::HopRejected { index: 0, .. }))
+                | Some(Ok(0))
+        ),
+        "expected closed/HopRejected/EOF on multi-hop stream during shutdown, got {via_res:?}"
+    );
+    drop(st_direct);
+    drop(dg_direct);
+    drop(st_via_transit);
+    tr.drive_until_idle();
+
+    assert!(
+        node.is_drained(),
+        "Node::is_drained() must become true once all pending permits, sessions, and bridges drain"
+    );
+}
+
+#[test]
+fn pr0003_3c_multithreaded_begin_shutdown_all_vs_add_scope_dekker_and_membership_stress() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    // Part A: Multi-threaded Option A linearization race: `begin_shutdown_all` vs `add_scope`.
+    for _ in 0..40 {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let barrier = Arc::new(Barrier::new(5));
+
+        let mut adders = Vec::new();
+        for _ in 0..4 {
+            let n = Arc::clone(&node);
+            let rt = tr.runtime.clone();
+            let bar = Arc::clone(&barrier);
+            adders.push(thread::spawn(move || {
+                let scope = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+                bar.wait();
+                let res = n.add_scope(Arc::clone(&scope));
+                (scope, res)
+            }));
+        }
+
+        let n_shut = Arc::clone(&node);
+        let bar_shut = Arc::clone(&barrier);
+        let shutter = thread::spawn(move || {
+            bar_shut.wait();
+            n_shut.begin_shutdown_all();
+        });
+
+        shutter.join().unwrap();
+        for h in adders {
+            let (scope, res) = h.join().unwrap();
+            match res {
+                Ok(()) => {
+                    assert!(
+                        !scope.stats().accepting,
+                        "every scope linearized BEFORE begin_shutdown_all MUST have shutdown initiated"
+                    );
+                }
+                Err(CoreError::Closed) => {
+                    assert!(
+                        node.scope(scope.scope_kid()).is_none(),
+                        "rejected scope MUST NOT appear in Node membership"
+                    );
+                }
+                other => panic!("unexpected add_scope result: {other:?}"),
+            }
+        }
+    }
+
+    // Part B: Multi-threaded `Node::begin_shutdown_all` + `Node::is_drained` vs `Node::accept_stream`
+    // Dekker ordering stress test.
+    for _ in 0..60 {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let barrier = Arc::new(Barrier::new(3));
+        let saw_drained = Arc::new(AtomicBool::new(false));
+        let accepted_while_drained = Arc::new(AtomicBool::new(false));
+
+        let n_shut = Arc::clone(&node);
+        let bar_shut = Arc::clone(&barrier);
+        let sd = Arc::clone(&saw_drained);
+        let shutter = thread::spawn(move || {
+            bar_shut.wait();
+            n_shut.begin_shutdown_all();
+            if n_shut.is_drained() {
+                sd.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let mut accepters = Vec::new();
+        for _ in 0..2 {
+            let n_acc = Arc::clone(&node);
+            let bar_acc = Arc::clone(&barrier);
+            let sd_a = Arc::clone(&saw_drained);
+            let bad = Arc::clone(&accepted_while_drained);
+            accepters.push(thread::spawn(move || {
+                let pair = MemoryStreamPair::pair(4_096);
+                bar_acc.wait();
+                if n_acc.accept_stream(pair.b).is_ok() {
+                    // Notice `tr.drive_until_idle()` has NOT run and `pair.a` is still alive,
+                    // so the accepted stream STILL holds its `NodePendingPermit`!
+                    if sd_a.load(Ordering::SeqCst) {
+                        bad.store(true, Ordering::SeqCst);
+                    }
+                }
+                pair.a
+            }));
+        }
+
+        shutter.join().unwrap();
+        let kept_streams: Vec<_> = accepters.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            !accepted_while_drained.load(Ordering::SeqCst),
+            "Dekker violation: Node::is_drained() returned true while accept_stream held NodePendingPermit"
+        );
+        drop(kept_streams);
+        tr.drive_until_idle();
+        assert!(node.is_drained());
+    }
+
+    // Part C: Concurrent membership + shutdown stress across 6 OS threads (zero deadlocks).
+    for _ in 0..25 {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+        let barrier = Arc::new(Barrier::new(6));
+
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let n = Arc::clone(&node);
+            let rt = tr.runtime.clone();
+            let bar = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                bar.wait();
+                for _ in 0..8 {
+                    let s = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+                    let kid = s.scope_kid();
+                    if n.add_scope(s).is_ok() {
+                        let _ = n.scope(kid);
+                        let _ = n.remove_scope(kid);
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let n = Arc::clone(&node);
+            let bar = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                bar.wait();
+                for _ in 0..16 {
+                    let list = n.scopes();
+                    for s in &list {
+                        let _ = n.scope(s.scope_kid());
+                    }
+                    let _ = n.is_drained();
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let n = Arc::clone(&node);
+            let bar = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                bar.wait();
+                n.begin_shutdown_all();
+                let _ = n.is_drained();
+            }));
+        }
+
+        for h in threads {
+            h.join().unwrap();
+        }
+        assert!(node.is_drained());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR-0009 — AuthRequest Session/Publication Context (#12a), Dynamic Revocation (#12b),
+//           and SessionAuth::target() (#15a)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0009_12a_15a_session_id_publication_id_target_across_endpoints_transits_and_renewals() {
+    use confluence_core::auth::{CredentialProvider, CredentialRequest};
+    use confluence_core::{Credential, Plane, PublicationId, SessionId, TargetRef};
+
+    #[derive(Debug, Clone)]
+    struct RecordedAuth {
+        peer: PublicKey,
+        target_name: String,
+        target_plane: Plane,
+        is_transit: bool,
+        credential: Vec<u8>,
+        is_renewal: bool,
+        session_id: SessionId,
+        publication_id: PublicationId,
+    }
+
+    struct RecordingAuth {
+        ttl: Duration,
+        records: Arc<Mutex<Vec<RecordedAuth>>>,
+        gen_counter: AtomicUsize,
+    }
+    impl Authorizer for RecordingAuth {
+        fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let g = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            self.records.lock().unwrap().push(RecordedAuth {
+                peer: req.peer,
+                target_name: req.target.name().to_owned(),
+                target_plane: req.target.plane(),
+                is_transit: req.target.is_transit(),
+                credential: req.credential.to_vec(),
+                is_renewal: req.is_renewal,
+                session_id: req.session_id,
+                publication_id: req.publication_id,
+            });
+            let ttl = self.ttl;
+            Box::pin(async move { Ok(Lease::new(ttl).with_context(g)) })
+        }
+    }
+
+    // Copy-and-mutate wrapper Authorizer verifying automatic preservation of `session_id`,
+    // `publication_id`, and future `#[non_exhaustive]` fields!
+    struct CopyMutateWrapper<A: Authorizer>(A);
+    impl<A: Authorizer> Authorizer for CopyMutateWrapper<A> {
+        fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let mut fwd: AuthRequest<'_> = req;
+            fwd.credential = b"normalized";
+            self.0.authorize(fwd)
+        }
+        fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+            self.0.revocation_streams()
+        }
+    }
+
+    struct StaticCreds;
+    impl CredentialProvider for StaticCreds {
+        fn credential<'a>(
+            &'a self,
+            _req: CredentialRequest<'a>,
+        ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+            Box::pin(async { Credential::from_slice(b"raw-client-token") })
+        }
+    }
+
+    struct MultiStreamEp {
+        rt: TestRuntime,
+        opened: Arc<Mutex<Vec<SessionAuth>>>,
+    }
+    impl StreamEndpointHandler for MultiStreamEp {
+        fn open(&self, auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            self.opened.lock().unwrap().push(auth);
+            let rt = self.rt.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(16_384);
+                let (mut r, mut w) = pair.b.into_halves();
+                rt.runtime.spawner.spawn(Box::pin(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    struct MultiDgEp {
+        rt: TestRuntime,
+        opened: Arc<Mutex<Vec<SessionAuth>>>,
+    }
+    impl DatagramEndpointHandler for MultiDgEp {
+        fn open(
+            &self,
+            auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            self.opened.lock().unwrap().push(auth);
+            let rt = self.rt.clone();
+            Box::pin(async move {
+                let pair = MemoryDatagramPair::pair(1_500);
+                let b = pair.b;
+                rt.runtime.spawner.spawn(Box::pin(async move {
+                    while let Ok(pkt) = b.recv().await {
+                        if b.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(pair.a as Arc<dyn DatagramLink>)
+            })
+        }
+    }
+
+    struct InspectStreamTransit<H> {
+        inner: H,
+        opened: Arc<Mutex<Vec<(String, SessionAuth)>>>,
+    }
+    impl<H: StreamTransitHandler> StreamTransitHandler for InspectStreamTransit<H> {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        fn open<'a>(
+            &'a self,
+            target: &'a str,
+            auth: SessionAuth,
+        ) -> BoxFuture<'a, Result<BoxedStream, CoreError>> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((target.to_owned(), auth.clone()));
+            self.inner.open(target, auth)
+        }
+    }
+
+    struct InspectDgTransit<H> {
+        inner: H,
+        opened: Arc<Mutex<Vec<(String, SessionAuth)>>>,
+    }
+    impl<H: DatagramTransitHandler> DatagramTransitHandler for InspectDgTransit<H> {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        fn open<'a>(
+            &'a self,
+            target: &'a str,
+            auth: SessionAuth,
+        ) -> BoxFuture<'a, Result<Arc<dyn DatagramLink>, CoreError>> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((target.to_owned(), auth.clone()));
+            self.inner.open(target, auth)
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let dest_local_recs = Arc::new(Mutex::new(Vec::new()));
+    let dest_ext_recs = Arc::new(Mutex::new(Vec::new()));
+    let relay_recs = Arc::new(Mutex::new(Vec::new()));
+
+    // Dest uses CopyMutateWrapper(IntersectAuthorizer(local_rec, ext_rec)) to test BOTH
+    // copy-and-mutate wrapper AND IntersectAuthorizer!
+    let dest_auth = Arc::new(CopyMutateWrapper(IntersectAuthorizer::new(
+        Arc::new(RecordingAuth {
+            ttl: Duration::from_secs(10),
+            records: Arc::clone(&dest_local_recs),
+            gen_counter: AtomicUsize::new(0),
+        }),
+        Arc::new(RecordingAuth {
+            ttl: Duration::from_secs(10),
+            records: Arc::clone(&dest_ext_recs),
+            gen_counter: AtomicUsize::new(100),
+        }),
+    )));
+    let relay_auth = Arc::new(CopyMutateWrapper(RecordingAuth {
+        ttl: Duration::from_secs(10),
+        records: Arc::clone(&relay_recs),
+        gen_counter: AtomicUsize::new(0),
+    }));
+
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_credentials(Arc::new(StaticCreds))
+        .build();
+    let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(relay_auth)
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(dest_auth)
+        .build();
+
+    let (o_d_st_c, o_d_st_l, _) = memory_stream_channel(16_384);
+    let (o_d_dg_c, _o_d_dg_l, _, o_d_dg_b, _, _) = dg_pair_channel(1_500);
+    let (o_r_st_c, o_r_st_l, _) = memory_stream_channel(16_384);
+    let (o_r_dg_c, _o_r_dg_l, _, o_r_dg_b, _, _) = dg_pair_channel(1_500);
+    let (r_d_st_c, r_d_st_l, _) = memory_stream_channel(16_384);
+    let (r_d_dg_c, _r_d_dg_l, _, r_d_dg_b, _, _) = dg_pair_channel(1_500);
+
+    origin.register_stream_carrier("direct-st", o_d_st_c).unwrap();
+    origin.register_datagram_carrier("direct-dg", o_d_dg_c).unwrap();
+    origin.register_stream_carrier("relay-st", o_r_st_c).unwrap();
+    origin.register_datagram_carrier("relay-dg", o_r_dg_c).unwrap();
+
+    for l in [o_d_st_l, r_d_st_l] {
+        let d = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d.serve_stream_listener(l).await;
+        }));
+    }
+    {
+        let r = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = r.serve_stream_listener(o_r_st_l).await;
+        }));
+    }
+    let _ing_d1 = dest.attach_datagram(o_d_dg_b).unwrap();
+    let _ing_d2 = dest.attach_datagram(r_d_dg_b).unwrap();
+    let _ing_r = relay.attach_datagram(o_r_dg_b).unwrap();
+
+    // Publish ONE shared MultiStreamEp under "ep-a" and "ep-b", and ONE shared MultiDgEp under
+    // "ep-dg-a" and "ep-dg-b".
+    let st_opened = Arc::new(Mutex::new(Vec::new()));
+    let shared_st_ep = Arc::new(MultiStreamEp {
+        rt: tr.clone(),
+        opened: Arc::clone(&st_opened),
+    });
+    let g_ep_a = dest
+        .publish_stream_endpoint("ep-a", Arc::clone(&shared_st_ep) as Arc<dyn StreamEndpointHandler>)
+        .unwrap();
+    let g_ep_b = dest
+        .publish_stream_endpoint("ep-b", shared_st_ep)
+        .unwrap();
+
+    let dg_opened = Arc::new(Mutex::new(Vec::new()));
+    let shared_dg_ep = Arc::new(MultiDgEp {
+        rt: tr.clone(),
+        opened: Arc::clone(&dg_opened),
+    });
+    let g_dg_a = dest
+        .publish_datagram_endpoint(
+            "ep-dg-a",
+            1_200,
+            Arc::clone(&shared_dg_ep) as Arc<dyn DatagramEndpointHandler>,
+        )
+        .unwrap();
+    let g_dg_b = dest
+        .publish_datagram_endpoint("ep-dg-b", 1_200, shared_dg_ep)
+        .unwrap();
+
+    // Publish coexisting prefix ("relay/eu/", "relay/us/") + exact ("relay/eu/vip") Transits on
+    // BOTH Stream and Datagram planes using ONE shared handler per plane!
+    let st_tr_opened = Arc::new(Mutex::new(Vec::new()));
+    let shared_st_tr = Arc::new(InspectStreamTransit {
+        inner: StaticTransit::new(Arc::new(r_d_st_c), b"d".to_vec()),
+        opened: Arc::clone(&st_tr_opened),
+    });
+    let g_st_eu = relay
+        .publish_stream_transit_prefix(
+            "relay/eu/",
+            Arc::clone(&shared_st_tr) as Arc<dyn StreamTransitHandler>,
+        )
+        .unwrap();
+    let g_st_us = relay
+        .publish_stream_transit_prefix(
+            "relay/us/",
+            Arc::clone(&shared_st_tr) as Arc<dyn StreamTransitHandler>,
+        )
+        .unwrap();
+    let g_st_vip = relay
+        .publish_stream_transit("relay/eu/vip", shared_st_tr)
+        .unwrap();
+
+    let dg_tr_opened = Arc::new(Mutex::new(Vec::new()));
+    let shared_dg_tr = Arc::new(InspectDgTransit {
+        inner: StaticTransit::new(Arc::new(r_d_dg_c), b"d".to_vec()),
+        opened: Arc::clone(&dg_tr_opened),
+    });
+    let g_dg_eu = relay
+        .publish_datagram_transit_prefix(
+            "relay/eu/",
+            Arc::clone(&shared_dg_tr) as Arc<dyn DatagramTransitHandler>,
+        )
+        .unwrap();
+    let g_dg_vip = relay
+        .publish_datagram_transit("relay/eu/vip", shared_dg_tr)
+        .unwrap();
+    tr.drive_until_idle();
+
+    // 1. Open 2 concurrent Stream sessions to "ep-a" + 1 to "ep-b", and 2 concurrent Datagram
+    //    sessions to "ep-dg-a" + 1 to "ep-dg-b".
+    let s_a1 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-a",
+            ExplicitPath::direct(1, "direct-st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let s_a2 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-a",
+            ExplicitPath::direct(2, "direct-st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let s_b = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-b",
+            ExplicitPath::direct(3, "direct-st", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_a1 = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg-a",
+            1_200,
+            ExplicitPath::direct(4, "direct-dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_a2 = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg-a",
+            1_200,
+            ExplicitPath::direct(5, "direct-dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_b = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg-b",
+            1_200,
+            ExplicitPath::direct(6, "direct-dg", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+
+    // 2. Open Stream & Datagram Transit circuits across prefix + exact coexisting publications.
+    let s_tr_eu = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-a",
+            ExplicitPath::direct(7, "relay-st", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "relay/eu/bob")]),
+        ))
+        .unwrap()
+        .unwrap();
+    let s_tr_us = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-a",
+            ExplicitPath::direct(8, "relay-st", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "relay/us/carol")]),
+        ))
+        .unwrap()
+        .unwrap();
+    let s_tr_vip = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "ep-a",
+            ExplicitPath::direct(9, "relay-st", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "relay/eu/vip")]),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_tr_eu = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg-a",
+            1_200,
+            ExplicitPath::direct(10, "relay-dg", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "relay/eu/bob")]),
+        ))
+        .unwrap()
+        .unwrap();
+    let d_tr_vip = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "ep-dg-a",
+            1_200,
+            ExplicitPath::direct(11, "relay-dg", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "relay/eu/vip")]),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Verify Seam 4 Stream Endpoint SessionAuth: distinct non-zero SessionIds & exact targets!
+    let st_auths = st_opened.lock().unwrap().clone();
+    assert_eq!(st_auths.len(), 6); // s_a1, s_a2, s_b, s_tr_eu, s_tr_us, s_tr_vip
+    let sa1_id = st_auths[0].session_id().unwrap();
+    let sa2_id = st_auths[1].session_id().unwrap();
+    let sb_id = st_auths[2].session_id().unwrap();
+    assert_ne!(sa1_id.raw(), 0);
+    assert_ne!(sa1_id, sa2_id);
+    assert_ne!(sa1_id, sb_id);
+    assert_eq!(
+        st_auths[0].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-a",
+            plane: Plane::Stream
+        })
+    );
+    assert_eq!(
+        st_auths[1].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-a",
+            plane: Plane::Stream
+        })
+    );
+    assert_eq!(
+        st_auths[2].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-b",
+            plane: Plane::Stream
+        })
+    );
+    let sa1_claim_v1 = *st_auths[0].context::<usize>().unwrap();
+
+    // Verify Seam 4 Datagram Endpoint SessionAuth: distinct non-zero SessionIds & exact targets!
+    let dg_auths = dg_opened.lock().unwrap().clone();
+    assert_eq!(dg_auths.len(), 5); // d_a1, d_a2, d_b, d_tr_eu, d_tr_vip
+    let da1_id = dg_auths[0].session_id().unwrap();
+    let da2_id = dg_auths[1].session_id().unwrap();
+    let db_id = dg_auths[2].session_id().unwrap();
+    assert_ne!(da1_id.raw(), 0);
+    assert_ne!(da1_id, da2_id);
+    assert_ne!(da1_id, db_id);
+    assert_eq!(
+        dg_auths[0].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-dg-a",
+            plane: Plane::Datagram
+        })
+    );
+    assert_eq!(
+        dg_auths[2].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-dg-b",
+            plane: Plane::Datagram
+        })
+    );
+    let da1_claim_v1 = *dg_auths[0].context::<usize>().unwrap();
+
+    // Verify Seam 4 Transit SessionAuth: stripped `subtarget` vs FULL unstripped `auth.target()`!
+    let st_tr_list = st_tr_opened.lock().unwrap().clone();
+    assert_eq!(st_tr_list.len(), 3);
+    assert_eq!(st_tr_list[0].0, "bob");
+    assert_eq!(
+        st_tr_list[0].1.target(),
+        Some(TargetRef::Transit {
+            name: "relay/eu/bob",
+            plane: Plane::Stream
+        })
+    );
+    assert_eq!(st_tr_list[1].0, "carol");
+    assert_eq!(
+        st_tr_list[1].1.target(),
+        Some(TargetRef::Transit {
+            name: "relay/us/carol",
+            plane: Plane::Stream
+        })
+    );
+    assert_eq!(st_tr_list[2].0, "relay/eu/vip");
+    assert_eq!(
+        st_tr_list[2].1.target(),
+        Some(TargetRef::Transit {
+            name: "relay/eu/vip",
+            plane: Plane::Stream
+        })
+    );
+
+    let dg_tr_list = dg_tr_opened.lock().unwrap().clone();
+    assert_eq!(dg_tr_list.len(), 2);
+    assert_eq!(dg_tr_list[0].0, "bob");
+    assert_eq!(
+        dg_tr_list[0].1.target(),
+        Some(TargetRef::Transit {
+            name: "relay/eu/bob",
+            plane: Plane::Datagram
+        })
+    );
+    assert_eq!(dg_tr_list[1].0, "relay/eu/vip");
+    assert_eq!(
+        dg_tr_list[1].1.target(),
+        Some(TargetRef::Transit {
+            name: "relay/eu/vip",
+            plane: Plane::Datagram
+        })
+    );
+
+    // Advance virtual clock in 500ms steps across 2+ full renewal cycles (TTL = 10s -> refresh at 7.0..8.0s)!
+    for _ in 0..40 {
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+
+    // Verify Seam 4 AuthExtensions updated on renewal while `session_id()` and `target()` stayed
+    // 100% immutable!
+    assert_ne!(*st_auths[0].context::<usize>().unwrap(), sa1_claim_v1);
+    assert_eq!(st_auths[0].session_id(), Some(sa1_id));
+    assert_eq!(
+        st_auths[0].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-a",
+            plane: Plane::Stream
+        })
+    );
+    assert_ne!(*dg_auths[0].context::<usize>().unwrap(), da1_claim_v1);
+    assert_eq!(dg_auths[0].session_id(), Some(da1_id));
+    assert_eq!(
+        dg_auths[0].target(),
+        Some(TargetRef::Endpoint {
+            name: "ep-dg-a",
+            plane: Plane::Datagram
+        })
+    );
+
+    // Inspect recorded Dest AuthRequests: BOTH `local` and `external` inside `IntersectAuthorizer`
+    // wrapped by `CopyMutateWrapper` MUST see identical `(session_id, publication_id)` and
+    // `"normalized"` credential across setup AND >= 2 renewals for every concurrent session!
+    let dl = dest_local_recs.lock().unwrap().clone();
+    let de = dest_ext_recs.lock().unwrap().clone();
+    assert_eq!(dl.len(), de.len());
+    for (l, e) in dl.iter().zip(de.iter()) {
+        assert_eq!(l.session_id, e.session_id);
+        assert_eq!(l.publication_id, e.publication_id);
+        assert_eq!(l.is_renewal, e.is_renewal);
+        assert_eq!(l.credential, b"normalized");
+        assert_eq!(e.credential, b"normalized");
+        assert_eq!(l.peer, origin.public_key());
+        assert!(!l.is_transit);
+    }
+
+    let check_session_history =
+        |recs: &[RecordedAuth], sid: SessionId, expected_pub: PublicationId, expected_name: &str, expected_plane: Plane| {
+            let matching: Vec<&RecordedAuth> = recs.iter().filter(|r| r.session_id == sid).collect();
+            let setups = matching.iter().filter(|r| !r.is_renewal).count();
+            let renewals = matching.iter().filter(|r| r.is_renewal).count();
+            assert_eq!(setups, 1, "expected 1 setup for {sid:?}");
+            assert!(
+                renewals >= 2,
+                "expected >= 2 renewals for {sid:?} ({expected_name}), got {renewals}"
+            );
+            for r in matching {
+                assert_eq!(r.publication_id, expected_pub);
+                assert_eq!(r.target_name, expected_name);
+                assert_eq!(r.target_plane, expected_plane);
+            }
+        };
+
+    check_session_history(&dl, sa1_id, g_ep_a.publication_id(), "ep-a", Plane::Stream);
+    check_session_history(&dl, sa2_id, g_ep_a.publication_id(), "ep-a", Plane::Stream);
+    check_session_history(&dl, sb_id, g_ep_b.publication_id(), "ep-b", Plane::Stream);
+    check_session_history(&dl, da1_id, g_dg_a.publication_id(), "ep-dg-a", Plane::Datagram);
+    check_session_history(&dl, da2_id, g_dg_a.publication_id(), "ep-dg-a", Plane::Datagram);
+    check_session_history(&dl, db_id, g_dg_b.publication_id(), "ep-dg-b", Plane::Datagram);
+
+    // Inspect recorded Relay Transit AuthRequests across prefix + exact coexisting publications
+    // on BOTH Stream and Datagram planes across setup + >= 2 renewals!
+    let rr = relay_recs.lock().unwrap().clone();
+    for r in &rr {
+        assert!(r.is_transit);
+        assert_eq!(r.credential, b"normalized");
+    }
+    check_session_history(
+        &rr,
+        st_tr_list[0].1.session_id().unwrap(),
+        g_st_eu.publication_id(),
+        "relay/eu/bob",
+        Plane::Stream,
+    );
+    check_session_history(
+        &rr,
+        st_tr_list[1].1.session_id().unwrap(),
+        g_st_us.publication_id(),
+        "relay/us/carol",
+        Plane::Stream,
+    );
+    check_session_history(
+        &rr,
+        st_tr_list[2].1.session_id().unwrap(),
+        g_st_vip.publication_id(),
+        "relay/eu/vip",
+        Plane::Stream,
+    );
+    check_session_history(
+        &rr,
+        dg_tr_list[0].1.session_id().unwrap(),
+        g_dg_eu.publication_id(),
+        "relay/eu/bob",
+        Plane::Datagram,
+    );
+    check_session_history(
+        &rr,
+        dg_tr_list[1].1.session_id().unwrap(),
+        g_dg_vip.publication_id(),
+        "relay/eu/vip",
+        Plane::Datagram,
+    );
+    assert_ne!(g_st_eu.publication_id(), g_st_vip.publication_id());
+    assert_ne!(g_dg_eu.publication_id(), g_dg_vip.publication_id());
+
+    drop((s_a1, s_a2, s_b, d_a1, d_a2, d_b, s_tr_eu, s_tr_us, s_tr_vip, d_tr_eu, d_tr_vip));
+    tr.drive_until_idle();
+}
+
+#[test]
+fn pr0009_12b_dynamic_revocation_streams_lag_respawn_coexistence_and_shutdown() {
+    struct BuildTimeRevAuth {
+        rx: Mutex<Option<RevocationReceiver>>,
+    }
+    impl Authorizer for BuildTimeRevAuth {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(60))) })
+        }
+        fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+            self.rx.lock().unwrap().take().into_iter().collect()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Part 1: Post-build `add_revocation_stream` on scope with NO build-time streams
+    //         + Peer/Endpoint/Transit/All + Lagged fail-closed metric fidelity
+    //         + Dynamic-initial all-streams-closed RESPAWN!
+    // -----------------------------------------------------------------------
+    {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        // Zero build-time revocation listener tasks spawned!
+        assert_eq!(tr.spawner.spawn_count(), 0);
+
+        let (st_c, st_l, _) = memory_stream_channel(16_384);
+        let (r_in_c, r_in_l, _) = memory_stream_channel(16_384);
+        let (r_out_c, r_out_l, _) = memory_stream_channel(16_384);
+        origin.register_stream_carrier("st", st_c).unwrap();
+        origin.register_stream_carrier("to-r", r_in_c).unwrap();
+        let _ep = dest
+            .publish_stream_endpoint("ep", Arc::new(StreamEcho { rt: tr.clone() }))
+            .unwrap();
+        let _tr_g = relay
+            .publish_stream_transit("hop", Arc::new(StaticTransit::new(Arc::new(r_out_c), b"d".to_vec())))
+            .unwrap();
+
+        for l in [st_l, r_out_l] {
+            let d = Arc::clone(&dest);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                let _ = d.serve_stream_listener(l).await;
+            }));
+        }
+        {
+            let r = Arc::clone(&relay);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                let _ = r.serve_stream_listener(r_in_l).await;
+            }));
+        }
+        tr.drive_until_idle();
+
+        // Register dynamic revocation streams post-build!
+        let (tx1, rx1) = revocation_channel(2);
+        dest.add_revocation_stream(rx1);
+        let (r_tx, r_rx) = revocation_channel(4);
+        relay.add_revocation_stream(r_rx);
+        tr.drive_until_idle();
+
+        let mut buf = [0u8; 4];
+
+        // 1a. Revocation::Peer
+        let mut s_peer = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(1, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tx1.send(Revocation::Peer(origin.public_key()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_peer.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocations_peer_total, 1);
+
+        // 1b. Revocation::Endpoint
+        let mut s_ep = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(2, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tx1.send(Revocation::Endpoint("ep".to_owned()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_ep.read(&mut buf)),
+            Some(Err(CoreError::Unpublished))
+        );
+        assert_eq!(dest.stats().revocations_endpoint_total, 1);
+
+        // 1c. Revocation::Transit
+        let mut s_tr = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(3, "to-r", b"r".to_vec()).with_hops(vec![HopSpec::new(relay.public_key(), "hop")]),
+            ))
+            .unwrap()
+            .unwrap();
+        r_tx.send(Revocation::Transit("hop".to_owned()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_tr.read(&mut buf)),
+            Some(Err(CoreError::HopRejected {
+                index: 0,
+                reason: Box::new(CoreError::Revoked),
+            }))
+        );
+        assert_eq!(relay.stats().revocations_transit_total, 1);
+
+        // 1d. Revocation::All
+        let mut s_all = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(4, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tx1.send(Revocation::All);
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_all.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocations_scope_total, 1);
+        assert_eq!(dest.stats().revocation_lag_invalidations_total, 0);
+
+        // 1e. Overflow dynamic stream -> fail-closed `Lagged` increments `revocation_lag_invalidations_total`
+        //     and NOT `revocations_scope_total`!
+        let mut s_lag = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(5, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        let unrelated = ScopeKeypair::generate().public_key();
+        for _ in 0..8 {
+            tx1.send(Revocation::Peer(unrelated));
+        }
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_lag.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocation_lag_invalidations_total, 1);
+        assert_eq!(dest.stats().revocations_scope_total, 1);
+
+        // 1f. Mandatory dynamic-initial ALL-STREAMS-CLOSED RESPAWN test!
+        drop(tx1);
+        tr.drive_until_idle(); // listener observes Closed, sets running = false, and exits!
+        let spawns_before = tr.spawner.spawn_count();
+        let (tx2, rx2) = revocation_channel(2);
+        dest.add_revocation_stream(rx2);
+        assert_eq!(
+            tr.spawner.spawn_count(),
+            spawns_before + 1,
+            "add_revocation_stream MUST respawn listener after all prior streams closed"
+        );
+        tr.drive_until_idle();
+
+        // Verify normal revocation fires immediately on respawned listener!
+        let mut s_respawn_1 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(6, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tx2.send(Revocation::Peer(origin.public_key()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_respawn_1.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+
+        // Verify Lagged fail-closed invalidation ALSO fires on respawned listener!
+        let mut s_respawn_2 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(7, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        for _ in 0..8 {
+            tx2.send(Revocation::Peer(unrelated));
+        }
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_respawn_2.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocation_lag_invalidations_total, 2);
+
+        // Multiple dynamic streams: close one sender, verify remaining stream still works!
+        let (tx3, rx3) = revocation_channel(4);
+        dest.add_revocation_stream(rx3);
+        drop(tx2);
+        tr.drive_until_idle();
+        let mut s_keep = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(8, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tx3.send(Revocation::Endpoint("ep".to_owned()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s_keep.read(&mut buf)),
+            Some(Err(CoreError::Unpublished))
+        );
+
+        // Dynamic stream still revokes draining Stream session after `begin_shutdown()`, does NOT
+        // block `is_drained()`, and exits cleanly when `Arc<ScopeInstance>` drops!
+        let mut s_drain = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(9, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        dest.begin_shutdown();
+        tr.drive_until_idle();
+        assert!(!dest.is_drained());
+        tx3.send(Revocation::All);
+        tr.drive_until_idle();
+        // Revocation tore down the draining Destination session immediately without waiting for
+        // Origin's ST_FIN, so `dest.is_drained()` becomes true immediately while `s_drain` is still
+        // open, and writing to `s_drain` observes `CoreError::Revoked`!
+        assert!(
+            dest.is_drained(),
+            "dynamic revocation must abort draining session and never block ScopeInstance::is_drained()"
+        );
+        assert_eq!(
+            tr.spawner.try_block_on(s_drain.write_all(b"x")),
+            Some(Err(CoreError::Revoked))
+        );
+        drop(s_drain);
+        tr.drive_until_idle();
+
+        let weak_dest = dest.downgrade();
+        assert!(origin.unregister_stream_carrier("st"));
+        drop(_tr_g);
+        drop(_ep);
+        drop(dest);
+        tr.drive_until_idle();
+        assert!(weak_dest.upgrade().is_none());
+        // Keep `tx3` alive past drop to prove listener exited via `alive_rx`!
+        tx3.send(Revocation::All);
+        assert_eq!(tr.drive_until_idle(), 0);
+        drop(tx3);
+    }
+
+    // -----------------------------------------------------------------------
+    // Part 2: Mandatory BUILD-TIME + DYNAMIC single-listener coexistence test
+    //         AND build-time all-streams-closed respawn test!
+    // -----------------------------------------------------------------------
+    {
+        let tr = TestRuntime::new();
+        let (bt_tx, bt_rx) = revocation_channel(4);
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(BuildTimeRevAuth {
+                rx: Mutex::new(Some(bt_rx)),
+            }))
+            .build();
+        tr.drive_until_idle();
+
+        let (st_c, st_l, _) = memory_stream_channel(16_384);
+        origin.register_stream_carrier("st", st_c).unwrap();
+        let _ep = dest
+            .publish_stream_endpoint("ep", Arc::new(StreamEcho { rt: tr.clone() }))
+            .unwrap();
+        let d_srv = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d_srv.serve_stream_listener(st_l).await;
+        }));
+        tr.drive_until_idle();
+
+        // Single-listener coexistence: `bt_tx` stays completely QUIET, `add_revocation_stream`
+        // MUST NOT spawn a duplicate listener, and `dyn_rx` MUST fire immediately!
+        let spawns_before_dyn = tr.spawner.spawn_count();
+        let (dyn_tx, dyn_rx) = revocation_channel(2);
+        dest.add_revocation_stream(dyn_rx);
+        assert_eq!(
+            tr.spawner.spawn_count(),
+            spawns_before_dyn,
+            "add_revocation_stream MUST share the existing build-time revocation listener"
+        );
+        tr.drive_until_idle();
+
+        let mut buf = [0u8; 4];
+
+        // Dynamic normal event fires immediately while build-time stream stays quiet!
+        let mut s1 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(1, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        dyn_tx.send(Revocation::Endpoint("ep".to_owned()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s1.read(&mut buf)),
+            Some(Err(CoreError::Unpublished))
+        );
+
+        // Dynamic Lagged overflow fires immediately while build-time stream stays quiet!
+        let mut s2 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(2, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        let unrelated = ScopeKeypair::generate().public_key();
+        for _ in 0..8 {
+            dyn_tx.send(Revocation::Peer(unrelated));
+        }
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s2.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocation_lag_invalidations_total, 1);
+
+        // Quiet build-time stream is STILL active and revokes when later triggered!
+        let mut s3 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(3, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        bt_tx.send(Revocation::Peer(origin.public_key()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s3.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+
+        // Build-time all-streams-closed respawn: drop BOTH `bt_tx` and `dyn_tx`, drive until idle
+        // so listener exits cleanly (`running = false`), then register a fresh stream and verify
+        // BOTH normal revocation AND `Lagged` invalidation fire immediately!
+        drop(bt_tx);
+        drop(dyn_tx);
+        tr.drive_until_idle();
+
+        let spawns_before_respawn = tr.spawner.spawn_count();
+        let (new_tx, new_rx) = revocation_channel(2);
+        dest.add_revocation_stream(new_rx);
+        assert_eq!(tr.spawner.spawn_count(), spawns_before_respawn + 1);
+        tr.drive_until_idle();
+
+        let mut s4 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(4, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        new_tx.send(Revocation::Endpoint("ep".to_owned()));
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s4.read(&mut buf)),
+            Some(Err(CoreError::Unpublished))
+        );
+
+        let mut s5 = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "ep",
+                ExplicitPath::direct(5, "st", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        for _ in 0..8 {
+            new_tx.send(Revocation::Peer(unrelated));
+        }
+        tr.drive_until_idle();
+        assert_eq!(
+            tr.spawner.try_block_on(s5.read(&mut buf)),
+            Some(Err(CoreError::Revoked))
+        );
+        assert_eq!(dest.stats().revocation_lag_invalidations_total, 2);
+    }
+}
+
+#[test]
+fn pr0009_12b_concurrent_add_revocation_stream_respawn_and_drop_stress() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    // Stress concurrent `add_revocation_stream` calls from multiple OS threads racing
+    // all-streams-closed listener exit and `ScopeInstance` drop -> zero panics, zero deadlocks,
+    // zero lost wakeups, and zero leaked tasks under `TestSpawner`!
+    for _ in 0..25 {
+        let tr = TestRuntime::new();
+        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let barrier = Arc::new(Barrier::new(5));
+
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let sc = Arc::clone(&scope);
+            let bar = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                bar.wait();
+                for _ in 0..6 {
+                    let (tx, rx) = revocation_channel(4);
+                    sc.add_revocation_stream(rx);
+                    tx.send(Revocation::All);
+                    // Drop `tx` immediately to force rapid all-streams-closed transitions!
+                    drop(tx);
+                }
+            }));
+        }
+
+        let tr_drv = tr.clone();
+        let bar_drv = Arc::clone(&barrier);
+        let driver = thread::spawn(move || {
+            bar_drv.wait();
+            for _ in 0..24 {
+                tr_drv.drive_until_idle();
+                thread::yield_now();
+            }
+        });
+
+        for h in workers {
+            h.join().unwrap();
+        }
+        driver.join().unwrap();
+        tr.drive_until_idle();
+
+        // Every one of the 4 * 6 = 24 sent `Revocation::All` events MUST have been processed
+        // (zero lost wakeups across concurrent add + exit/respawn transitions)!
+        assert_eq!(
+            scope.stats().revocations_scope_total,
+            24,
+            "zero lost wakeups across concurrent add_revocation_stream and exit/respawn cycles"
+        );
+
+        // Attach one more live stream, drop `scope` while keeping sender alive, drive until idle,
+        // and verify zero leaked tasks!
+        let (tx_final, rx_final) = revocation_channel(4);
+        scope.add_revocation_stream(rx_final);
+        tr.drive_until_idle();
+        let weak = scope.downgrade();
+        drop(scope);
+        tr.drive_until_idle();
+        assert!(weak.upgrade().is_none());
+        tx_final.send(Revocation::All);
+        assert_eq!(
+            tr.drive_until_idle(),
+            0,
+            "listener task must have exited cleanly on ScopeInstance drop"
+        );
+        drop(tx_final);
+    }
 }

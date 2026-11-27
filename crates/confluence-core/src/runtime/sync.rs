@@ -75,8 +75,11 @@ impl CloseableSemaphore {
     }
 
     /// Returns the number of currently held permits.
+    ///
+    /// Uses `Ordering::SeqCst` to complete the four-way Dekker synchronization pair against
+    /// [`Self::close`] and [`Self::try_acquire`] / [`Self::acquire`].
     pub fn in_use(&self) -> usize {
-        self.in_use.load(Ordering::Acquire)
+        self.in_use.load(Ordering::SeqCst)
     }
 
     /// Returns the number of currently available permits.
@@ -649,5 +652,63 @@ mod tests {
             spawner.try_block_on(rx2.recv()),
             Some(Err(BroadcastRecvError::Closed))
         );
+    }
+
+    #[test]
+    fn closeable_semaphore_seqcst_dekker_close_in_use_vs_try_acquire() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        // PR-0003 3C: Race `close()` + `in_use()` (SeqCst) against `try_acquire()` across real
+        // OS threads. Whenever the closer observes `in_use() == 0` after `close()`, no concurrent
+        // `try_acquire()` may hold a live permit past that observation!
+        for _ in 0..200 {
+            let sem = CloseableSemaphore::new(4);
+            let barrier = Arc::new(Barrier::new(3));
+            let closer_saw_zero = Arc::new(AtomicBool::new(false));
+            let held_when_zero = Arc::new(AtomicBool::new(false));
+
+            let sem_c = Arc::clone(&sem);
+            let bar_c = Arc::clone(&barrier);
+            let zero_c = Arc::clone(&closer_saw_zero);
+            let closer = thread::spawn(move || {
+                bar_c.wait();
+                sem_c.close();
+                if sem_c.in_use() == 0 {
+                    zero_c.store(true, Ordering::SeqCst);
+                }
+            });
+
+            let mut acquirers = Vec::new();
+            for _ in 0..2 {
+                let sem_a = Arc::clone(&sem);
+                let bar_a = Arc::clone(&barrier);
+                let zero_a = Arc::clone(&closer_saw_zero);
+                let bad_a = Arc::clone(&held_when_zero);
+                acquirers.push(thread::spawn(move || {
+                    bar_a.wait();
+                    if let Ok(_permit) = sem_a.try_acquire() {
+                        // While `_permit` is still live, `closer` MUST NOT have observed `in_use() == 0`!
+                        if zero_a.load(Ordering::SeqCst) {
+                            bad_a.store(true, Ordering::SeqCst);
+                        }
+                        thread::yield_now();
+                        if zero_a.load(Ordering::SeqCst) {
+                            bad_a.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }));
+            }
+
+            closer.join().unwrap();
+            for h in acquirers {
+                h.join().unwrap();
+            }
+            assert!(
+                !held_when_zero.load(Ordering::SeqCst),
+                "Dekker violation: closer saw in_use() == 0 while a permit was still held"
+            );
+            assert_eq!(sem.in_use(), 0);
+        }
     }
 }

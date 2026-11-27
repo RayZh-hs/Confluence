@@ -148,8 +148,25 @@ pub const SETUP_PLAINTEXT_MAX: usize = 394;
 // Behavioral Timing, Retry & Resource Envelope Defaults (Spec §3.2)
 // ---------------------------------------------------------------------------
 
-/// End-to-end setup, confirmation, handler open, fragment reassembly, and cookie-retry hold deadline.
+/// Default per-scope setup timeout (`3 s`) and fixed deadline for intentionally
+/// non-configurable pre-scope and shared-link setup boundaries (pre-scope inbound Stream
+/// `SETUP_FWD` header reads and per-link Datagram setup fragment reassembly expiry).
+///
+/// Scope-owned setup phases may override this default in
+/// `[MIN_SETUP_TIMEOUT (1 s), MAX_SETUP_TIMEOUT (15 s)]` via
+/// [`crate::ScopeBuilder::with_setup_timeout`].
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Minimum configurable per-scope setup timeout (`1 s`).
+pub const MIN_SETUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum configurable per-scope setup timeout (`15 s`).
+///
+/// Capped at half of [`SETUP_FRESHNESS_WINDOW_MS`] (`±30 s`) so even worst-case
+/// multi-hop setup accumulation leaves at least `15 s` of margin for NTP wall-clock
+/// skew before final replay-commit freshness validation, while bounding shared
+/// [`crate::Node`] pending-setup residency.
+pub const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Best-effort timeout for transmitting terminal close/error/cookie frames.
 pub const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(50);

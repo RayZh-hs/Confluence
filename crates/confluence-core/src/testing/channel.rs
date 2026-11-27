@@ -9,7 +9,7 @@ use crate::error::CoreError;
 use crate::packet::PacketBuf;
 use crate::seam::channel::{
     ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, MtuSender,
-    MtuWatch, StreamCarrier, StreamListener, StreamRead, StreamWrite,
+    MtuWatch, StreamCarrier, StreamListener, StreamRead, StreamWrite, TrySendError,
 };
 use crate::types::LinkId;
 
@@ -501,28 +501,31 @@ impl DatagramLink for MemoryDatagramLink {
         }
     }
 
-    fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
         let mtu = self.caps.mtu();
         if packet.len() > usize::from(mtu) {
-            return Err(CoreError::MtuTooSmall(mtu));
+            return Err(TrySendError::new(CoreError::MtuTooSmall(mtu), packet));
         }
         let waker = {
             let mut pipe = lock_unpoisoned(&self.outbound);
             if let Some(ref err) = pipe.fatal_error {
-                return Err(err.clone());
+                return Err(TrySendError::new(err.clone(), packet));
             }
             if pipe.closed {
-                return Err(CoreError::Closed);
+                return Err(TrySendError::new(CoreError::Closed, packet));
             }
             if pipe.retryable_send_errors > 0 {
                 pipe.retryable_send_errors -= 1;
-                return Err(CoreError::CarrierFailure {
-                    message: "injected transient datagram send error".into(),
-                    transient: true,
-                });
+                return Err(TrySendError::new(
+                    CoreError::CarrierFailure {
+                        message: "injected transient datagram send error".into(),
+                        transient: true,
+                    },
+                    packet,
+                ));
             }
             if pipe.queue.len() >= pipe.capacity {
-                return Err(CoreError::WouldBlock);
+                return Err(TrySendError::new(CoreError::WouldBlock, packet));
             }
             if pipe.capture_enabled {
                 pipe.captured.push(packet.clone());
@@ -715,11 +718,17 @@ mod tests {
         let spawner = TestSpawner::new();
         let pair = MemoryDatagramPair::pair(1200);
 
-        // Oversized packet rejected with MtuTooSmall(1200).
-        assert_eq!(
-            pair.a.try_send(PacketBuf::with_payload_len(1201)),
-            Err(CoreError::MtuTooSmall(1200))
-        );
+        // Oversized packet rejected with MtuTooSmall(1200) and unsent packet returned intact.
+        let oversized = PacketBuf::with_payload_len(1201);
+        let orig_ptr = oversized.payload().as_ptr();
+        let orig_head = oversized.headroom();
+        let orig_tail = oversized.tailroom();
+        let err = pair.a.try_send(oversized).unwrap_err();
+        assert_eq!(err.error, CoreError::MtuTooSmall(1200));
+        assert_eq!(err.packet.len(), 1201);
+        assert_eq!(err.packet.payload().as_ptr(), orig_ptr);
+        assert_eq!(err.packet.headroom(), orig_head);
+        assert_eq!(err.packet.tailroom(), orig_tail);
 
         // Reorder next pair: send P1 then P2 -> peer receives P2 then P1!
         pair.a_faults.reorder_next_pair();
@@ -730,5 +739,86 @@ mod tests {
         let r2 = spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
         assert_eq!(r1.payload(), b"second");
         assert_eq!(r2.payload(), b"first");
+    }
+
+    #[test]
+    fn memory_datagram_try_send_recovers_exact_packet_on_all_error_paths() {
+        let spawner = TestSpawner::new();
+        let pair = MemoryDatagramPair::pair(1200);
+
+        // 1. MtuTooSmall(1200)
+        let pkt_mtu = PacketBuf::with_payload_len(1201);
+        let ptr = pkt_mtu.payload().as_ptr();
+        let head = pkt_mtu.headroom();
+        let tail = pkt_mtu.tailroom();
+        let err = pair.a.try_send(pkt_mtu).unwrap_err();
+        assert_eq!(err.error, CoreError::MtuTooSmall(1200));
+        assert_eq!(err.packet.payload().as_ptr(), ptr);
+        assert_eq!(err.packet.headroom(), head);
+        assert_eq!(err.packet.tailroom(), tail);
+
+        // 2. Transient CarrierFailure
+        pair.a_faults.inject_retryable_send_errors(1);
+        let pkt_tr = PacketBuf::from_payload(b"transient-retry");
+        let ptr_tr = pkt_tr.payload().as_ptr();
+        let head_tr = pkt_tr.headroom();
+        let tail_tr = pkt_tr.tailroom();
+        let err_tr = pair.a.try_send(pkt_tr).unwrap_err();
+        assert!(matches!(
+            err_tr.error,
+            CoreError::CarrierFailure { transient: true, .. }
+        ));
+        assert_eq!(err_tr.packet.payload(), b"transient-retry");
+        assert_eq!(err_tr.packet.payload().as_ptr(), ptr_tr);
+        assert_eq!(err_tr.packet.headroom(), head_tr);
+        assert_eq!(err_tr.packet.tailroom(), tail_tr);
+
+        // 3. WouldBlock (fill 256-slot queue, then verify recovery + retry after draining 1 slot)
+        for _ in 0..256 {
+            pair.a.try_send(PacketBuf::from_payload(b"fill")).unwrap();
+        }
+        let pkt_wb = PacketBuf::from_payload(b"would-block-retry");
+        let ptr_wb = pkt_wb.payload().as_ptr();
+        let head_wb = pkt_wb.headroom();
+        let tail_wb = pkt_wb.tailroom();
+        let err_wb = pair.a.try_send(pkt_wb).unwrap_err();
+        assert_eq!(err_wb.error, CoreError::WouldBlock);
+        assert_eq!(err_wb.packet.payload(), b"would-block-retry");
+        assert_eq!(err_wb.packet.payload().as_ptr(), ptr_wb);
+        assert_eq!(err_wb.packet.headroom(), head_wb);
+        assert_eq!(err_wb.packet.tailroom(), tail_wb);
+        // Drain one slot and retry with the exact recovered PacketBuf.
+        let _ = spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        pair.a.try_send(err_wb.packet).unwrap();
+
+        // 4. Closed
+        let pair_closed = MemoryDatagramPair::pair(1200);
+        pair_closed.a_faults.close();
+        let pkt_cl = PacketBuf::from_payload(b"closed-pkt");
+        let ptr_cl = pkt_cl.payload().as_ptr();
+        let head_cl = pkt_cl.headroom();
+        let tail_cl = pkt_cl.tailroom();
+        let err_cl = pair_closed.a.try_send(pkt_cl).unwrap_err();
+        assert_eq!(err_cl.error, CoreError::Closed);
+        assert_eq!(err_cl.packet.payload(), b"closed-pkt");
+        assert_eq!(err_cl.packet.payload().as_ptr(), ptr_cl);
+        assert_eq!(err_cl.packet.headroom(), head_cl);
+        assert_eq!(err_cl.packet.tailroom(), tail_cl);
+
+        // 5. Fatal error
+        let pair_fatal = MemoryDatagramPair::pair(1200);
+        pair_fatal
+            .a_faults
+            .inject_fatal_error(CoreError::TargetUnreachable);
+        let pkt_ft = PacketBuf::from_payload(b"fatal-pkt");
+        let ptr_ft = pkt_ft.payload().as_ptr();
+        let head_ft = pkt_ft.headroom();
+        let tail_ft = pkt_ft.tailroom();
+        let err_ft = pair_fatal.a.try_send(pkt_ft).unwrap_err();
+        assert_eq!(err_ft.error, CoreError::TargetUnreachable);
+        assert_eq!(err_ft.packet.payload(), b"fatal-pkt");
+        assert_eq!(err_ft.packet.payload().as_ptr(), ptr_ft);
+        assert_eq!(err_ft.packet.headroom(), head_ft);
+        assert_eq!(err_ft.packet.tailroom(), tail_ft);
     }
 }

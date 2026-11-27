@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use crate::constants::{DATAGRAM_MIN_MTU, STREAM_MIN_MTU};
 use crate::crypto::noise::{HopKey, Responder};
-use crate::engine::context::{ScopeCore, SessionPermit};
+use crate::engine::context::{Either, ScopeCore, SessionPermit, race2, wait_shutdown};
 use crate::error::CoreError;
 use crate::seam::auth::AuthRequest;
 use crate::trust::gate::PendingSetup;
 use crate::trust::lease::LeaseHandle;
 use crate::trust::registry::{EndpointHandlerKind, ResolvedTransitHandler};
 use crate::trust::revocation::TransitEpochTarget;
-use crate::types::{Plane, PublicationId, PublicKey, Role, TargetRef};
+use crate::types::{Plane, PublicationId, PublicKey, Role, SessionId, TargetRef};
 use crate::wire::setup::{DispatchPrefix, SetupPlaintext};
 
 /// Admitted inbound Transit circuit ready for downstream `TransitHandler::open` and forwarding.
@@ -86,22 +86,47 @@ pub(crate) async fn admit_transit(
     };
     let epoch = scope.registry.epoch_for_transit(&epoch_target);
 
+    let session_id = SessionId::next();
+    let target = TargetRef::Transit {
+        name: target_name,
+        plane: expected_plane,
+    };
+
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
     // Authorizer ALWAYS evaluates the FULL requested transit target name (Spec §7.4).
-    let lease = scope
-        .auth_gate
-        .authorize(AuthRequest {
+    // Race `wait_shutdown` on `Either::Left` around `auth_gate.authorize(...)` so both
+    // `auth_concurrency`-queued and actively-executing authorizations cancel in 0 ms on
+    // `begin_shutdown()` while keeping `AuthGate::concurrency` open for draining Stream renewals.
+    let lease = match race2(
+        wait_shutdown(&mut shutdown_rx),
+        scope.auth_gate.authorize(AuthRequest {
             peer,
-            target: TargetRef::Transit {
-                name: target_name,
-                plane: expected_plane,
-            },
+            target,
             credential,
             is_renewal: false,
-        })
-        .await?;
+            session_id,
+            publication_id: resolved.pub_id,
+        }),
+    )
+    .await
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    };
 
-    let lease_handle = LeaseHandle::new(
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let lease_handle = LeaseHandle::new_verifier(
         peer,
+        session_id,
+        resolved.pub_id,
+        target,
         lease,
         scope.auth_limits.max_lease_ttl,
         Arc::clone(&scope.runtime.clock),
@@ -173,21 +198,43 @@ pub(crate) async fn admit_endpoint(
         return Err(CoreError::MtuTooSmall(forwarded_mtu));
     }
 
-    let lease = scope
-        .auth_gate
-        .authorize(AuthRequest {
+    let session_id = SessionId::next();
+    let target = TargetRef::Endpoint {
+        name: ep_name,
+        plane: expected_plane,
+    };
+
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let lease = match race2(
+        wait_shutdown(&mut shutdown_rx),
+        scope.auth_gate.authorize(AuthRequest {
             peer,
-            target: TargetRef::Endpoint {
-                name: ep_name,
-                plane: expected_plane,
-            },
+            target,
             credential,
             is_renewal: false,
-        })
-        .await?;
+            session_id,
+            publication_id: resolved.pub_id,
+        }),
+    )
+    .await
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    };
 
-    let lease_handle = LeaseHandle::new(
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let lease_handle = LeaseHandle::new_verifier(
         peer,
+        session_id,
+        resolved.pub_id,
+        target,
         lease,
         scope.auth_limits.max_lease_ttl,
         Arc::clone(&scope.runtime.clock),

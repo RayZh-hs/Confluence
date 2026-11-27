@@ -11,7 +11,7 @@ use crate::runtime::BoxFuture;
 use crate::runtime::sync::{
     BroadcastReceiver, BroadcastRecvError, BroadcastSender, Watch, WatchReceiver,
 };
-use crate::types::{Credential, Direction, PublicKey, TargetRef};
+use crate::types::{Credential, Direction, Plane, PublicationId, PublicKey, SessionId, TargetRef};
 
 // ---------------------------------------------------------------------------
 // Seam 3A — Originator Credential Acquisition
@@ -62,6 +62,15 @@ pub trait CredentialProvider: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Credential, CoreError>>;
 }
 
+impl<T: CredentialProvider + ?Sized> CredentialProvider for Arc<T> {
+    fn credential<'a>(
+        &'a self,
+        req: CredentialRequest<'a>,
+    ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+        (**self).credential(req)
+    }
+}
+
 /// Default [`CredentialProvider`] supplying empty 0-byte credentials (public-key-only auth).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EmptyCredentials;
@@ -81,6 +90,7 @@ impl CredentialProvider for EmptyCredentials {
 
 /// Authenticated control-plane authorization request evaluated by [`Authorizer::authorize`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct AuthRequest<'a> {
     /// Cryptographically authenticated static public key of the originator `A`.
     pub peer: PublicKey,
@@ -90,6 +100,40 @@ pub struct AuthRequest<'a> {
     pub credential: &'a [u8],
     /// `false` during initial setup, `true` during in-band lease renewal.
     pub is_renewal: bool,
+    /// Process-local monotonic identifier for this session or transit circuit, identical across
+    /// initial setup (`is_renewal == false`) and every subsequent in-band renewal (`is_renewal == true`).
+    pub session_id: SessionId,
+    /// Exact [`PublicationId`] matched by Core's publication registry (matches
+    /// [`crate::PublishGuard::publication_id`]), stable for the session's entire lifetime.
+    pub publication_id: PublicationId,
+}
+
+impl<'a> AuthRequest<'a> {
+    /// Constructs an `AuthRequest` from scratch (strictly for unit tests and synthetic
+    /// construction).
+    ///
+    /// Decorating or wrapper [`Authorizer`] implementations MUST NOT reconstruct requests
+    /// via `AuthRequest::new(...)`; instead, mutate a copy of the incoming request
+    /// (`let mut fwd: AuthRequest<'_> = req; fwd.credential = ...;`) so `session_id`,
+    /// `publication_id`, and any future `#[non_exhaustive]` fields are preserved automatically.
+    #[must_use]
+    pub const fn new(
+        peer: PublicKey,
+        target: TargetRef<'a>,
+        credential: &'a [u8],
+        is_renewal: bool,
+        session_id: SessionId,
+        publication_id: PublicationId,
+    ) -> Self {
+        Self {
+            peer,
+            target,
+            credential,
+            is_renewal,
+            session_id,
+            publication_id,
+        }
+    }
 }
 
 impl fmt::Debug for AuthRequest<'_> {
@@ -99,6 +143,8 @@ impl fmt::Debug for AuthRequest<'_> {
             .field("target", &self.target)
             .field("credential_len", &self.credential.len())
             .field("is_renewal", &self.is_renewal)
+            .field("session_id", &self.session_id)
+            .field("publication_id", &self.publication_id)
             .finish()
     }
 }
@@ -239,10 +285,27 @@ pub trait TrafficGate: Send + Sync + 'static {
     fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction;
 }
 
-/// Marker trait for session-scoped RAII resource permits (e.g., concurrency slots).
+impl<T: TrafficGate + ?Sized> TrafficGate for Arc<T> {
+    fn check_datagram(&self, dir: Direction, bytes: usize) -> DatagramAction {
+        (**self).check_datagram(dir, bytes)
+    }
+
+    fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction {
+        (**self).charge_stream(dir, bytes)
+    }
+}
+
+/// Marker trait for RAII resource permits attached to a [`Lease`] (e.g., concurrency slots
+/// or per-epoch quota reservations).
 ///
-/// Permits attached to a [`Lease`] remain alive across in-band renewals and drop only
-/// when the session or circuit terminates.
+/// Permits attached via [`Lease::guards`] (`Lease::with_guard`) are **session-scoped**:
+/// they stay alive across all in-band renewals and drop only when the session or circuit
+/// terminates.
+///
+/// Permits attached via [`Lease::lease_guards`] (`Lease::with_lease_guard`) are
+/// **lease-scoped**: they stay alive for the committed lease epoch and are atomically
+/// replaced on the next committed in-band renewal (with retired permits dropped strictly
+/// outside internal lease locks), or dropped on session/circuit close.
 pub trait SessionGuard: Send + Sync + 'static {}
 
 impl<T: Send + Sync + 'static> SessionGuard for T {}
@@ -327,13 +390,21 @@ impl fmt::Debug for AuthExtensions {
 }
 
 /// Time-bounded, revocable authorization decision returned by [`Authorizer::authorize`].
+#[non_exhaustive]
 pub struct Lease {
     /// Granted lease lifetime (must be `>= 1 ms` and `<= AuthLimits::max_lease_ttl`).
     pub ttl: Duration,
     /// Optional algorithm-agnostic data-plane traffic gate (swapped atomically on renewal).
     pub gate: Option<Arc<dyn TrafficGate>>,
-    /// Session-scoped RAII permits preserved across renewals until session close.
+    /// Session-scoped RAII permits strictly preserved across all renewals until session/circuit
+    /// close (Spec §7.2 & §7.3, Core Invariant #8).
     pub guards: Vec<Box<dyn SessionGuard>>,
+    /// Lease-scoped RAII permits held for this lease epoch and atomically replaced when a
+    /// subsequent in-band renewal commits (or dropped on session/circuit close).
+    ///
+    /// Never affects session-scoped `guards`; under [`crate::IntersectAuthorizer`], both
+    /// `local` and `external` lease-scoped permits are retained for the committed lease epoch.
+    pub lease_guards: Vec<Box<dyn SessionGuard>>,
     /// Typed verified application claims surfaced live through [`SessionAuth`].
     pub extensions: AuthExtensions,
 }
@@ -346,6 +417,7 @@ impl Lease {
             ttl,
             gate: None,
             guards: Vec::new(),
+            lease_guards: Vec::new(),
             extensions: AuthExtensions::empty(),
         }
     }
@@ -370,6 +442,14 @@ impl Lease {
         self
     }
 
+    /// Appends a lease-scoped RAII [`SessionGuard`] permit that is atomically replaced
+    /// upon the next committed in-band renewal (and dropped on session/circuit close).
+    #[must_use]
+    pub fn with_lease_guard(mut self, guard: impl SessionGuard) -> Self {
+        self.lease_guards.push(Box::new(guard));
+        self
+    }
+
     /// Sets the [`AuthExtensions`] map on this lease.
     #[must_use]
     pub fn with_extensions(mut self, extensions: AuthExtensions) -> Self {
@@ -391,6 +471,7 @@ impl fmt::Debug for Lease {
             .field("ttl", &self.ttl)
             .field("has_gate", &self.gate.is_some())
             .field("guards", &self.guards.len())
+            .field("lease_guards", &self.lease_guards.len())
             .field("extensions", &self.extensions)
             .finish()
     }
@@ -405,12 +486,51 @@ pub(crate) struct LeaseSnapshot {
     pub(crate) extensions: AuthExtensions,
 }
 
+/// Core-owned verified target stored immutably on verifier [`crate::trust::lease::LeaseHandle`]
+/// and [`SessionAuth`] handles ($O(1)$ `Arc<str>` clone, zero lock, immutable across renewals).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedTarget {
+    Endpoint { name: Arc<str>, plane: Plane },
+    Transit { name: Arc<str>, plane: Plane },
+}
+
+impl OwnedTarget {
+    pub(crate) fn from_ref(target: TargetRef<'_>) -> Self {
+        match target {
+            TargetRef::Endpoint { name, plane } => Self::Endpoint {
+                name: Arc::from(name),
+                plane,
+            },
+            TargetRef::Transit { name, plane } => Self::Transit {
+                name: Arc::from(name),
+                plane,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> TargetRef<'_> {
+        match self {
+            Self::Endpoint { name, plane } => TargetRef::Endpoint {
+                name: name.as_ref(),
+                plane: *plane,
+            },
+            Self::Transit { name, plane } => TargetRef::Transit {
+                name: name.as_ref(),
+                plane: *plane,
+            },
+        }
+    }
+}
+
 /// Live verified identity and claims handle passed to Endpoint and Transit handlers (Seam 4).
 ///
 /// Automatically reflects updated [`AuthExtensions`] whenever an in-band lease renewal succeeds.
 #[derive(Clone)]
 pub struct SessionAuth {
     peer: PublicKey,
+    session_id: Option<SessionId>,
+    target: Option<OwnedTarget>,
     rx: WatchReceiver<Arc<LeaseSnapshot>>,
 }
 
@@ -422,17 +542,61 @@ impl SessionAuth {
             gate: None,
             extensions,
         }));
-        Self { peer, rx }
+        Self {
+            peer,
+            session_id: None,
+            target: None,
+            rx,
+        }
     }
 
-    pub(crate) fn from_watch(peer: PublicKey, rx: WatchReceiver<Arc<LeaseSnapshot>>) -> Self {
-        Self { peer, rx }
+    pub(crate) fn from_watch(
+        peer: PublicKey,
+        session_id: Option<SessionId>,
+        target: Option<OwnedTarget>,
+        rx: WatchReceiver<Arc<LeaseSnapshot>>,
+    ) -> Self {
+        Self {
+            peer,
+            session_id,
+            target,
+            rx,
+        }
     }
 
     /// Returns the cryptographically verified remote originator public key.
     #[must_use]
     pub const fn peer(&self) -> PublicKey {
         self.peer
+    }
+
+    /// Returns the process-local [`SessionId`] correlating this Seam 4 session/circuit with
+    /// Seam 3B [`AuthRequest::session_id`], or `None` for standalone [`SessionAuth::new`] handles.
+    #[must_use]
+    pub const fn session_id(&self) -> Option<SessionId> {
+        self.session_id
+    }
+
+    /// Attaches a [`SessionId`] to a standalone `SessionAuth` (for testing/standalone handlers).
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: SessionId) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Returns the Core-verified logical target (`Endpoint` or full unstripped `Transit` name
+    /// and [`Plane`]) that this session or circuit was admitted for, or `None` for standalone
+    /// handles created via [`SessionAuth::new`] without [`Self::with_target`].
+    #[must_use]
+    pub fn target(&self) -> Option<TargetRef<'_>> {
+        self.target.as_ref().map(OwnedTarget::as_ref)
+    }
+
+    /// Attaches a verified [`TargetRef`] to a standalone `SessionAuth` (for testing/standalone handlers).
+    #[must_use]
+    pub fn with_target(mut self, target: TargetRef<'_>) -> Self {
+        self.target = Some(OwnedTarget::from_ref(target));
+        self
     }
 
     /// Returns the latest verified [`AuthExtensions`] snapshot in $O(1)$.
@@ -459,6 +623,8 @@ impl fmt::Debug for SessionAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionAuth")
             .field("peer", &self.peer)
+            .field("session_id", &self.session_id)
+            .field("target", &self.target())
             .field("extensions", &self.extensions())
             .finish()
     }
@@ -474,6 +640,16 @@ pub trait Authorizer: Send + Sync + 'static {
     /// Optional live revocation streams monitored by the scope.
     fn revocation_streams(&self) -> Vec<RevocationReceiver> {
         Vec::new()
+    }
+}
+
+impl<T: Authorizer + ?Sized> Authorizer for Arc<T> {
+    fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+        (**self).authorize(req)
+    }
+
+    fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+        (**self).revocation_streams()
     }
 }
 
@@ -521,6 +697,249 @@ mod tests {
         assert!(
             !rendered.contains("115, 117, 112"),
             "Debug output must not emit raw prior byte values: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blanket_arc_seam3_credentials_traffic_gate_authorizer_and_lease_debug() {
+        use crate::testing::TestSpawner;
+        use crate::trust::intersect::IntersectAuthorizer;
+
+        struct ConcreteCreds;
+        impl CredentialProvider for ConcreteCreds {
+            fn credential<'a>(
+                &'a self,
+                _req: CredentialRequest<'a>,
+            ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+                Box::pin(async { Credential::from_slice(b"tok") })
+            }
+        }
+
+        struct ConcreteGate;
+        impl TrafficGate for ConcreteGate {
+            fn check_datagram(&self, _dir: Direction, _bytes: usize) -> DatagramAction {
+                DatagramAction::Drop
+            }
+            fn charge_stream(&self, _dir: Direction, _bytes: usize) -> StreamAction {
+                StreamAction::Delay(Duration::from_millis(5))
+            }
+        }
+
+        struct ConcreteAuth {
+            tx: RevocationSender,
+        }
+        impl Authorizer for ConcreteAuth {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                Box::pin(async { Ok(Lease::new(Duration::from_secs(30))) })
+            }
+            fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+                vec![self.tx.subscribe()]
+            }
+        }
+
+        struct WrapAuth<A>(A);
+        impl<A: Authorizer> Authorizer for WrapAuth<A> {
+            fn authorize<'a>(
+                &'a self,
+                req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                self.0.authorize(req)
+            }
+            fn revocation_streams(&self) -> Vec<RevocationReceiver> {
+                self.0.revocation_streams()
+            }
+        }
+
+        let spawner = TestSpawner::new();
+        let pk = PublicKey::from_bytes([3u8; 32]);
+
+        // CredentialProvider: Arc<Concrete> and Arc<dyn CredentialProvider>.
+        let c_arc = Arc::new(ConcreteCreds);
+        let c_dyn: Arc<dyn CredentialProvider> = Arc::clone(&c_arc) as Arc<dyn CredentialProvider>;
+        let creq = CredentialRequest {
+            verifier: pk,
+            target: TargetRef::Endpoint {
+                name: "ep",
+                plane: Plane::Stream,
+            },
+            destination: pk,
+            endpoint: "ep",
+            path_id: 1,
+            is_refresh: false,
+            prior: &[],
+        };
+        assert_eq!(
+            spawner.try_block_on(c_arc.credential(creq)).unwrap().unwrap().as_bytes(),
+            b"tok"
+        );
+        assert_eq!(
+            spawner.try_block_on(c_dyn.credential(creq)).unwrap().unwrap().as_bytes(),
+            b"tok"
+        );
+
+        // TrafficGate: Arc<Concrete> and Arc<dyn TrafficGate>.
+        let g_arc = Arc::new(ConcreteGate);
+        let g_dyn: Arc<dyn TrafficGate> = Arc::clone(&g_arc) as Arc<dyn TrafficGate>;
+        assert_eq!(g_arc.check_datagram(Direction::Ingress, 64), DatagramAction::Drop);
+        assert_eq!(g_dyn.check_datagram(Direction::Egress, 64), DatagramAction::Drop);
+        assert_eq!(
+            g_arc.charge_stream(Direction::Ingress, 64),
+            StreamAction::Delay(Duration::from_millis(5))
+        );
+        assert_eq!(
+            g_dyn.charge_stream(Direction::Egress, 64),
+            StreamAction::Delay(Duration::from_millis(5))
+        );
+
+        // Authorizer: Arc<Concrete>, Arc<dyn>, generic WrapAuth<Arc<dyn>>, and IntersectAuthorizer ambiguity-free.
+        let (rtx, _rrx) = revocation_channel(4);
+        let a_arc = Arc::new(ConcreteAuth { tx: rtx.clone() });
+        let a_dyn: Arc<dyn Authorizer> = Arc::clone(&a_arc) as Arc<dyn Authorizer>;
+        let wrapped = WrapAuth(Arc::clone(&a_dyn));
+        let intersected = Arc::new(IntersectAuthorizer::new(
+            Arc::clone(&a_dyn),
+            Arc::new(wrapped),
+        ));
+
+        let areq = AuthRequest::new(
+            pk,
+            TargetRef::Endpoint {
+                name: "ep",
+                plane: Plane::Datagram,
+            },
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        );
+        assert_eq!(
+            spawner.try_block_on(a_arc.authorize(areq)).unwrap().unwrap().ttl,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            spawner.try_block_on(a_dyn.authorize(areq)).unwrap().unwrap().ttl,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            spawner.try_block_on(intersected.authorize(areq)).unwrap().unwrap().ttl,
+            Duration::from_secs(30)
+        );
+
+        let mut streams_concrete = a_arc.revocation_streams();
+        let mut streams_dyn = a_dyn.revocation_streams();
+        let mut streams_inter = intersected.revocation_streams();
+        assert_eq!(streams_concrete.len(), 1);
+        assert_eq!(streams_dyn.len(), 1);
+        assert_eq!(streams_inter.len(), 2);
+
+        rtx.send(Revocation::Peer(pk));
+        assert_eq!(
+            spawner.try_block_on(streams_concrete[0].recv()),
+            Some(Ok(Revocation::Peer(pk)))
+        );
+        assert_eq!(
+            spawner.try_block_on(streams_dyn[0].recv()),
+            Some(Ok(Revocation::Peer(pk)))
+        );
+        assert_eq!(
+            spawner.try_block_on(streams_inter[0].recv()),
+            Some(Ok(Revocation::Peer(pk)))
+        );
+        assert_eq!(
+            spawner.try_block_on(streams_inter[1].recv()),
+            Some(Ok(Revocation::Peer(pk)))
+        );
+
+        // PR-0010: Lease::Debug reports both guards and lease_guards counts.
+        let lease = Lease::new(Duration::from_secs(10))
+            .with_guard(1u8)
+            .with_lease_guard(2u8)
+            .with_lease_guard(3u8);
+        let dbg = format!("{lease:?}");
+        assert!(dbg.contains("guards: 1"), "expected guards: 1 in {dbg}");
+        assert!(
+            dbg.contains("lease_guards: 2"),
+            "expected lease_guards: 2 in {dbg}"
+        );
+    }
+
+    #[test]
+    fn pr0009_auth_request_and_session_auth_debug_builders_and_copy_mutate() {
+        let pk = PublicKey::from_bytes([0xAB; 32]);
+        let sid = SessionId::next();
+        let pid = PublicationId::next();
+        let secret = b"top-secret-bearer-jwt";
+        let target = TargetRef::Endpoint {
+            name: "billing-rpc",
+            plane: Plane::Stream,
+        };
+
+        // AuthRequest::new + Debug includes session_id & publication_id and redacts credential bytes.
+        let req = AuthRequest::new(pk, target, secret, true, sid, pid);
+        let req_dbg = format!("{req:?}");
+        assert!(
+            req_dbg.contains(&format!("credential_len: {}", secret.len())),
+            "AuthRequest::Debug must show credential_len: {req_dbg}"
+        );
+        assert!(
+            req_dbg.contains(&format!("session_id: {sid:?}")),
+            "AuthRequest::Debug must show session_id: {req_dbg}"
+        );
+        assert!(
+            req_dbg.contains(&format!("publication_id: {pid:?}")),
+            "AuthRequest::Debug must show publication_id: {req_dbg}"
+        );
+        assert!(
+            !req_dbg.contains("top-secret"),
+            "AuthRequest::Debug must not leak credential bytes: {req_dbg}"
+        );
+
+        // Copy-and-mutate preserves session_id and publication_id automatically.
+        let mut fwd: AuthRequest<'_> = req;
+        fwd.credential = b"normalized";
+        assert_eq!(fwd.session_id, sid);
+        assert_eq!(fwd.publication_id, pid);
+        assert_eq!(fwd.peer, pk);
+        assert_eq!(fwd.target, target);
+        assert!(fwd.is_renewal);
+
+        // Standalone SessionAuth::new defaults to None, and with_session_id / with_target populate
+        // both fields and appear in SessionAuth::Debug with zero secret material.
+        let bare = SessionAuth::new(pk, AuthExtensions::empty());
+        assert_eq!(bare.session_id(), None);
+        assert_eq!(bare.target(), None);
+
+        let mut ext = AuthExtensions::new();
+        ext.insert("admin".to_string());
+        let decorated = SessionAuth::new(pk, ext)
+            .with_session_id(sid)
+            .with_target(target);
+        assert_eq!(decorated.session_id(), Some(sid));
+        assert_eq!(decorated.target(), Some(target));
+
+        let sa_dbg = format!("{decorated:?}");
+        assert!(
+            sa_dbg.contains(&format!("peer: {pk:?}")),
+            "SessionAuth::Debug must include peer: {sa_dbg}"
+        );
+        assert!(
+            sa_dbg.contains(&format!("session_id: Some({sid:?})")),
+            "SessionAuth::Debug must include session_id: {sa_dbg}"
+        );
+        assert!(
+            sa_dbg.contains("billing-rpc"),
+            "SessionAuth::Debug must include target: {sa_dbg}"
+        );
+        assert!(
+            sa_dbg.contains("extensions: AuthExtensions { len: 1 }"),
+            "SessionAuth::Debug must include extensions: {sa_dbg}"
+        );
+        assert!(
+            !sa_dbg.contains("top-secret"),
+            "SessionAuth::Debug must contain zero secrets: {sa_dbg}"
         );
     }
 }

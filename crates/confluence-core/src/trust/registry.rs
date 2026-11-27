@@ -161,6 +161,42 @@ impl PublishRegistry {
         Ok(())
     }
 
+    pub fn unregister_stream_carrier(&self, name: &str) -> bool {
+        if ValidatedName::validate_str(name).is_err() {
+            return false;
+        }
+        let retired = {
+            let mut st = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stream_carriers.remove(name)
+        };
+        let removed = retired.is_some();
+        // Drop the retired carrier strictly outside `TrustState`'s Level 3 write lock
+        // so a re-entrant `Drop` calling back into this registry cannot deadlock.
+        drop(retired);
+        removed
+    }
+
+    pub fn unregister_datagram_carrier(&self, name: &str) -> bool {
+        if ValidatedName::validate_str(name).is_err() {
+            return false;
+        }
+        let retired = {
+            let mut st = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.datagram_carriers.remove(name)
+        };
+        let removed = retired.is_some();
+        // Drop the retired carrier strictly outside `TrustState`'s Level 3 write lock
+        // so a re-entrant `Drop` calling back into this registry cannot deadlock.
+        drop(retired);
+        removed
+    }
+
     pub(crate) fn get_stream_carrier(
         &self,
         name: &str,
@@ -962,7 +998,7 @@ mod tests {
     use super::*;
     use crate::runtime::BoxFuture;
     use crate::seam::auth::{Lease, SessionAuth};
-    use crate::seam::channel::{BoxedStream, ChannelCaps, DatagramLink};
+    use crate::seam::channel::{BoxedStream, ChannelCaps, DatagramLink, MtuWatch};
     use crate::testing::VirtualClock;
 
     struct DummyStEp;
@@ -974,7 +1010,11 @@ mod tests {
 
     struct DummyDgEp;
     impl DatagramEndpointHandler for DummyDgEp {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             Box::pin(async { Err(CoreError::Closed) })
         }
     }

@@ -418,6 +418,32 @@ impl PublicationId {
     }
 }
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic unique process-local identifier assigned to each inbound verifier session or
+/// transit circuit admission, stable across initial setup and every in-band lease renewal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Allocates the next monotonic non-zero `SessionId`.
+    #[must_use]
+    pub fn next() -> Self {
+        loop {
+            let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return Self(id);
+            }
+        }
+    }
+
+    /// Returns the raw 64-bit session identifier.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Borrowed reference to a logical Endpoint or Transit target on a specific plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetRef<'a> {
@@ -675,6 +701,16 @@ mod tests {
         assert_eq!(Plane::from_u8(1), Ok(Plane::Datagram));
         assert_eq!(Plane::from_u8(2), Ok(Plane::Stream));
         assert_eq!(Plane::from_u8(3), Err(CoreError::Malformed));
+    }
+
+    #[test]
+    fn session_id_is_monotonic_and_nonzero() {
+        let s1 = SessionId::next();
+        let s2 = SessionId::next();
+        assert_ne!(s1.raw(), 0);
+        assert_ne!(s2.raw(), 0);
+        assert!(s2 > s1);
+        assert_ne!(s1, s2);
     }
 
     #[cfg(feature = "serde")]

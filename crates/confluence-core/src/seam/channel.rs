@@ -557,6 +557,21 @@ pub trait StreamCarrier: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Stream, CoreError>> + Send + 'a;
 }
 
+impl<C: StreamCarrier + ?Sized> StreamCarrier for Arc<C> {
+    type Stream = C::Stream;
+
+    fn caps(&self) -> ChannelCaps {
+        (**self).caps()
+    }
+
+    fn dial_stream<'a>(
+        &'a self,
+        locator: &'a [u8],
+    ) -> impl Future<Output = Result<Self::Stream, CoreError>> + Send + 'a {
+        (**self).dial_stream(locator)
+    }
+}
+
 /// Pure inbound Stream transport listener (Seam 1).
 pub trait StreamListener: Send + Sync + 'static {
     /// Accepted stream type.
@@ -564,6 +579,14 @@ pub trait StreamListener: Send + Sync + 'static {
 
     /// Accepts the next inbound pure byte stream.
     fn accept(&self) -> impl Future<Output = Result<Self::Stream, CoreError>> + Send + '_;
+}
+
+impl<L: StreamListener + ?Sized> StreamListener for Arc<L> {
+    type Stream = L::Stream;
+
+    fn accept(&self) -> impl Future<Output = Result<Self::Stream, CoreError>> + Send + '_ {
+        (**self).accept()
+    }
 }
 
 /// Internal type-erased wrapper registered once at the Core boundary.
@@ -587,8 +610,66 @@ impl<C: StreamCarrier> ErasedStreamCarrier for C {
 }
 
 // ---------------------------------------------------------------------------
-// Datagram Plane Traits, Arc Blanket Impl, Zero-Alloc Helpers & Ingress Handle
+// Datagram Plane Traits, TrySendError, Arc Blanket Impls, Zero-Alloc Helpers & Ingress Handle
 // ---------------------------------------------------------------------------
+
+/// Failure returned by [`DatagramLink::try_send`], returning ownership of the unsent
+/// [`PacketBuf`] alongside the underlying [`CoreError`] cause so callers can retry or
+/// recycle the buffer without cloning.
+///
+/// # Payload Restoration & `PartialEq` Semantics
+///
+/// On every [`DatagramLink::try_send`] failure, `packet.payload()`, `packet.headroom()`,
+/// and `packet.tailroom()` are guaranteed to be restored to the exact values supplied by
+/// the caller. Inactive bytes in headroom or tailroom outside `packet.payload()` are
+/// **not** guaranteed to be zeroed or preserved identically after a mutating decorator
+/// rolls back an attempted send. Because `TrySendError`'s derived [`PartialEq`] delegates
+/// to [`PacketBuf::eq`] (which compares active payload bytes only, ignoring cursor offsets
+/// and inactive headroom/tailroom residue), callers verifying cursor restoration across
+/// mutating wrappers should assert `packet.headroom()` and `packet.tailroom()` directly
+/// alongside `packet.payload()`.
+///
+/// # Transparent Error Chaining
+///
+/// [`fmt::Display`] delegates directly to `self.error`, and [`std::error::Error::source`]
+/// delegates to `self.error.source()` rather than returning `Some(&self.error)`, avoiding
+/// duplicate error printing in error-chain formatters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrySendError {
+    /// Underlying failure cause (e.g., [`CoreError::WouldBlock`], [`CoreError::MtuTooSmall`],
+    /// or a fatal carrier error).
+    pub error: CoreError,
+    /// Unsent [`PacketBuf`] returned to the caller with its active `payload()`,
+    /// `headroom()`, and `tailroom()` restored.
+    pub packet: PacketBuf,
+}
+
+impl TrySendError {
+    /// Pairs a send failure `error` with the unsent `packet`.
+    #[must_use]
+    pub const fn new(error: CoreError, packet: PacketBuf) -> Self {
+        Self { error, packet }
+    }
+}
+
+impl fmt::Display for TrySendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for TrySendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.error)
+    }
+}
+
+impl From<TrySendError> for CoreError {
+    #[inline]
+    fn from(err: TrySendError) -> Self {
+        err.error
+    }
+}
 
 /// Object-safe poll-based discrete datagram transport link (Seam 1).
 ///
@@ -607,9 +688,37 @@ pub trait DatagramLink: Send + Sync + 'static {
 
     /// Attempts to transmit `packet` without blocking.
     ///
-    /// Returns [`CoreError::WouldBlock`] if the transmit queue is full, or
-    /// [`CoreError::MtuTooSmall`] if the packet exceeds the link's live MTU.
-    fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError>;
+    /// On failure, returns [`TrySendError`] carrying both the [`CoreError`] cause
+    /// (e.g., [`CoreError::WouldBlock`] if the transmit queue is full, or
+    /// [`CoreError::MtuTooSmall`] if the packet exceeds the link's live MTU) and the
+    /// unsent [`PacketBuf`] so callers can retry idempotently or recycle the buffer via
+    /// [`PacketBuf::reset`] with zero heap allocations.
+    ///
+    /// # Implementor Requirements
+    ///
+    /// 1. **Payload & Cursor Restoration:** On every `Err(TrySendError { error, packet })`,
+    ///    the implementation **MUST** restore `packet.payload()`, `packet.headroom()`, and
+    ///    `packet.tailroom()` to the exact values passed by the caller (undoing any in-place
+    ///    header/tail framing or encryption). Inactive bytes in headroom/tailroom outside
+    ///    `packet.payload()` are not guaranteed to be zeroed (note that `TrySendError::eq`
+    ///    delegates to `PacketBuf::eq`).
+    /// 2. **Mandatory `MtuTooSmall` Adjustment:** Vertical wrappers transforming capabilities
+    ///    via [`ChannelCaps::with_overhead`] (`OVERHEAD`) and/or [`ChannelCaps::with_cap`]
+    ///    (`CAP`) **MUST** transform any inner `CoreError::MtuTooSmall(m)` consistently with
+    ///    their `caps()` composition order before propagating [`TrySendError`] upward:
+    ///    - `inner.caps().with_overhead(OVERHEAD).with_cap(CAP)` transforms to
+    ///      `CoreError::MtuTooSmall(m.saturating_sub(OVERHEAD).min(CAP))`.
+    ///    - `inner.caps().with_cap(CAP).with_overhead(OVERHEAD)` transforms to
+    ///      `CoreError::MtuTooSmall(m.min(CAP).saturating_sub(OVERHEAD))`.
+    /// 3. **Liveness / No Packet Stranding:** Because [`DatagramLink`] has no `poll_flush`,
+    ///    an implementation **MUST NOT** absorb an inner [`CoreError::WouldBlock`] and return
+    ///    `Ok(())` if delivering the buffered packet depends on a future caller
+    ///    [`Self::poll_send_ready`] call. Absorbing `WouldBlock` and returning `Ok(())` is
+    ///    permitted **ONLY** when an autonomous mechanism (e.g., a background flush task or
+    ///    OS async TX submission queue) guarantees delivery or terminal failure without any
+    ///    further caller `poll_send_ready()` calls; a zero-task wrapper **MUST** reverse any
+    ///    in-place mutation (e.g., decrypt and strip framing) and propagate `Err(TrySendError)`.
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError>;
 
     /// Polls for the next inbound datagram.
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>>;
@@ -636,7 +745,7 @@ impl<L: DatagramLink + ?Sized> DatagramLink for Arc<L> {
         (**self).poll_send_ready(cx)
     }
 
-    fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
         (**self).try_send(packet)
     }
 
@@ -667,7 +776,7 @@ pub trait DatagramLinkExt: DatagramLink {
     ) -> impl Future<Output = Result<(), CoreError>> + Send + '_ {
         async move {
             self.send_ready().await?;
-            self.try_send(packet)
+            self.try_send(packet).map_err(CoreError::from)
         }
     }
 
@@ -694,6 +803,21 @@ pub trait DatagramCarrier: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + 'a;
 }
 
+impl<C: DatagramCarrier + ?Sized> DatagramCarrier for Arc<C> {
+    type Link = C::Link;
+
+    fn caps(&self) -> ChannelCaps {
+        (**self).caps()
+    }
+
+    fn open_link<'a>(
+        &'a self,
+        locator: &'a [u8],
+    ) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + 'a {
+        (**self).open_link(locator)
+    }
+}
+
 /// Pure inbound Datagram transport listener (Seam 1).
 pub trait DatagramListener: Send + Sync + 'static {
     /// Accepted datagram link type.
@@ -701,6 +825,14 @@ pub trait DatagramListener: Send + Sync + 'static {
 
     /// Accepts the next inbound datagram link.
     fn accept_link(&self) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + '_;
+}
+
+impl<L: DatagramListener + ?Sized> DatagramListener for Arc<L> {
+    type Link = L::Link;
+
+    fn accept_link(&self) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + '_ {
+        (**self).accept_link()
+    }
 }
 
 /// Internal type-erased wrapper registered once at the Core boundary.
@@ -810,6 +942,12 @@ impl Drop for AdmissionAttempt {
     }
 }
 
+/// Layer-1 detachment callback implemented by Layer 4 (`engine::datagram::port`) to avoid
+/// upward module imports and prevent `Arc` reference cycles.
+pub(crate) trait IngressDetacher: Send + Sync + 'static {
+    fn detach(&self);
+}
+
 /// Lifecycle handle returned when attaching a [`DatagramLink`] via `ScopeInstance::attach_datagram`
 /// or `Node::attach_datagram` (Spec §6.2).
 ///
@@ -819,6 +957,7 @@ impl Drop for AdmissionAttempt {
 pub struct DatagramIngress {
     tracker: Arc<AdmissionTracker>,
     closed_rx: WatchReceiver<Option<CoreError>>,
+    detacher: Arc<dyn IngressDetacher>,
 }
 
 #[allow(dead_code)]
@@ -826,14 +965,61 @@ impl DatagramIngress {
     pub(crate) fn new(
         tracker: Arc<AdmissionTracker>,
         closed_rx: WatchReceiver<Option<CoreError>>,
+        detacher: Arc<dyn IngressDetacher>,
     ) -> Self {
-        Self { tracker, closed_rx }
+        Self {
+            tracker,
+            closed_rx,
+            detacher,
+        }
     }
 
     /// Returns the current [`DatagramAdmission`] status without blocking.
     #[must_use]
     pub fn admission(&self) -> DatagramAdmission {
         self.tracker.status()
+    }
+
+    /// Detaches the inbound attachment associated with this [`DatagramIngress`] handle.
+    ///
+    /// - For a handle returned by [`crate::ScopeInstance::attach_datagram`], removes only that
+    ///   scope's inbound ownership on the underlying `DatagramPort` (even if the scope was
+    ///   subsequently mounted onto a [`crate::Node`]).
+    /// - For a handle returned by [`crate::Node::attach_datagram`], clears node-wide inbound
+    ///   ownership (`node_wide`) without disturbing explicit per-scope attachments.
+    ///
+    /// **Generation-scoped idempotency:** Detachment is scoped to the specific attachment
+    /// generation created when this handle was returned. Calling `detach()` multiple times—or
+    /// calling `detach()` on a stale handle after the same owner later detached and re-attached
+    /// on a still-running shared port—is a strict no-op and never disturbs the newer attachment.
+    /// (Duplicate active `attach_datagram` calls while the owner is already attached share the
+    /// same attachment generation, preserving set semantics.)
+    ///
+    /// **Idle retirement vs. shared-port [`Self::closed`] semantics:**
+    /// - If no inbound owners remain and no active circuits or cookie-retry holds exist on the
+    ///   port (`outbound_refs == 0`), the `DatagramPort` retires cleanly: its `max_datagram_ports`
+    ///   permit is released immediately for unrelated [`crate::LinkId`]s, its 60-second CID wrap
+    ///   quarantine history is preserved under `LinkId`, its receive pump is woken to exit cleanly,
+    ///   and [`Self::closed`] resolves with [`CoreError::Closed`] once the pump has exited and
+    ///   dropped its `Arc<dyn DatagramLink>`.
+    /// - If other inbound owners or active circuits (`outbound_refs > 0`) remain on the shared
+    ///   port, inbound setups for the detached owner stop immediately while active circuits
+    ///   continue uninterrupted. In this shared-port case, [`Self::closed`] does **not** resolve
+    ///   until the underlying `DatagramPort` itself stops running (once all remaining inbound
+    ///   owners detach and the final active circuit finishes, or the link fails with a carrier
+    ///   error).
+    ///
+    /// **Same-tick re-attachment (`CoreError::Busy`):** When detachment initiates port retirement,
+    /// attempting to re-attach the **exact same** [`crate::LinkId`]—either inbound via
+    /// `attach_datagram` or outbound via [`DatagramCarrier::open_link`] / dialing—before the woken
+    /// receive pump has finished exiting returns [`CoreError::Busy`] to uphold the single-pump
+    /// invariant (never two concurrent `poll_recv` calls on one `LinkId`). Once [`Self::closed`]
+    /// resolves, the pump has exited and re-attaching the same `LinkId` succeeds immediately and
+    /// inherits its 60-second CID quarantine history.
+    ///
+    /// Non-blocking; safe to call multiple times or after port closure.
+    pub fn detach(&self) {
+        self.detacher.detach();
     }
 
     /// Resolves with the terminal [`CoreError`] once the attached `DatagramPort` stops running.
@@ -939,9 +1125,14 @@ mod tests {
 
     #[test]
     fn datagram_admission_state_machine_transitions() {
+        struct NoopDetacher;
+        impl IngressDetacher for NoopDetacher {
+            fn detach(&self) {}
+        }
+
         let tracker = Arc::new(AdmissionTracker::new());
         let (close_tx, close_rx) = Watch::new(None);
-        let ingress = DatagramIngress::new(Arc::clone(&tracker), close_rx);
+        let ingress = DatagramIngress::new(Arc::clone(&tracker), close_rx, Arc::new(NoopDetacher));
 
         assert_eq!(ingress.admission(), DatagramAdmission::Idle);
         let attempt1 = tracker.begin_attempt();
@@ -969,5 +1160,196 @@ mod tests {
             spawner.try_block_on(ingress.closed()),
             Some(CoreError::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn try_send_error_display_source_from_and_sensitive_preservation() {
+        use std::error::Error as StdError;
+
+        // Leaf cause: transparent Display and source() == None (no double-printing).
+        let leaf_pkt = PacketBuf::from_payload(b"leaf-payload");
+        let leaf_err = TrySendError::new(CoreError::WouldBlock, leaf_pkt);
+        assert_eq!(leaf_err.to_string(), CoreError::WouldBlock.to_string());
+        assert!(leaf_err.source().is_none());
+
+        let mtu_err = TrySendError::new(CoreError::MtuTooSmall(1232), PacketBuf::from_payload(b"m"));
+        assert_eq!(mtu_err.to_string(), CoreError::MtuTooSmall(1232).to_string());
+        assert!(mtu_err.source().is_none());
+        let converted: CoreError = mtu_err.into();
+        assert_eq!(converted, CoreError::MtuTooSmall(1232));
+
+        // Nested cause: transparent Display and source() delegates to inner error (2-level chain).
+        let cred_cause = CoreError::credential(CoreError::Timeout);
+        let cred_err = TrySendError::new(cred_cause.clone(), PacketBuf::from_payload(b"cred"));
+        assert_eq!(cred_err.to_string(), cred_cause.to_string());
+        let cred_src = cred_err
+            .source()
+            .expect("nested Credential cause must expose inner source");
+        assert_eq!(cred_src.to_string(), CoreError::Timeout.to_string());
+        assert!(cred_src.source().is_none());
+
+        let hop_cause = CoreError::hop_rejected(1, CoreError::Denied);
+        let hop_err = TrySendError::new(hop_cause.clone(), PacketBuf::from_payload(b"hop"));
+        assert_eq!(hop_err.to_string(), hop_cause.to_string());
+        let hop_src = hop_err
+            .source()
+            .expect("nested HopRejected cause must expose inner source");
+        assert_eq!(hop_src.to_string(), CoreError::Denied.to_string());
+        assert!(hop_src.source().is_none());
+
+        // Sensitive PacketBuf inside TrySendError preserves sensitivity and wipes on reset/drop.
+        let mut sens = PacketBuf::from_payload(b"secret-try-send-payload");
+        sens.mark_payload_sensitive();
+        let mut sens_err = TrySendError::new(CoreError::WouldBlock, sens);
+        assert!(sens_err.packet.is_sensitive());
+        // Partial moves work because TrySendError has no custom Drop.
+        let mut recovered = sens_err.packet;
+        assert_eq!(sens_err.error, CoreError::WouldBlock);
+        assert!(recovered.is_sensitive());
+        assert_eq!(recovered.clone().into_vec(), Err(CoreError::InvalidParameter));
+        recovered.reset();
+        assert!(!recovered.is_sensitive());
+        assert!(recovered.raw_backing_bytes().iter().all(|&b| b == 0));
+
+        // Direct drop via CoreError::from compiles and runs PacketBuf::drop cleanly.
+        let mut drop_sens = PacketBuf::from_payload(b"drop-on-from");
+        drop_sens.mark_payload_sensitive();
+        sens_err.packet = drop_sens;
+        assert_eq!(CoreError::from(sens_err), CoreError::WouldBlock);
+    }
+
+    #[test]
+    fn blanket_arc_seam1_non_clone_carriers_listeners_and_static_decorator() {
+        use crate::testing::{MemoryDatagramPair, MemoryStreamPair};
+
+        // Strictly non-Clone Stream and Datagram carriers & listeners.
+        struct NonCloneStreamCarrier {
+            caps: ChannelCaps,
+            dials: AtomicUsize,
+        }
+        impl StreamCarrier for NonCloneStreamCarrier {
+            type Stream = crate::testing::MemoryStream;
+            fn caps(&self) -> ChannelCaps {
+                self.caps.clone()
+            }
+            async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                Ok(MemoryStreamPair::pair(4096).a)
+            }
+        }
+
+        struct NonCloneStreamListener {
+            accepts: AtomicUsize,
+        }
+        impl StreamListener for NonCloneStreamListener {
+            type Stream = crate::testing::MemoryStream;
+            async fn accept(&self) -> Result<Self::Stream, CoreError> {
+                self.accepts.fetch_add(1, Ordering::SeqCst);
+                Ok(MemoryStreamPair::pair(4096).b)
+            }
+        }
+
+        struct NonCloneDatagramCarrier {
+            caps: ChannelCaps,
+            opens: AtomicUsize,
+        }
+        impl DatagramCarrier for NonCloneDatagramCarrier {
+            type Link = Arc<crate::testing::MemoryDatagramLink>;
+            fn caps(&self) -> ChannelCaps {
+                self.caps.clone()
+            }
+            async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(MemoryDatagramPair::pair(1400).a)
+            }
+        }
+
+        struct NonCloneDatagramListener {
+            accepts: AtomicUsize,
+        }
+        impl DatagramListener for NonCloneDatagramListener {
+            type Link = Arc<crate::testing::MemoryDatagramLink>;
+            async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+                self.accepts.fetch_add(1, Ordering::SeqCst);
+                Ok(MemoryDatagramPair::pair(1400).b)
+            }
+        }
+
+        // Generic static decorator composing over Arc<NonClone*Carrier>.
+        struct DummyWrap<C>(C);
+        impl<C: StreamCarrier> StreamCarrier for DummyWrap<C> {
+            type Stream = C::Stream;
+            fn caps(&self) -> ChannelCaps {
+                self.0.caps().with_overhead(8)
+            }
+            fn dial_stream<'a>(
+                &'a self,
+                locator: &'a [u8],
+            ) -> impl Future<Output = Result<Self::Stream, CoreError>> + Send + 'a {
+                self.0.dial_stream(locator)
+            }
+        }
+        impl<C: DatagramCarrier> DatagramCarrier for DummyWrap<C> {
+            type Link = C::Link;
+            fn caps(&self) -> ChannelCaps {
+                self.0.caps().with_overhead(12)
+            }
+            fn open_link<'a>(
+                &'a self,
+                locator: &'a [u8],
+            ) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + 'a {
+                self.0.open_link(locator)
+            }
+        }
+
+        let spawner = TestSpawner::new();
+
+        let st_c = Arc::new(NonCloneStreamCarrier {
+            caps: ChannelCaps::fixed(4096, true),
+            dials: AtomicUsize::new(0),
+        });
+        let st_wrap_1 = DummyWrap(Arc::clone(&st_c));
+        let st_wrap_2 = DummyWrap(Arc::clone(&st_c));
+        assert_eq!(StreamCarrier::caps(&st_wrap_1).mtu(), 4088);
+        assert_eq!(StreamCarrier::caps(&st_wrap_2).mtu(), 4088);
+        let _ = spawner
+            .try_block_on(StreamCarrier::dial_stream(&st_c, b"a"))
+            .unwrap()
+            .unwrap();
+        let _ = spawner
+            .try_block_on(StreamCarrier::dial_stream(&st_wrap_1, b"b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_c.dials.load(Ordering::SeqCst), 2);
+
+        let st_l = Arc::new(NonCloneStreamListener {
+            accepts: AtomicUsize::new(0),
+        });
+        let st_l_ref = Arc::clone(&st_l);
+        let _ = spawner.try_block_on(st_l_ref.accept()).unwrap().unwrap();
+        assert_eq!(st_l.accepts.load(Ordering::SeqCst), 1);
+
+        let dg_c = Arc::new(NonCloneDatagramCarrier {
+            caps: ChannelCaps::fixed(1400, false),
+            opens: AtomicUsize::new(0),
+        });
+        let dg_wrap = DummyWrap(Arc::clone(&dg_c));
+        assert_eq!(DatagramCarrier::caps(&dg_wrap).mtu(), 1388);
+        let _ = spawner
+            .try_block_on(DatagramCarrier::open_link(&dg_c, b"a"))
+            .unwrap()
+            .unwrap();
+        let _ = spawner
+            .try_block_on(DatagramCarrier::open_link(&dg_wrap, b"b"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg_c.opens.load(Ordering::SeqCst), 2);
+
+        let dg_l = Arc::new(NonCloneDatagramListener {
+            accepts: AtomicUsize::new(0),
+        });
+        let dg_l_ref = Arc::clone(&dg_l);
+        let _ = spawner.try_block_on(dg_l_ref.accept_link()).unwrap().unwrap();
+        assert_eq!(dg_l.accepts.load(Ordering::SeqCst), 1);
     }
 }

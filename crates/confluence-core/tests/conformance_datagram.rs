@@ -21,7 +21,7 @@ use confluence_core::auth::{
 };
 use confluence_core::channel::{
     BoxedStream, ChannelCaps, DatagramAdmission, DatagramCarrier, DatagramLink, DatagramLinkExt,
-    DatagramListener,
+    DatagramListener, MtuWatch, TrySendError,
 };
 use confluence_core::constants::{DATAGRAM_MIN_MTU, DG_OVERHEAD};
 use confluence_core::handler::{
@@ -34,7 +34,8 @@ use confluence_core::testing::{
     DatagramFaults, MemoryDatagramLink, MemoryDatagramPair, MemoryStreamPair, TestRuntime,
 };
 use confluence_core::{
-    CoreError, Credential, LinkId, Node, PacketBuf, Plane, PublicKey, ScopeInstance, ScopeKeypair,
+    CoreError, Credential, E2eDatagram, E2eDatagramLink, LinkId, Node, PacketBuf, Plane, PublicKey,
+    ScopeInstance, ScopeKeypair, ScopeLimits,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,7 +108,11 @@ impl DatagramEchoEndpoint {
 }
 
 impl DatagramEndpointHandler for DatagramEchoEndpoint {
-    fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+    fn open(
+        &self,
+        _auth: SessionAuth,
+        _payload_mtu: MtuWatch,
+    ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
         self.opens.fetch_add(1, Ordering::SeqCst);
         let seen = Arc::clone(&self.seen_payloads);
         let spawner = Arc::clone(&self.rt.runtime.spawner);
@@ -259,7 +264,7 @@ fn datagram_direct_and_multihop_spoofed_reverse_mtu_and_message_too_large() {
         fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             self.inner.try_send(packet)
         }
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -876,7 +881,7 @@ fn datagram_multihop_cookie_retry_3s_port_hold_and_duplicate_challenge() {
         fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             self.inner.try_send(packet)
         }
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -1423,7 +1428,11 @@ fn regression_dg01_revoked_and_shutting_down_destination_skips_handler_open() {
         rt: TestRuntime,
     }
     impl DatagramEndpointHandler for GatedEndpoint {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             let rx = self.gate_rx.lock().unwrap().take();
             let spawner = Arc::clone(&self.rt.runtime.spawner);
@@ -1706,9 +1715,9 @@ fn regression_dg08_destination_datagram_bridge_stops_and_gates_is_drained() {
                 Poll::Ready(Ok(()))
             }
         }
-        fn try_send(&self, _packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             if self.stall_send.load(Ordering::Acquire) {
-                Err(CoreError::WouldBlock)
+                Err(TrySendError::new(CoreError::WouldBlock, packet))
             } else {
                 Ok(())
             }
@@ -1726,7 +1735,11 @@ fn regression_dg08_destination_datagram_bridge_stops_and_gates_is_drained() {
         drops: Arc<AtomicUsize>,
     }
     impl DatagramEndpointHandler for IdleEndpoint {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let link = Arc::new(IdleAppLink {
                 id: LinkId::allocate(),
                 stall_send: AtomicBool::new(self.stall_send),
@@ -1849,6 +1862,8 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
         blocked: AtomicBool,
         transient_wb: AtomicUsize,
         waker: Mutex<Option<Waker>>,
+        wb_ptrs: Mutex<Vec<usize>>,
+        first_ok_ptr: Mutex<Option<usize>>,
     }
     impl BackpressuredLink {
         fn release(&self) {
@@ -1869,9 +1884,11 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
             }
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            let ptr = packet.payload().as_ptr() as usize;
             if self.blocked.load(Ordering::Acquire) {
-                return Err(CoreError::WouldBlock);
+                self.wb_ptrs.lock().unwrap().push(ptr);
+                return Err(TrySendError::new(CoreError::WouldBlock, packet));
             }
             let prev = self.transient_wb.load(Ordering::Acquire);
             if prev > 0 && self
@@ -1879,9 +1896,17 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
                 .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Err(CoreError::WouldBlock);
+                self.wb_ptrs.lock().unwrap().push(ptr);
+                return Err(TrySendError::new(CoreError::WouldBlock, packet));
             }
-            self.inner.try_send(packet)
+            let res = self.inner.try_send(packet);
+            if res.is_ok() {
+                let mut first = self.first_ok_ptr.lock().unwrap();
+                if first.is_none() {
+                    *first = Some(ptr);
+                }
+            }
+            res
         }
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
             self.inner.poll_recv(cx)
@@ -1918,6 +1943,8 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
         blocked: AtomicBool::new(true),
         transient_wb: AtomicUsize::new(2),
         waker: Mutex::new(None),
+        wb_ptrs: Mutex::new(Vec::new()),
+        first_ok_ptr: Mutex::new(None),
     });
     origin
         .register_datagram_carrier("bp", BpCarrier(Arc::clone(&bp_link)))
@@ -1953,6 +1980,20 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
         .try_recv()
         .expect("dial should complete after backpressure clears")
         .expect("DG-09: unfragmented SETUP_FWD MUST succeed across WouldBlock");
+
+    // PR-0005: prove Binding::send_reliable_until retried WouldBlock with 0 PacketBuf clones!
+    let wb_ptrs = bp_link.wb_ptrs.lock().unwrap().clone();
+    let first_ok_ptr = bp_link
+        .first_ok_ptr
+        .lock()
+        .unwrap()
+        .expect("first SETUP_FWD try_send must have succeeded");
+    assert_eq!(wb_ptrs.len(), 2, "expected 2 transient WouldBlock retries");
+    assert!(
+        wb_ptrs.iter().all(|&p| p == first_ok_ptr),
+        "PR-0005: Binding::send_reliable_until MUST reuse the exact same PacketBuf across WouldBlock retries (0 clones)"
+    );
+
     let ok = tr.spawner.try_block_on(async {
         dg.send(PacketBuf::from_payload(b"dg09-ok"))?;
         assert_eq!(dg.recv().await?.payload(), b"dg09-ok");
@@ -2096,9 +2137,9 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
                 }
                 self.inner.poll_send_ready(cx)
             }
-            fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+            fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
                 if self.hold.load(Ordering::Acquire) {
-                    return Err(CoreError::WouldBlock);
+                    return Err(TrySendError::new(CoreError::WouldBlock, packet));
                 }
                 self.inner.try_send(packet)
             }
@@ -2190,7 +2231,7 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
             fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
                 self.inner.poll_send_ready(cx)
             }
-            fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+            fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
                 if packet.payload().first() == Some(&0x12)
                     && !self.triggered.swap(true, Ordering::AcqRel)
                 {
@@ -2241,6 +2282,7 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
             fn open(
                 &self,
                 _auth: SessionAuth,
+                _payload_mtu: MtuWatch,
             ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
                 let slot = Arc::clone(&self.0);
                 Box::pin(async move {
@@ -2888,7 +2930,7 @@ fn regression_r2_dg05_oversized_app_packet_flood_does_not_starve_bridge_or_shutd
         fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             Poll::Ready(Ok(()))
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             self.received_from_origin
                 .lock()
                 .unwrap()
@@ -2915,7 +2957,11 @@ fn regression_r2_dg05_oversized_app_packet_flood_does_not_starve_bridge_or_shutd
         dropped: Arc<AtomicBool>,
     }
     impl DatagramEndpointHandler for FloodEndpoint {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let link: Arc<dyn DatagramLink> = Arc::new(AlwaysOversizedAppLink {
                 id: LinkId::allocate(),
                 dest: Arc::clone(&self.dest),
@@ -3050,7 +3096,7 @@ fn regression_r2_dg06_concurrent_shutdown_never_reports_drained_while_app_link_h
         fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             self.inner.try_send(packet)
         }
         fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -3066,7 +3112,11 @@ fn regression_r2_dg06_concurrent_shutdown_never_reports_drained_while_app_link_h
         alive: Arc<AtomicBool>,
     }
     impl DatagramEndpointHandler for RacingOpenEndpoint {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let barrier = Arc::clone(&self.opened_barrier);
             let alive = Arc::clone(&self.alive);
             Box::pin(async move {
@@ -3158,9 +3208,9 @@ fn regression_r2_dg07_fatal_dest_app_link_errors_propagate_via_dg_close_to_origi
         fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
             if let Some(err) = self.send_err.lock().unwrap().clone() {
-                return Err(err);
+                return Err(TrySendError::new(err, packet));
             }
             self.inner.try_send(packet)
         }
@@ -3177,7 +3227,11 @@ fn regression_r2_dg07_fatal_dest_app_link_errors_propagate_via_dg_close_to_origi
         last_link: Mutex<Option<Arc<ControllableAppLink>>>,
     }
     impl DatagramEndpointHandler for ControllableAppEndpoint {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             let pair = MemoryDatagramPair::pair(1_500);
             let link = Arc::new(ControllableAppLink {
                 inner: pair.a,
@@ -3279,4 +3333,1975 @@ fn regression_r2_dg07_fatal_dest_app_link_errors_propagate_via_dg_close_to_origi
     tr.drive_until_idle();
     assert!(dest.is_drained());
     assert!(origin.is_drained());
+}
+
+// ---------------------------------------------------------------------------
+// PR-0006 — Archetype 2 (Sensitive Seam 4 Payloads) Over Archetype 3 (into_vec / from_vec Link)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn datagram_sensitive_e2e_payloads_compose_over_owned_vec_datagram_link_and_unsealed_fails_closed() {
+    /// Archetype 3 Seam 1 carrier whose `try_send` extracts owned wire bytes via `into_vec()?`
+    /// and whose `poll_recv` wraps owned wire bytes via `PacketBuf::from_vec`.
+    struct OwnedVecLink {
+        inner: Arc<MemoryDatagramLink>,
+        id: LinkId,
+        sent_count: Arc<AtomicUsize>,
+    }
+
+    impl DatagramLink for OwnedVecLink {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+
+        fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+            self.inner.poll_send_ready(cx)
+        }
+
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            // Fail closed with `CoreError::InvalidParameter` if handed unsealed sensitive plaintext!
+            if packet.is_sensitive() {
+                assert_eq!(packet.clone().into_vec(), Err(CoreError::InvalidParameter));
+                return Err(TrySendError::new(CoreError::InvalidParameter, packet));
+            }
+            let wire_bytes: Vec<u8> = match packet.into_vec() {
+                Ok(v) => v,
+                Err(err) => return Err(TrySendError::new(err, PacketBuf::with_capacity(0))),
+            };
+            self.sent_count.fetch_add(1, Ordering::SeqCst);
+            self.inner.try_send(PacketBuf::from_vec(wire_bytes))
+        }
+
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            match self.inner.poll_recv(cx) {
+                Poll::Ready(Ok(pkt)) => {
+                    let wire_bytes = pkt.into_vec()?;
+                    Poll::Ready(Ok(PacketBuf::from_vec(wire_bytes)))
+                }
+                other => other,
+            }
+        }
+
+        fn source_tag(&self) -> [u8; 16] {
+            self.inner.source_tag()
+        }
+
+        fn link_id(&self) -> LinkId {
+            self.id
+        }
+    }
+
+    struct OwnedVecCarrier(Arc<OwnedVecLink>);
+    impl DatagramCarrier for OwnedVecCarrier {
+        type Link = Arc<OwnedVecLink>;
+
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    let tx_count_a = Arc::new(AtomicUsize::new(0));
+    let tx_count_b = Arc::new(AtomicUsize::new(0));
+    let link_a = Arc::new(OwnedVecLink {
+        inner: Arc::clone(&chan.a_link),
+        id: LinkId::allocate(),
+        sent_count: Arc::clone(&tx_count_a),
+    });
+    let link_b = Arc::new(OwnedVecLink {
+        inner: Arc::clone(&chan.b_link),
+        id: LinkId::allocate(),
+        sent_count: Arc::clone(&tx_count_b),
+    });
+
+    // Direct unsealed sensitive PacketBuf handed to OwnedVecLink::try_send MUST fail closed!
+    chan.a_faults.set_capture(true);
+    let mut unsealed_secret = PacketBuf::from_payload(b"unsealed-plaintext-secret-token");
+    unsealed_secret.mark_payload_sensitive();
+    assert!(unsealed_secret.is_sensitive());
+    let unsealed_err = link_a
+        .try_send(unsealed_secret)
+        .expect_err("Archetype 3 carrier MUST fail closed via into_vec() on unsealed sensitive plaintext");
+    assert_eq!(unsealed_err.error, CoreError::InvalidParameter);
+    assert!(unsealed_err.packet.is_sensitive());
+    assert_eq!(
+        unsealed_err.packet.payload(),
+        b"unsealed-plaintext-secret-token"
+    );
+    assert_eq!(tx_count_a.load(Ordering::SeqCst), 0);
+    assert!(chan.a_faults.drain_captured().is_empty());
+    chan.a_faults.set_capture(false);
+
+    // Now wire up E2E Datagram session over the SAME OwnedVecLink on BOTH Origin and Destination.
+    origin
+        .register_datagram_carrier("vec", OwnedVecCarrier(Arc::clone(&link_a)))
+        .unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_200, echo).unwrap();
+    let _ing = dest.attach_datagram(Arc::clone(&link_b)).unwrap();
+    tr.drive_until_idle();
+
+    let res = tr.spawner.try_block_on(async {
+        let dg = origin
+            .dial_datagram_via(
+                dest.public_key(),
+                "echo",
+                1_200,
+                ExplicitPath::direct(1, "vec", b"b".to_vec()),
+            )
+            .await?;
+
+        // Archetype 2 Seam 4 caller marks payloads sensitive and sends via both `send` and `send_wait`.
+        let mut tok1 = PacketBuf::from_payload(b"bearer-token-via-send");
+        tok1.mark_payload_sensitive();
+        assert!(tok1.is_sensitive());
+        dg.send(tok1)?;
+
+        let r1 = dg.recv().await?;
+        assert!(!r1.is_sensitive());
+        let mut recycled = r1.into_vec()?;
+        assert_eq!(recycled, b"bearer-token-via-send");
+
+        // Recycle the extracted Vec<u8> via PacketBuf::from_vec, mark sensitive, and send via `send_wait`.
+        recycled.clear();
+        recycled.extend_from_slice(b"bearer-token-via-send-wait");
+        let mut tok2 = PacketBuf::from_vec(recycled);
+        tok2.mark_payload_sensitive();
+        assert!(tok2.is_sensitive());
+        dg.send_wait(tok2).await?;
+
+        let r2 = dg.recv().await?;
+        assert_eq!(r2, PacketBuf::from_payload(b"bearer-token-via-send-wait"));
+        assert_eq!(r2.into_vec()?, b"bearer-token-via-send-wait");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    assert!(tx_count_a.load(Ordering::SeqCst) >= 3);
+    assert!(tx_count_b.load(Ordering::SeqCst) >= 3);
+    tr.drive_until_idle();
+    assert!(dest.is_drained());
+    assert!(origin.is_drained());
+}
+
+// ---------------------------------------------------------------------------
+// PR-0007 — PathSource::resolve_path_with_min_mtu, Multi-Candidate Selection, Timeout & Shutdown
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
+    use confluence_core::channel::IntoStreamHalves;
+    use confluence_core::constants::{SETUP_TIMEOUT, STREAM_MIN_MTU};
+    use confluence_core::path::NoRoutes;
+    use confluence_core::testing::memory_stream_channel;
+
+    // Part A: Normalized min_mtu propagation + multi-candidate selection (1232 vs 1450)
+    //         + zero spurious PathOutcome::Failed(MtuTooSmall) on the 1232 B candidate!
+    struct MtuAwareRouter {
+        seen_requests: Mutex<Vec<(Plane, u16)>>,
+        outcomes: Mutex<Vec<(u64, PathOutcome)>>,
+    }
+
+    impl MtuAwareRouter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen_requests: Mutex::new(Vec::new()),
+                outcomes: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl PathSource for MtuAwareRouter {
+        fn resolve_path<'a>(
+            &'a self,
+            _peer: PublicKey,
+            _endpoint: &'a str,
+            _plane: Plane,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            panic!("PR-0007: Core MUST invoke resolve_path_with_min_mtu, not resolve_path");
+        }
+
+        fn resolve_path_with_min_mtu<'a>(
+            &'a self,
+            _peer: PublicKey,
+            _endpoint: &'a str,
+            plane: Plane,
+            min_mtu: u16,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            self.seen_requests.lock().unwrap().push((plane, min_mtu));
+            Box::pin(async move {
+                match plane {
+                    Plane::Stream => Ok(ExplicitPath::direct(100, "st", b"b".to_vec())),
+                    Plane::Datagram => {
+                        if min_mtu <= 1_232 {
+                            Ok(ExplicitPath::direct(201, "dg-1232", b"b".to_vec()))
+                        } else if min_mtu <= 1_450 {
+                            Ok(ExplicitPath::direct(202, "dg-1450", b"b".to_vec()))
+                        } else {
+                            Err(CoreError::MtuTooSmall(1_450))
+                        }
+                    }
+                }
+            })
+        }
+
+        fn report_outcome(&self, path_id: u64, outcome: PathOutcome) {
+            self.outcomes.lock().unwrap().push((path_id, outcome));
+        }
+    }
+
+    struct SimpleStreamEcho {
+        rt: TestRuntime,
+    }
+    impl StreamEndpointHandler for SimpleStreamEcho {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let spawner = Arc::clone(&self.rt.runtime.spawner);
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(16_384);
+                let (mut r, mut w) = pair.b.into_halves();
+                spawner.spawn(Box::pin(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = confluence_core::channel::StreamReadExt::read(&mut r, &mut buf).await {
+                        if n == 0 {
+                            let _ = confluence_core::channel::StreamWriteExt::shutdown(&mut w).await;
+                            break;
+                        }
+                        if confluence_core::channel::StreamWriteExt::write_all(&mut w, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    {
+        let tr = TestRuntime::new();
+        let router = MtuAwareRouter::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::clone(&router) as Arc<dyn PathSource>)
+            .build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+
+        let (st_c, st_l, _) = memory_stream_channel(16_384);
+        let dg_1232 = shared_datagram_channel(1_232);
+        let dg_1450 = shared_datagram_channel(1_450);
+
+        origin.register_stream_carrier("st", st_c).unwrap();
+        origin
+            .register_datagram_carrier("dg-1232", dg_1232.carrier.clone())
+            .unwrap();
+        origin
+            .register_datagram_carrier("dg-1450", dg_1450.carrier.clone())
+            .unwrap();
+
+        let _ep_st = dest
+            .publish_stream_endpoint("st-ep", Arc::new(SimpleStreamEcho { rt: tr.clone() }))
+            .unwrap();
+        let (echo_dg, _, _) = DatagramEchoEndpoint::new(&tr);
+        let _ep_dg = dest
+            .publish_datagram_endpoint("dg-ep", 1_152, echo_dg)
+            .unwrap();
+
+        let dest_srv = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = dest_srv.serve_stream_listener(st_l).await;
+        }));
+        let _i1 = dest.attach_datagram(Arc::clone(&dg_1232.b_link)).unwrap();
+        let _i2 = dest.attach_datagram(Arc::clone(&dg_1450.b_link)).unwrap();
+        tr.drive_until_idle();
+
+        // 1. dial_datagram(1400) -> passes min_mtu=1400, selects 1450 B path (202), succeeds!
+        let dg_hi = tr
+            .spawner
+            .try_block_on(origin.dial_datagram(dest.public_key(), "dg-ep", 1_400))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg_hi.mtu(), 1_450);
+        drop(dg_hi);
+        tr.drive_until_idle();
+
+        // 2. dial_datagram(0) and dial_datagram(800) normalize to DATAGRAM_MIN_MTU (1152),
+        //    selecting the 1232 B primary path (201)!
+        let dg_zero = tr
+            .spawner
+            .try_block_on(origin.dial_datagram(dest.public_key(), "dg-ep", 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg_zero.mtu(), 1_232);
+        drop(dg_zero);
+        let dg_low = tr
+            .spawner
+            .try_block_on(origin.dial_datagram(dest.public_key(), "dg-ep", 800))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg_low.mtu(), 1_232);
+        drop(dg_low);
+
+        // 3. dial_datagram_staged(1350) -> passes min_mtu=1350.
+        let staged_dg = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_staged(dest.public_key(), "dg-ep", 1_350))
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_dg.path_id(), 202);
+        drop(staged_dg);
+
+        // 4. dial_stream and dial_stream_staged -> pass STREAM_MIN_MTU (20).
+        let st = tr
+            .spawner
+            .try_block_on(origin.dial_stream(dest.public_key(), "st-ep"))
+            .unwrap()
+            .unwrap();
+        drop(st);
+        let staged_st = tr
+            .spawner
+            .try_block_on(origin.dial_stream_staged(dest.public_key(), "st-ep"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_st.path_id(), 100);
+        drop(staged_st);
+        tr.drive_until_idle();
+
+        assert_eq!(
+            router.seen_requests.lock().unwrap().as_slice(),
+            &[
+                (Plane::Datagram, 1_400),
+                (Plane::Datagram, DATAGRAM_MIN_MTU),
+                (Plane::Datagram, DATAGRAM_MIN_MTU),
+                (Plane::Datagram, 1_350),
+                (Plane::Stream, STREAM_MIN_MTU),
+                (Plane::Stream, STREAM_MIN_MTU),
+            ]
+        );
+        // Zero spurious PathOutcome::Failed(MtuTooSmall) on path 201!
+        let outcomes = router.outcomes.lock().unwrap().clone();
+        assert!(
+            !outcomes
+                .iter()
+                .any(|(id, o)| *id == 201 && matches!(o, PathOutcome::Failed(CoreError::MtuTooSmall(_)))),
+            "1232 B candidate must never receive spurious MtuTooSmall failure: {outcomes:?}"
+        );
+    }
+
+    // Part B: Backward compatibility (legacy resolve_path-only PathSource + NoRoutes) AND
+    //         ExplicitPath::with_min_mtu(0) still enforces caller_min_mtu.max(DATAGRAM_MIN_MTU)!
+    {
+        struct LegacyRouter(AtomicUsize);
+        impl PathSource for LegacyRouter {
+            fn resolve_path<'a>(
+                &'a self,
+                _peer: PublicKey,
+                _endpoint: &'a str,
+                plane: Plane,
+            ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let ch = match plane {
+                    Plane::Stream => "st",
+                    Plane::Datagram => "dg-1300",
+                };
+                Box::pin(async move { Ok(ExplicitPath::direct(1, ch, b"b".to_vec()).with_min_mtu(0)) })
+            }
+            fn report_outcome(&self, _path_id: u64, _outcome: PathOutcome) {}
+        }
+
+        let tr = TestRuntime::new();
+        let legacy = Arc::new(LegacyRouter(AtomicUsize::new(0)));
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::clone(&legacy) as Arc<dyn PathSource>)
+            .build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+
+        let (st_c, st_l, _) = memory_stream_channel(16_384);
+        let dg_1300 = shared_datagram_channel(1_300);
+        origin.register_stream_carrier("st", st_c).unwrap();
+        origin
+            .register_datagram_carrier("dg-1300", dg_1300.carrier.clone())
+            .unwrap();
+        let _ep_st = dest
+            .publish_stream_endpoint("st-ep", Arc::new(SimpleStreamEcho { rt: tr.clone() }))
+            .unwrap();
+        let (echo_dg, _, _) = DatagramEchoEndpoint::new(&tr);
+        let _ep_dg = dest
+            .publish_datagram_endpoint("dg-ep", 1_152, echo_dg)
+            .unwrap();
+        let dest_srv = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = dest_srv.serve_stream_listener(st_l).await;
+        }));
+        let _i = dest.attach_datagram(Arc::clone(&dg_1300.b_link)).unwrap();
+        tr.drive_until_idle();
+
+        // Legacy PathSource works seamlessly on Stream and Datagram (within MTU).
+        let _st = tr
+            .spawner
+            .try_block_on(origin.dial_stream(dest.public_key(), "st-ep"))
+            .unwrap()
+            .unwrap();
+        let _dg = tr
+            .spawner
+            .try_block_on(origin.dial_datagram(dest.public_key(), "dg-ep", 1_200))
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.0.load(Ordering::SeqCst), 2);
+
+        // Even when PathSource returns ExplicitPath::with_min_mtu(0), stage_datagram_inner
+        // STILL enforces caller_min_mtu (1400 > carrier MTU 1300 -> MtuTooSmall(1300))!
+        let err = tr
+            .spawner
+            .try_block_on(origin.dial_datagram(dest.public_key(), "dg-ep", 1_400))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, CoreError::MtuTooSmall(1_300));
+        assert_eq!(legacy.0.load(Ordering::SeqCst), 3);
+
+        // NoRoutes returns NoPath on both planes.
+        let no_routes_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::new(NoRoutes))
+            .build();
+        assert_eq!(
+            tr.spawner
+                .try_block_on(no_routes_scope.dial_stream(dest.public_key(), "st-ep"))
+                .unwrap()
+                .unwrap_err(),
+            CoreError::NoPath
+        );
+        assert_eq!(
+            tr.spawner
+                .try_block_on(no_routes_scope.dial_datagram(dest.public_key(), "dg-ep", 1_200))
+                .unwrap()
+                .unwrap_err(),
+            CoreError::NoPath
+        );
+    }
+
+    // Part C: VirtualClock SETUP_TIMEOUT (3 s) + mid-flight shutdown + pre-call shutdown
+    //         with explicit drop-guard, zero report_outcome, zero setup metrics, and is_drained()!
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingPathSource {
+        invocations: AtomicUsize,
+        outcomes: Mutex<Vec<(u64, PathOutcome)>>,
+        last_dropped: Mutex<Option<Arc<AtomicBool>>>,
+    }
+
+    impl HangingPathSource {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                invocations: AtomicUsize::new(0),
+                outcomes: Mutex::new(Vec::new()),
+                last_dropped: Mutex::new(None),
+            })
+        }
+    }
+
+    impl PathSource for HangingPathSource {
+        fn resolve_path<'a>(
+            &'a self,
+            _peer: PublicKey,
+            _endpoint: &'a str,
+            _plane: Plane,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            panic!("Core must call resolve_path_with_min_mtu");
+        }
+
+        fn resolve_path_with_min_mtu<'a>(
+            &'a self,
+            _peer: PublicKey,
+            _endpoint: &'a str,
+            _plane: Plane,
+            _min_mtu: u16,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let dropped = Arc::new(AtomicBool::new(false));
+            *self.last_dropped.lock().unwrap() = Some(Arc::clone(&dropped));
+            Box::pin(async move {
+                let _guard = DropFlag(dropped);
+                core::future::pending::<Result<ExplicitPath, CoreError>>().await
+            })
+        }
+
+        fn report_outcome(&self, path_id: u64, outcome: PathOutcome) {
+            self.outcomes.lock().unwrap().push((path_id, outcome));
+        }
+    }
+
+    // C1: Exact SETUP_TIMEOUT (3 s) on both Stream and Datagram.
+    for plane in [Plane::Stream, Plane::Datagram] {
+        let tr = TestRuntime::new();
+        let hanging = HangingPathSource::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
+            .build();
+        let peer = ScopeKeypair::generate().public_key();
+
+        let (tx, rx) = async_channel::bounded::<CoreError>(1);
+        let o_c = Arc::clone(&origin);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let err = match plane {
+                Plane::Stream => o_c.dial_stream(peer, "ep").await.unwrap_err(),
+                Plane::Datagram => o_c.dial_datagram(peer, "ep", 1_200).await.unwrap_err(),
+            };
+            let _ = tx.send(err).await;
+        }));
+        tr.drive_until_idle();
+
+        let dropped = hanging.last_dropped.lock().unwrap().clone().unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(rx.try_recv().is_err());
+
+        // At SETUP_TIMEOUT - 1ms (2999 ms): still pending!
+        tr.advance_and_drive(SETUP_TIMEOUT - Duration::from_millis(1));
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(rx.try_recv().is_err());
+
+        // At exact SETUP_TIMEOUT (3000 ms): fails with Timeout & drops resolution future cleanly!
+        tr.advance_and_drive(Duration::from_millis(1));
+        assert_eq!(rx.try_recv().unwrap(), CoreError::Timeout);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "PR-0007: hanging PathSource future MUST be dropped on SETUP_TIMEOUT"
+        );
+        assert!(hanging.outcomes.lock().unwrap().is_empty());
+        let st = origin.stats();
+        assert_eq!(st.stream.origin.setup_attempts, 0);
+        assert_eq!(st.stream.origin.setup_failures, 0);
+        assert_eq!(st.datagram.origin.setup_attempts, 0);
+        assert_eq!(st.datagram.origin.setup_failures, 0);
+        assert!(origin.is_drained());
+    }
+
+    // C2: Mid-flight begin_shutdown() cancels hanging PathSource immediately on both planes.
+    for plane in [Plane::Stream, Plane::Datagram] {
+        let tr = TestRuntime::new();
+        let hanging = HangingPathSource::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
+            .build();
+        let peer = ScopeKeypair::generate().public_key();
+
+        let (tx, rx) = async_channel::bounded::<CoreError>(1);
+        let o_c = Arc::clone(&origin);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let err = match plane {
+                Plane::Stream => o_c.dial_stream(peer, "ep").await.unwrap_err(),
+                Plane::Datagram => o_c.dial_datagram(peer, "ep", 1_200).await.unwrap_err(),
+            };
+            let _ = tx.send(err).await;
+        }));
+        tr.drive_until_idle();
+
+        let dropped = hanging.last_dropped.lock().unwrap().clone().unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        origin.begin_shutdown();
+        tr.drive_until_idle();
+        assert_eq!(rx.try_recv().unwrap(), CoreError::Closed);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "PR-0007: hanging PathSource future MUST be dropped immediately on begin_shutdown()"
+        );
+        assert!(hanging.outcomes.lock().unwrap().is_empty());
+        let st = origin.stats();
+        assert_eq!(st.stream.origin.setup_attempts, 0);
+        assert_eq!(st.stream.origin.setup_failures, 0);
+        assert_eq!(st.datagram.origin.setup_attempts, 0);
+        assert_eq!(st.datagram.origin.setup_failures, 0);
+        assert!(origin.is_drained());
+    }
+
+    // C3: Pre-call shutdown check never invokes PathSource::resolve_path_with_min_mtu.
+    {
+        let tr = TestRuntime::new();
+        let hanging = HangingPathSource::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
+            .build();
+        let peer = ScopeKeypair::generate().public_key();
+        origin.begin_shutdown();
+
+        assert_eq!(
+            tr.spawner
+                .try_block_on(origin.dial_stream(peer, "ep"))
+                .unwrap()
+                .unwrap_err(),
+            CoreError::Closed
+        );
+        assert_eq!(
+            tr.spawner
+                .try_block_on(origin.dial_datagram(peer, "ep", 1_200))
+                .unwrap()
+                .unwrap_err(),
+            CoreError::Closed
+        );
+        assert_eq!(
+            hanging.invocations.load(Ordering::SeqCst),
+            0,
+            "PR-0007: post-shutdown dial MUST NOT invoke PathSource::resolve_path_with_min_mtu"
+        );
+        assert!(origin.is_drained());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR-0010 — End-to-End Datagram In-Band Renewal Swapping `lease_guards` on Idle Session
+// ---------------------------------------------------------------------------
+
+#[test]
+fn datagram_in_band_renewal_swaps_lease_guards_on_idle_session() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct EpochGuardAuth {
+        ttl: Duration,
+        session_drops: Arc<AtomicUsize>,
+        lease_drops: Arc<AtomicUsize>,
+        renewals: Arc<AtomicUsize>,
+    }
+
+    impl Authorizer for EpochGuardAuth {
+        fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let mut lease = Lease::new(self.ttl)
+                .with_lease_guard(DropCounter(Arc::clone(&self.lease_drops)));
+            if req.is_renewal {
+                self.renewals.fetch_add(1, Ordering::SeqCst);
+            } else {
+                lease = lease.with_guard(DropCounter(Arc::clone(&self.session_drops)));
+            }
+            Box::pin(async move { Ok(lease) })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let session_drops = Arc::new(AtomicUsize::new(0));
+    let lease_drops = Arc::new(AtomicUsize::new(0));
+    let renewals = Arc::new(AtomicUsize::new(0));
+
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(EpochGuardAuth {
+            ttl: Duration::from_secs(10),
+            session_drops: Arc::clone(&session_drops),
+            lease_drops: Arc::clone(&lease_drops),
+            renewals: Arc::clone(&renewals),
+        }))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    origin.register_datagram_carrier("mem", chan.carrier).unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_200, echo).unwrap();
+    let _ing = dest.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    let dg = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_200,
+            ExplicitPath::direct(1, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    assert_eq!(session_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(renewals.load(Ordering::SeqCst), 0);
+
+    // Keep Datagram session COMPLETELY IDLE (zero DATA frames sent!) across two renewals.
+    for _ in 0..20 {
+        if lease_drops.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+    assert_eq!(renewals.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lease_drops.load(Ordering::SeqCst),
+        1,
+        "PR-0010: first idle Datagram renewal MUST drop epoch-0 lease_guard immediately on commit"
+    );
+    assert_eq!(
+        session_drops.load(Ordering::SeqCst),
+        0,
+        "PR-0010: session-scoped guard MUST stay alive across Datagram renewals"
+    );
+
+    for _ in 0..20 {
+        if lease_drops.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+    assert_eq!(renewals.load(Ordering::SeqCst), 2);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 2);
+    assert_eq!(session_drops.load(Ordering::SeqCst), 0);
+
+    // Verify session is still live after two idle renewals, then close cleanly.
+    let ok = tr.spawner.try_block_on(async {
+        dg.send(PacketBuf::from_payload(b"still-live-dg"))?;
+        assert_eq!(dg.recv().await?.payload(), b"still-live-dg");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(ok, Some(Ok(())));
+    drop(dg);
+    tr.drive_until_idle();
+
+    assert_eq!(session_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 3);
+    assert!(dest.is_drained());
+    assert!(origin.is_drained());
+}
+
+// ---------------------------------------------------------------------------
+// PR-0004 — Explicit Inbound Datagram Port Detachment (`DatagramIngress::detach` & `detach_datagram`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0004_idle_and_rejected_detach_releases_permit_immediately_and_drops_link_before_closed() {
+    let tr = TestRuntime::new();
+    let limits = ScopeLimits {
+        max_datagram_ports: 1,
+        ..ScopeLimits::default()
+    };
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_limits(limits)
+        .build(); // DenyAllAuthorizer by default!
+
+    // 1. Idle port: detach frees permit synchronously, blocks same-tick same-LinkId with Busy,
+    //    allows same-tick unrelated LinkId immediately, and drops pump's Arc<dyn DatagramLink>
+    //    strictly before `closed().await` resolves!
+    let p1 = MemoryDatagramPair::pair(1_500);
+    let link1 = p1.a;
+    let ing1 = dest.attach_datagram(Arc::clone(&link1)).unwrap();
+    tr.drive_until_idle();
+    assert_eq!(ing1.admission(), DatagramAdmission::Idle);
+    assert_eq!(dest.stats().active_datagram_ports, 1);
+
+    ing1.detach();
+    assert_eq!(
+        dest.stats().active_datagram_ports,
+        0,
+        "PortPermit must be released synchronously before yielding"
+    );
+    // Idempotent repeat calls on detached handle & detach_datagram return false.
+    ing1.detach();
+    assert!(!dest.detach_datagram(link1.link_id()));
+    assert!(!dest.detach_datagram(LinkId::allocate()));
+
+    // Same-tick re-attach of exact same LinkId returns Busy while pump is draining.
+    assert_eq!(
+        dest.attach_datagram(Arc::clone(&link1)).err(),
+        Some(CoreError::Busy)
+    );
+
+    // Same-tick unrelated LinkId immediately reuses the freed max_datagram_ports=1 permit!
+    let p2 = MemoryDatagramPair::pair(1_500);
+    let link2 = p2.a;
+    let ing2 = dest
+        .attach_datagram(Arc::clone(&link2))
+        .expect("unrelated LinkId must reuse freed permit synchronously");
+    assert_eq!(dest.stats().active_datagram_ports, 1);
+
+    assert_eq!(
+        tr.spawner.try_block_on(ing1.closed()),
+        Some(CoreError::Closed)
+    );
+    assert_eq!(
+        Arc::strong_count(&link1),
+        1,
+        "pump must drop Arc<dyn DatagramLink> strictly before closed().await resolves"
+    );
+
+    // Clean up link2 via detach_datagram.
+    assert!(dest.detach_datagram(link2.link_id()));
+    assert!(!dest.detach_datagram(link2.link_id()));
+    assert_eq!(
+        tr.spawner.try_block_on(ing2.closed()),
+        Some(CoreError::Closed)
+    );
+    assert_eq!(Arc::strong_count(&link2), 1);
+
+    // 2. Rejected port: denied setup transitions Idle -> Rejected (no auto-close),
+    //    explicit detach_datagram retires it cleanly.
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let chan = shared_datagram_channel(1_500);
+    origin.register_datagram_carrier("mem", chan.carrier).unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_200, echo).unwrap();
+    drop(chan.listener);
+    let link3 = chan.b_link;
+    assert_eq!(Arc::strong_count(&link3), 1);
+    let ing3 = dest.attach_datagram(Arc::clone(&link3)).unwrap();
+    assert_eq!(Arc::strong_count(&link3), 2);
+    tr.drive_until_idle();
+
+    let dial_err = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_200,
+            ExplicitPath::direct(1, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(dial_err, CoreError::Denied);
+    tr.drive_until_idle();
+    assert_eq!(ing3.admission(), DatagramAdmission::Rejected);
+    assert_eq!(dest.stats().active_datagram_ports, 1);
+
+    assert!(dest.detach_datagram(link3.link_id()));
+    assert_eq!(dest.stats().active_datagram_ports, 0);
+    assert_eq!(
+        tr.spawner.try_block_on(ing3.closed()),
+        Some(CoreError::Closed)
+    );
+    assert_eq!(Arc::strong_count(&link3), 1);
+}
+
+#[test]
+fn pr0004_generation_scoped_idempotency_and_duplicate_attach_set_semantics() {
+    let tr = TestRuntime::new();
+    let a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    a.register_datagram_carrier("to_b", chan.carrier.clone())
+        .unwrap();
+    // Reverse carrier on B uses B's SAME LinkId (`chan.b_link`) so B shares one DatagramPort
+    // across outbound circuits (`outbound_refs > 0`) AND inbound attachments!
+    let b_carrier = SharedDatagramCarrier {
+        link: Arc::clone(&chan.b_link),
+    };
+    b.register_datagram_carrier("to_a", b_carrier).unwrap();
+
+    let (echo_a, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep_a = a.publish_datagram_endpoint("echo-a", 1_200, echo_a).unwrap();
+    let (echo_b, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep_b = b.publish_datagram_endpoint("echo-b", 1_200, echo_b).unwrap();
+
+    let _ing_a = a.attach_datagram(Arc::clone(&chan.a_link)).unwrap();
+    let ing1 = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    // Establish an active outbound session FROM B to A over `chan.b_link` so B's port has
+    // `outbound_refs > 0` and stays alive when B detaches inbound ownership!
+    let b_to_a = tr
+        .spawner
+        .try_block_on(b.dial_datagram_via(
+            a.public_key(),
+            "echo-a",
+            1_200,
+            ExplicitPath::direct(1, "to_a", b"a".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Sequence 1: ing1 (gen=1) -> ing1.detach() -> ing2 (gen=2) -> stale ing1.detach() (MUST be no-op!).
+    ing1.detach();
+    let ing2 = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    ing1.detach(); // stale gen=1 handle MUST NOT disturb gen=2!
+
+    // Inbound dial A -> B MUST still succeed!
+    let a_to_b_1 = tr
+        .spawner
+        .try_block_on(a.dial_datagram_via(
+            b.public_key(),
+            "echo-b",
+            1_200,
+            ExplicitPath::direct(2, "to_b", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            a_to_b_1.send(PacketBuf::from_payload(b"gen2-live"))?;
+            assert_eq!(a_to_b_1.recv().await?.payload(), b"gen2-live");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(a_to_b_1);
+    tr.drive_until_idle();
+
+    // Sequence 2: Duplicate active attach preserves set semantics (shares gen=2):
+    // ing2 and ing2_dup share gen=2; detaching ing2 clears ownership once; re-attaching yields
+    // ing3 (gen=3); calling stale ing2_dup.detach() MUST be a strict no-op!
+    let ing2_dup = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    ing2.detach();
+    let ing3 = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    ing2_dup.detach(); // stale gen=2 handle MUST NOT disturb gen=3!
+
+    let a_to_b_2 = tr
+        .spawner
+        .try_block_on(a.dial_datagram_via(
+            b.public_key(),
+            "echo-b",
+            1_200,
+            ExplicitPath::direct(3, "to_b", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            a_to_b_2.send(PacketBuf::from_payload(b"gen3-live"))?;
+            assert_eq!(a_to_b_2.recv().await?.payload(), b"gen3-live");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(a_to_b_2);
+
+    // Detaching ing3 cleanly clears B's inbound ownership; dropping b_to_a retires the port.
+    ing3.detach();
+    drop(b_to_a);
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(ing3.closed()),
+        Some(CoreError::Closed)
+    );
+    assert_eq!(b.stats().active_datagram_ports, 0);
+}
+
+#[test]
+fn pr0004_shared_port_active_circuit_preservation_reattach_and_auto_retire() {
+    let tr = TestRuntime::new();
+    let a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    a.register_datagram_carrier("to_b", chan.carrier.clone())
+        .unwrap();
+    b.register_datagram_carrier(
+        "to_a",
+        SharedDatagramCarrier {
+            link: Arc::clone(&chan.b_link),
+        },
+    )
+    .unwrap();
+
+    let (echo_a, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep_a = a.publish_datagram_endpoint("echo-a", 1_200, echo_a).unwrap();
+    let (echo_b, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep_b = b.publish_datagram_endpoint("echo-b", 1_200, echo_b).unwrap();
+
+    let _ing_a = a.attach_datagram(Arc::clone(&chan.a_link)).unwrap();
+    let ing_b = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    // Active outbound session from B -> A sharing `chan.b_link`.
+    let b_to_a = tr
+        .spawner
+        .try_block_on(b.dial_datagram_via(
+            a.public_key(),
+            "echo-a",
+            1_200,
+            ExplicitPath::direct(1, "to_a", b"a".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // Detach inbound on B while `b_to_a` is active!
+    ing_b.detach();
+    tr.drive_until_idle();
+
+    // (a) Active outbound session continues uninterrupted!
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            b_to_a.send(PacketBuf::from_payload(b"still-working"))?;
+            assert_eq!(b_to_a.recv().await?.payload(), b"still-working");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // (c) `ing_b.closed()` MUST stay pending while active circuit holds `outbound_refs > 0`.
+    let closed_seen = Arc::new(Mutex::new(None::<CoreError>));
+    {
+        let ing_c = ing_b.clone();
+        let slot = Arc::clone(&closed_seen);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *slot.lock().unwrap() = Some(ing_c.closed().await);
+        }));
+    }
+    tr.drive_until_idle();
+    assert_eq!(*closed_seen.lock().unwrap(), None);
+    assert_eq!(b.stats().active_datagram_ports, 1);
+
+    // (b) New inbound SETUP_FWD on B's detached port is ignored -> A's dial times out.
+    let err_ignored = run_with_clock(
+        &tr,
+        a.dial_datagram_via(
+            b.public_key(),
+            "echo-b",
+            1_200,
+            ExplicitPath::direct(2, "to_b", b"b".to_vec()),
+        ),
+        Duration::from_millis(500),
+        10,
+    )
+    .unwrap_err();
+    assert_eq!(err_ignored, CoreError::Timeout);
+    assert_eq!(*closed_seen.lock().unwrap(), None);
+
+    // (d) Re-attaching inbound on the SAME still-running port re-enables inbound admission!
+    let ing_b2 = b.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    let a_to_b = tr
+        .spawner
+        .try_block_on(a.dial_datagram_via(
+            b.public_key(),
+            "echo-b",
+            1_200,
+            ExplicitPath::direct(3, "to_b", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            a_to_b.send(PacketBuf::from_payload(b"reattached-ok"))?;
+            assert_eq!(a_to_b.recv().await?.payload(), b"reattached-ok");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(a_to_b);
+    tr.drive_until_idle();
+
+    // (e) Detach inbound again via `detach_datagram`, then close final active circuit ->
+    //     port auto-retires with `CoreError::Closed` and `active_datagram_ports == 0`!
+    assert!(b.detach_datagram(chan.b_link.link_id()));
+    assert_eq!(*closed_seen.lock().unwrap(), None);
+    drop(b_to_a);
+    tr.drive_until_idle();
+
+    assert_eq!(*closed_seen.lock().unwrap(), Some(CoreError::Closed));
+    assert_eq!(
+        tr.spawner.try_block_on(ing_b2.closed()),
+        Some(CoreError::Closed)
+    );
+    assert_eq!(b.stats().active_datagram_ports, 0);
+}
+
+// ---------------------------------------------------------------------------
+// PR-0008 — Live Payload MTU Feedback & `E2eDatagramLink` Seam 1 Symmetry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0008_dest_payload_mtu_provisional_reconciliation_and_live_multihop_updates() {
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let a_h = shared_datagram_channel(1_500);
+    let h_b = shared_datagram_channel(1_500);
+    origin
+        .register_datagram_carrier("to_h", a_h.carrier.clone())
+        .unwrap();
+    let _tr_h = hop
+        .publish_datagram_transit("to-b", static_dg_transit(h_b.carrier.clone(), b"b".to_vec()))
+        .unwrap();
+
+    // Destination endpoint capturing initial provisional payload_mtu AND every live update.
+    let dest_mtu_log: Arc<Mutex<Vec<Option<u16>>>> = Arc::new(Mutex::new(Vec::new()));
+    struct MtuLoggingEndpoint {
+        rt: TestRuntime,
+        log: Arc<Mutex<Vec<Option<u16>>>>,
+    }
+    impl DatagramEndpointHandler for MtuLoggingEndpoint {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            mut payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            let log = Arc::clone(&self.log);
+            let spawner = Arc::clone(&self.rt.runtime.spawner);
+            Box::pin(async move {
+                let initial = payload_mtu.sample();
+                log.lock().unwrap().push(Some(initial));
+                spawner.spawn(Box::pin(async move {
+                    loop {
+                        let next = payload_mtu.changed().await;
+                        log.lock().unwrap().push(next);
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                }));
+                let pair = MemoryDatagramPair::pair(65_535);
+                let b = pair.b;
+                spawner.spawn(Box::pin(async move {
+                    while let Ok(pkt) = b.recv().await {
+                        if b.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(pair.a as Arc<dyn DatagramLink>)
+            })
+        }
+    }
+
+    let _ep = dest
+        .publish_datagram_endpoint(
+            "mtu-ep",
+            1_152,
+            Arc::new(MtuLoggingEndpoint {
+                rt: tr.clone(),
+                log: Arc::clone(&dest_mtu_log),
+            }),
+        )
+        .unwrap();
+    let _ing_h = hop.attach_datagram(Arc::clone(&a_h.b_link)).unwrap();
+    let _ing_b = dest.attach_datagram(Arc::clone(&h_b.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    let mut path = ExplicitPath::direct(1, "to_h", b"h".to_vec());
+    path.hops = vec![HopSpec {
+        peer: hop.public_key(),
+        target: "to-b".into(),
+    }];
+
+    // Stage handshake while both legs are 1500 (so Destination observes cleartext forwarded_mtu=1500
+    // and inbound_mtu=1500 -> provisional payload_mtu = 1470).
+    let staged = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_staged_via(dest.public_key(), "mtu-ep", 1_152, path))
+        .unwrap()
+        .unwrap();
+
+    // Shrink Origin's first leg to 1232 BEFORE confirm() so Origin's startup authenticated
+    // e2e::DG_MTU reconciles Destination from provisional 1470 -> 1202!
+    a_h.a_faults.set_mtu(1_232);
+    let e2e = tr.spawner.try_block_on(staged.confirm()).unwrap().unwrap();
+    tr.drive_until_idle();
+
+    assert_eq!(e2e.mtu(), 1_232);
+    assert_eq!(e2e.max_payload(), 1_202);
+    assert_eq!(
+        dest_mtu_log.lock().unwrap().as_slice(),
+        &[Some(1_470), Some(1_202)],
+        "Destination must start at provisional 1470 and reconcile to authenticated 1202 via startup e2e::DG_MTU"
+    );
+
+    // Observe Origin's `payload_mtu_watch()` alongside live upstream shifts: 1232 -> 1180 -> 1300!
+    let mut origin_watch = e2e.payload_mtu_watch();
+    assert_eq!(origin_watch.current(), 1_202);
+    type OriginMtuLog = Arc<Mutex<Vec<(Option<u16>, usize)>>>;
+    let origin_log: OriginMtuLog = Arc::new(Mutex::new(Vec::new()));
+    {
+        let e2e_c = e2e.clone();
+        let olog = Arc::clone(&origin_log);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            loop {
+                let next = origin_watch.changed().await;
+                olog.lock().unwrap().push((next, e2e_c.max_payload()));
+                if next.is_none() {
+                    break;
+                }
+            }
+        }));
+    }
+    tr.drive_until_idle();
+
+    // Decrease upstream leg A -> H: 1232 -> 1180 (payload 1150).
+    a_h.a_faults.set_mtu(1_180);
+    tr.drive_until_idle();
+    assert_eq!(e2e.max_payload(), 1_150);
+    assert_eq!(
+        dest_mtu_log.lock().unwrap().as_slice(),
+        &[Some(1_470), Some(1_202), Some(1_150)]
+    );
+    assert_eq!(
+        origin_log.lock().unwrap().as_slice(),
+        &[(Some(1_150), 1_150)]
+    );
+
+    // Increase upstream leg A -> H: 1180 -> 1300 (payload 1270).
+    a_h.a_faults.set_mtu(1_300);
+    tr.drive_until_idle();
+    assert_eq!(e2e.max_payload(), 1_270);
+    assert_eq!(
+        dest_mtu_log.lock().unwrap().as_slice(),
+        &[Some(1_470), Some(1_202), Some(1_150), Some(1_270)]
+    );
+    assert_eq!(
+        origin_log.lock().unwrap().as_slice(),
+        &[(Some(1_150), 1_150), (Some(1_270), 1_270)]
+    );
+
+    // Transit hop H -> B shrinks to 1210 (payload 1180) and recovers to 1500 (back to 1270).
+    h_b.a_faults.set_mtu(1_210);
+    tr.drive_until_idle();
+    assert_eq!(e2e.max_payload(), 1_180);
+    assert_eq!(dest_mtu_log.lock().unwrap().last(), Some(&Some(1_180)));
+    assert_eq!(origin_log.lock().unwrap().last(), Some(&(Some(1_180), 1_180)));
+
+    h_b.a_faults.set_mtu(1_500);
+    tr.drive_until_idle();
+    assert_eq!(e2e.max_payload(), 1_270);
+    assert_eq!(dest_mtu_log.lock().unwrap().last(), Some(&Some(1_270)));
+    assert_eq!(origin_log.lock().unwrap().last(), Some(&(Some(1_270), 1_270)));
+
+    // Destination local link shrinks to 1190 (payload 1160) -> Origin wakes too!
+    h_b.b_faults.set_mtu(1_190);
+    tr.drive_until_idle();
+    assert_eq!(e2e.max_payload(), 1_160);
+    assert_eq!(dest_mtu_log.lock().unwrap().last(), Some(&Some(1_160)));
+    assert_eq!(origin_log.lock().unwrap().last(), Some(&(Some(1_160), 1_160)));
+
+    // Clean close terminates both watches with `None`.
+    e2e.close();
+    tr.drive_until_idle();
+    assert_eq!(dest_mtu_log.lock().unwrap().last(), Some(&None));
+    assert_eq!(origin_log.lock().unwrap().last(), Some(&(None, 1_160)));
+}
+
+#[test]
+fn pr0008_payload_mtu_watch_returns_none_immediately_before_blocking_dg_close_and_on_serve_aborts() {
+    /// Wrapper link that blocks `poll_send_ready` when `block_sends` is set so best-effort 50 ms
+    /// `DG_CLOSE` network sends remain stalled without advancing `VirtualClock`.
+    struct BlockCloseLink {
+        inner: Arc<MemoryDatagramLink>,
+        block_sends: Arc<AtomicBool>,
+    }
+    impl DatagramLink for BlockCloseLink {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+            if self.block_sends.load(Ordering::Acquire) {
+                Poll::Pending
+            } else {
+                self.inner.poll_send_ready(cx)
+            }
+        }
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            if self.block_sends.load(Ordering::Acquire) {
+                Err(TrySendError::new(CoreError::WouldBlock, packet))
+            } else {
+                self.inner.try_send(packet)
+            }
+        }
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            self.inner.poll_recv(cx)
+        }
+        fn link_id(&self) -> LinkId {
+            self.inner.link_id()
+        }
+    }
+
+    struct BlockCarrier(Arc<BlockCloseLink>);
+    impl DatagramCarrier for BlockCarrier {
+        type Link = Arc<BlockCloseLink>;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    enum OpenMode {
+        Ok,
+        Fail(CoreError),
+        PendForever,
+    }
+
+    struct WatchProbeEndpoint {
+        mode: OpenMode,
+        watch_closed: Arc<AtomicBool>,
+        rt: TestRuntime,
+    }
+    impl DatagramEndpointHandler for WatchProbeEndpoint {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            mut payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            let watch_closed = Arc::clone(&self.watch_closed);
+            let spawner = Arc::clone(&self.rt.runtime.spawner);
+            spawner.spawn(Box::pin(async move {
+                while payload_mtu.changed().await.is_some() {}
+                watch_closed.store(true, Ordering::Release);
+            }));
+            match &self.mode {
+                OpenMode::Ok => Box::pin(async {
+                    let pair = MemoryDatagramPair::pair(65_535);
+                    Ok(pair.a as Arc<dyn DatagramLink>)
+                }),
+                OpenMode::Fail(err) => {
+                    let e = err.clone();
+                    Box::pin(async move { Err(e) })
+                }
+                OpenMode::PendForever => Box::pin(async { core::future::pending().await }),
+            }
+        }
+    }
+
+    // Helper building an Origin + Dest pair with independently blockable send directions.
+    let setup = |mode: OpenMode| {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let pair = MemoryDatagramPair::pair(1_500);
+        let block_a = Arc::new(AtomicBool::new(false));
+        let block_b = Arc::new(AtomicBool::new(false));
+        let link_a = Arc::new(BlockCloseLink {
+            inner: pair.a,
+            block_sends: Arc::clone(&block_a),
+        });
+        let link_b = Arc::new(BlockCloseLink {
+            inner: pair.b,
+            block_sends: Arc::clone(&block_b),
+        });
+        origin
+            .register_datagram_carrier("mem", BlockCarrier(link_a))
+            .unwrap();
+        let watch_closed = Arc::new(AtomicBool::new(false));
+        let _ep = dest
+            .publish_datagram_endpoint(
+                "probe",
+                1_200,
+                Arc::new(WatchProbeEndpoint {
+                    mode,
+                    watch_closed: Arc::clone(&watch_closed),
+                    rt: tr.clone(),
+                }),
+            )
+            .unwrap();
+        let _ing = dest.attach_datagram(link_b).unwrap();
+        tr.drive_until_idle();
+        (tr, origin, dest, pair.a_faults, pair.b_faults, block_a, block_b, watch_closed, _ep)
+    };
+
+    // (a) Clean close: Origin `payload_mtu_watch` AND Destination `payload_mtu` both resolve to
+    //     `None` IMMEDIATELY while `DG_CLOSE` sends are blocked for the full 50 ms window!
+    {
+        let (tr, origin, dest, _af, _bf, block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::Ok);
+        let e2e = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(1, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tr.drive_until_idle();
+        let mut orig_watch = e2e.payload_mtu_watch();
+        let orig_watch_closed = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&orig_watch_closed);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                while orig_watch.changed().await.is_some() {}
+                flag.store(true, Ordering::Release);
+            }));
+        }
+        tr.drive_until_idle();
+        assert!(!orig_watch_closed.load(Ordering::Acquire));
+        assert!(!dest_watch_closed.load(Ordering::Acquire));
+
+        // Block Origin's outbound sends so Origin's 50 ms best-effort DG_CLOSE stalls!
+        block_a.store(true, Ordering::Release);
+        e2e.close();
+        tr.drive_until_idle(); // clock NOT advanced (still t=0)!
+        assert!(
+            orig_watch_closed.load(Ordering::Acquire),
+            "Origin payload_mtu_watch MUST return None strictly BEFORE 50 ms DG_CLOSE send!"
+        );
+
+        // Now block Dest's outbound sends and shut down Dest -> Dest watch resolves to None immediately!
+        block_b.store(true, Ordering::Release);
+        dest.begin_shutdown();
+        tr.drive_until_idle();
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "Dest payload_mtu MUST return None strictly BEFORE 50 ms DG_CLOSE send!"
+        );
+    }
+
+    // (b) Revocation on Destination -> `payload_mtu` resolves to `None` immediately while DG_CLOSE blocked.
+    {
+        let (tr, origin, dest, _af, _bf, _block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::Ok);
+        let _e2e = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(2, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tr.drive_until_idle();
+        block_b.store(true, Ordering::Release);
+        dest.revoke_peer(origin.public_key());
+        tr.drive_until_idle();
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "revoked session must drop wire_mtu_tx immediately before DG_CLOSE"
+        );
+    }
+
+    // (c) Path MTU drops below floor (`MtuTooSmall`) -> resolves to `None` immediately while DG_CLOSE blocked.
+    {
+        let (tr, origin, dest, _af, bf, _block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::Ok);
+        let _e2e = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(3, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        tr.drive_until_idle();
+        block_b.store(true, Ordering::Release);
+        bf.set_mtu(1_100); // < floor 1200 -> MtuTooSmall teardown!
+        tr.drive_until_idle();
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "MtuTooSmall teardown must drop wire_mtu_tx immediately before DG_CLOSE"
+        );
+    }
+
+    // (d) `handler.open()` returns `Err(TargetRefused)` -> drops `wire_mtu_tx` strictly before `send_dest_e2e_close`!
+    {
+        let (tr, origin, dest, _af, _bf, _block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::Fail(CoreError::TargetRefused));
+        let staged = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_staged_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(4, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        block_b.store(true, Ordering::Release);
+        let _e2e = tr.spawner.try_block_on(staged.confirm()).unwrap().unwrap();
+        tr.drive_until_idle();
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "serve.rs open() Err path must drop wire_mtu_tx strictly before send_dest_e2e_close"
+        );
+    }
+
+    // (e) `handler.open()` times out (`3 s`) -> drops `wire_mtu_tx` strictly before `send_dest_e2e_close`!
+    {
+        let (tr, origin, dest, _af, _bf, _block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::PendForever);
+        let staged = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_staged_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(5, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        block_b.store(true, Ordering::Release);
+        let _e2e = tr.spawner.try_block_on(staged.confirm()).unwrap().unwrap();
+        tr.drive_until_idle();
+        assert!(!dest_watch_closed.load(Ordering::Acquire));
+        // Advance exactly SETUP_TIMEOUT (3 s) — NOT the extra 50 ms DG_CLOSE window!
+        tr.advance_and_drive(Duration::from_secs(3));
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "serve.rs open() timeout path must drop wire_mtu_tx strictly before send_dest_e2e_close"
+        );
+    }
+
+    // (f) `handler.open()` cancelled by `begin_shutdown()` -> drops `wire_mtu_tx` strictly before `send_dest_e2e_close`!
+    {
+        let (tr, origin, dest, _af, _bf, _block_a, block_b, dest_watch_closed, _ep) =
+            setup(OpenMode::PendForever);
+        let staged = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_staged_via(
+                dest.public_key(),
+                "probe",
+                1_200,
+                ExplicitPath::direct(6, "mem", b"b".to_vec()),
+            ))
+            .unwrap()
+            .unwrap();
+        block_b.store(true, Ordering::Release);
+        let _e2e = tr.spawner.try_block_on(staged.confirm()).unwrap().unwrap();
+        tr.drive_until_idle();
+        assert!(!dest_watch_closed.load(Ordering::Acquire));
+        dest.begin_shutdown();
+        tr.drive_until_idle();
+        assert!(
+            dest_watch_closed.load(Ordering::Acquire),
+            "serve.rs open() shutdown cancel must drop wire_mtu_tx strictly before send_dest_e2e_close"
+        );
+    }
+}
+
+#[test]
+fn pr0008_e2e_datagram_link_contract_non_collision_saturated_send_wait_fifo_rx_and_nested_scope() {
+    // Compile-time regression helper proving `Arc<E2eDatagram>::send` resolves unambiguously
+    // to inherent `E2eDatagram::send` (`Result<(), CoreError>`) even with `DatagramLinkExt` in scope!
+    fn assert_arc_e2e_send_has_no_collision(e2e: Arc<E2eDatagram>, pkt: PacketBuf) -> Result<(), CoreError> {
+        #[allow(unused_imports)]
+        use confluence_core::channel::DatagramLinkExt as _;
+        e2e.send(pkt)
+    }
+
+    // Also verify `const fn E2eDatagramLink::peer(&self) -> PublicKey` works in const context.
+    const fn const_peer_check(link: &E2eDatagramLink) -> PublicKey {
+        link.peer()
+    }
+
+    let tr = TestRuntime::new();
+    let outcomes = RecordingPathSource::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_path_source(outcomes.clone())
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    origin
+        .register_datagram_carrier("mem", chan.carrier.clone())
+        .unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_152, echo).unwrap();
+    let _ing = dest.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    let e2e = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_152,
+            ExplicitPath::direct(101, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // 1. Arc<E2eDatagram>::send non-collision with DatagramLinkExt in scope.
+    let arc_e2e = Arc::new(e2e.clone());
+    assert_arc_e2e_send_has_no_collision(Arc::clone(&arc_e2e), PacketBuf::from_payload(b"no-clash"))
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(e2e.recv()).unwrap().unwrap().payload(),
+        b"no-clash"
+    );
+    drop(arc_e2e);
+
+    // 2. E2eDatagramLink caps, peer, LinkId sharing, domain-separated BLAKE3 source_tag,
+    //    MtuTooSmall vs MessageTooLarge, and saturated TX queue WouldBlock / pre- & post-wait checks.
+    let link: E2eDatagramLink = e2e.clone().into_link();
+    let link_clone = link.clone();
+    assert_eq!(const_peer_check(&link), dest.public_key());
+    assert_eq!(link.link_id(), link_clone.link_id());
+    assert_eq!(link.caps().base_mtu(), 1_500);
+    assert!(!link.caps().reliable_underlay());
+    assert_eq!(link.caps().mtu(), 1_470);
+    assert_eq!(link.current_mtu(), 1_470);
+    assert_eq!(link.caps().mtu_watch().current(), 1_470);
+
+    let expected_tag_full = blake3::derive_key(
+        "confluence-v1-e2e-source-tag",
+        dest.public_key().as_bytes(),
+    );
+    assert_eq!(link.source_tag(), expected_tag_full[..16]);
+    assert_eq!(link.source_tag(), link_clone.source_tag());
+
+    // Oversized packet error separation & untouched PacketBuf recovery.
+    let oversized_e2e = PacketBuf::with_payload_len(1_471);
+    assert_eq!(e2e.send(oversized_e2e), Err(CoreError::MessageTooLarge(1_470)));
+
+    let oversized_link = PacketBuf::with_payload_len(1_471);
+    let orig_head = oversized_link.headroom();
+    let orig_tail = oversized_link.tailroom();
+    let tse = link.try_send(oversized_link).unwrap_err();
+    assert_eq!(tse.error, CoreError::MtuTooSmall(1_470));
+    assert_eq!(tse.packet.len(), 1_471);
+    assert_eq!(tse.packet.headroom(), orig_head);
+    assert_eq!(tse.packet.tailroom(), orig_tail);
+
+    // Saturate all 16 TX queue slots without driving the worker.
+    for i in 0..16u8 {
+        link.try_send(PacketBuf::from_payload(&[i])).unwrap();
+    }
+    let wb = link
+        .try_send(PacketBuf::from_payload(b"overflow"))
+        .unwrap_err();
+    assert_eq!(wb.error, CoreError::WouldBlock);
+    assert_eq!(wb.packet.payload(), b"overflow");
+
+    // Pre-wait `send_wait` oversize check on a SATURATED TX queue MUST fail immediately!
+    let pre_wait_res = {
+        let mut fut = core::pin::pin!(e2e.send_wait(PacketBuf::with_payload_len(1_471)));
+        let noop = core::task::Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        core::future::Future::poll(fut.as_mut(), &mut cx)
+    };
+    assert_eq!(
+        pre_wait_res,
+        Poll::Ready(Err(CoreError::MessageTooLarge(1_470))),
+        "send_wait on saturated TX queue must reject oversized packet immediately before waiting"
+    );
+
+    // Post-wait `send_wait` re-check: enqueue a 1,350-byte packet while TX is saturated, shrink
+    // live path MTU to 1,300 (max_payload = 1,270), then drive worker -> `send_wait` MUST wake
+    // and return `Err(CoreError::MessageTooLarge(1_270))` without transmitting!
+    let post_wait_res = Arc::new(Mutex::new(None::<Result<(), CoreError>>));
+    {
+        let e2e_c = e2e.clone();
+        let slot = Arc::clone(&post_wait_res);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let res = e2e_c.send_wait(PacketBuf::with_payload_len(1_350)).await;
+            *slot.lock().unwrap() = Some(res);
+        }));
+    }
+    // Poll the spawned `send_wait` task? Wait: if we shrink MTU FIRST before driving the worker
+    // (or register `send_wait` while queue is full, shrink MTU, then drive):
+    // Step 1: Register `send_wait` by driving with `chan.a_faults`? No, worker pops TX immediately
+    // on `drive_until_idle()`, so let's test `post_wait` cleanly by first saturating TX, polling
+    // `send_wait` ONCE manually into Pending, shrinking MTU so worker processes `MtuChanged` FIRST
+    // (remember `mtu_fut` has higher priority than `tx_queue.poll_pop` in `run_datagram_session`!),
+    // then driving!
+    let mut manual_send_wait = Box::pin(e2e.send_wait(PacketBuf::with_payload_len(1_350)));
+    {
+        let noop = core::task::Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        assert!(
+            matches!(
+                core::future::Future::poll(manual_send_wait.as_mut(), &mut cx),
+                Poll::Pending
+            ),
+            "send_wait must be Pending while TX queue is saturated"
+        );
+    }
+    chan.a_faults.set_mtu(1_300); // max_payload becomes 1_270!
+    tr.drive_until_idle();
+    // Drain the 16 echoed small packets from RX.
+    for _ in 0..16 {
+        let p = tr.spawner.try_block_on(link.recv()).unwrap().unwrap();
+        assert_eq!(p.len(), 1);
+    }
+    assert_eq!(
+        tr.spawner.try_block_on(manual_send_wait),
+        Some(Err(CoreError::MessageTooLarge(1_270))),
+        "post-wait send_wait must re-check shrunk max_payload and fail with MessageTooLarge(1270)"
+    );
+    assert_eq!(
+        *post_wait_res.lock().unwrap(),
+        Some(Err(CoreError::MessageTooLarge(1_270)))
+    );
+
+    // 3. RX FIFO draining on non-clean close (`Revoked`):
+    //    Send 3 packets -> echoed into Origin's RX queue -> revoke peer BEFORE Origin calls recv() ->
+    //    Origin MUST read all 3 packets in exact FIFO order BEFORE observing `Err(CoreError::Revoked)`!
+    chan.a_faults.set_mtu(1_500);
+    tr.drive_until_idle();
+    e2e.send(PacketBuf::from_payload(b"fifo-1")).unwrap();
+    e2e.send(PacketBuf::from_payload(b"fifo-2")).unwrap();
+    e2e.send(PacketBuf::from_payload(b"fifo-3")).unwrap();
+    tr.drive_until_idle();
+    dest.revoke_peer(origin.public_key());
+    tr.drive_until_idle();
+
+    assert_eq!(
+        tr.spawner.try_block_on(link.recv()).unwrap().unwrap().payload(),
+        b"fifo-1"
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(e2e.recv()).unwrap().unwrap().payload(),
+        b"fifo-2"
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(link.recv()).unwrap().unwrap().payload(),
+        b"fifo-3"
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(link.recv()),
+        Some(Err(CoreError::Revoked))
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(e2e.recv()),
+        Some(Err(CoreError::Revoked))
+    );
+    drop(e2e);
+    drop(link);
+    drop(link_clone);
+    tr.drive_until_idle();
+    dest.unrevoke_peer(origin.public_key());
+
+    // 4. Last-clone drop across BOTH `E2eDatagram` and `E2eDatagramLink` triggers clean teardown
+    //    and reports `PathOutcome::Closed`; second session allocates distinct `LinkId`.
+    let e2e2 = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_152,
+            ExplicitPath::direct(102, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let link2 = e2e2.clone().into_link();
+    let e2e3 = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_152,
+            ExplicitPath::direct(103, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let link3 = e2e3.into_link();
+    assert_ne!(link2.link_id(), link3.link_id());
+    drop(e2e2); // link2 still alive -> session stays open!
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            link2.send(PacketBuf::from_payload(b"alive-via-link")).await?;
+            assert_eq!(link2.recv().await?.payload(), b"alive-via-link");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(link2); // final handle dropped -> clean teardown -> PathOutcome::Closed!
+    drop(link3);
+    tr.drive_until_idle();
+    assert!(outcomes.snapshot().contains(&(102, PathOutcome::Closed)));
+    assert!(outcomes.snapshot().contains(&(103, PathOutcome::Closed)));
+}
+
+#[test]
+fn pr0008_recursive_nested_scope_over_e2e_datagram_link_and_shutdown_drain() {
+    let tr = TestRuntime::new();
+
+    // Outer layer: Outer Origin <-> Outer Dest (`1500 B` wire -> `1470 B` payload).
+    let outer_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    // Inner layer: Inner Origin <-> Inner Dest nested directly over Outer `E2eDatagramLink`!
+    let inner_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let inner_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let (inner_echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _inner_ep = inner_dest
+        .publish_datagram_endpoint("inner-echo", 1_152, inner_echo)
+        .unwrap();
+
+    // Outer Destination endpoint handler bridges each outer session directly into `inner_dest`,
+    // forwarding live `payload_mtu` updates onto the local pair feeding `inner_dest`!
+    struct NestedInnerAdapter {
+        rt: TestRuntime,
+        inner_dest: Arc<ScopeInstance>,
+    }
+    impl DatagramEndpointHandler for NestedInnerAdapter {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            mut payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            let inner_dest = Arc::clone(&self.inner_dest);
+            let spawner = Arc::clone(&self.rt.runtime.spawner);
+            Box::pin(async move {
+                let initial = payload_mtu.sample();
+                let pair = MemoryDatagramPair::pair(initial);
+                let b_faults = pair.b_faults;
+                let a_faults = pair.a_faults;
+                let inner_ing = inner_dest.attach_datagram(pair.b)?;
+                spawner.spawn(Box::pin(async move {
+                    while let Some(next_mtu) = payload_mtu.changed().await {
+                        a_faults.set_mtu(next_mtu);
+                        b_faults.set_mtu(next_mtu);
+                    }
+                    inner_ing.detach();
+                }));
+                Ok(pair.a as Arc<dyn DatagramLink>)
+            })
+        }
+    }
+
+    let outer_chan = shared_datagram_channel(1_500);
+    outer_origin
+        .register_datagram_carrier("outer", outer_chan.carrier)
+        .unwrap();
+    let _outer_ep = outer_dest
+        .publish_datagram_endpoint(
+            "nested-tunnel",
+            1_152,
+            Arc::new(NestedInnerAdapter {
+                rt: tr.clone(),
+                inner_dest: Arc::clone(&inner_dest),
+            }),
+        )
+        .unwrap();
+    let _outer_ing = outer_dest
+        .attach_datagram(Arc::clone(&outer_chan.b_link))
+        .unwrap();
+    tr.drive_until_idle();
+
+    let outer_e2e = tr
+        .spawner
+        .try_block_on(outer_origin.dial_datagram_via(
+            outer_dest.public_key(),
+            "nested-tunnel",
+            1_152,
+            ExplicitPath::direct(1, "outer", b"od".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    assert_eq!(outer_e2e.mtu(), 1_500);
+    assert_eq!(outer_e2e.max_payload(), 1_470);
+
+    // Register `E2eDatagramLink` directly as a Seam 1 `DatagramCarrier` on `inner_origin`!
+    struct E2eCarrier(E2eDatagramLink);
+    impl DatagramCarrier for E2eCarrier {
+        type Link = E2eDatagramLink;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let outer_link = outer_e2e.into_link();
+    inner_origin
+        .register_datagram_carrier("tunnel", E2eCarrier(outer_link.clone()))
+        .unwrap();
+
+    let inner_e2e = tr
+        .spawner
+        .try_block_on(inner_origin.dial_datagram_via(
+            inner_dest.public_key(),
+            "inner-echo",
+            1_152,
+            ExplicitPath::direct(2, "tunnel", b"id".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // 1500 B outer wire -> 1470 B inner wire -> 1440 B inner payload!
+    assert_eq!(inner_e2e.mtu(), 1_470);
+    assert_eq!(inner_e2e.max_payload(), 1_440);
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            inner_e2e.send(PacketBuf::from_payload(&vec![0x5Au8; 1_440]))?;
+            let r = inner_e2e.recv().await?;
+            assert_eq!(r.len(), 1_440);
+            assert!(r.payload().iter().all(|&b| b == 0x5A));
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // Shrink outer wire MTU from 1500 -> 1300:
+    // outer payload becomes 1270 -> inner wire becomes 1270 -> inner payload shrinks automatically
+    // to 1240 via live MtuWatch + Spec §6.6 e2e::DG_MTU with zero dropped links!
+    outer_chan.a_faults.set_mtu(1_300);
+    tr.drive_until_idle();
+    assert_eq!(outer_link.current_mtu(), 1_270);
+    assert_eq!(inner_e2e.mtu(), 1_270);
+    assert_eq!(inner_e2e.max_payload(), 1_240);
+    assert_eq!(
+        inner_e2e.send(PacketBuf::with_payload_len(1_241)),
+        Err(CoreError::MessageTooLarge(1_240))
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            inner_e2e.send(PacketBuf::from_payload(&vec![0xA5u8; 1_240]))?;
+            let r = inner_e2e.recv().await?;
+            assert_eq!(r.len(), 1_240);
+            assert!(r.payload().iter().all(|&b| b == 0xA5));
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+
+    // Shutdown drain with concurrent `send_wait` + `poll_send_ready` tasks!
+    let inner_link = inner_e2e.clone().into_link();
+    for _ in 0..16 {
+        let _ = inner_link.try_send(PacketBuf::from_payload(b"fill"));
+    }
+    let e2e_waiter = inner_e2e.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = e2e_waiter.send_wait(PacketBuf::from_payload(b"w")).await;
+    }));
+    let link_waiter = inner_link.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = link_waiter.send_ready().await;
+    }));
+    inner_origin.begin_shutdown();
+    inner_dest.begin_shutdown();
+    outer_origin.begin_shutdown();
+    outer_dest.begin_shutdown();
+    drop(inner_e2e);
+    drop(inner_link);
+    drop(outer_link);
+    tr.drive_until_idle();
+
+    assert!(inner_origin.is_drained());
+    assert!(inner_dest.is_drained());
+    assert!(outer_origin.is_drained());
+    assert!(outer_dest.is_drained());
 }

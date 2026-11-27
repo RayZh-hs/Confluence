@@ -13,11 +13,11 @@ use zeroize::Zeroizing;
 
 use crate::constants::{
     COOKIE_LEN, CREDENTIAL_MAX, DATAGRAM_MIN_MTU, DG_OVERHEAD, MAX_HOPS, MAX_WIRE_LEASE_TTL,
-    SETUP_TIMEOUT, STREAM_MIN_MTU,
+    STREAM_MIN_MTU,
 };
 use crate::crypto::cipher::{ControlCipher, DatagramRx, DatagramTx, StreamCipher};
 use crate::engine::context::{
-    Either, ScopeCore, SessionPermit, race2, wait_shutdown, with_deadline,
+    Either, ScopeCore, SessionPermit, race2, wait_shutdown, with_deadline, with_deadline_val,
 };
 use crate::engine::datagram::port::{Binding, PortSlot, SetupReplies};
 use crate::engine::datagram::session::{
@@ -126,7 +126,7 @@ impl StagedStream {
         } = inner;
 
         let clock = Arc::clone(&scope.runtime.clock);
-        let confirm_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+        let confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
         let mut frame_reader = StreamFrameReader::new();
         let mut e2e_scratch = Vec::with_capacity(64);
         let mut chunk_scratch = Vec::with_capacity(64);
@@ -344,7 +344,7 @@ impl StagedDatagram {
         self.inner.as_ref().map_or(0, |i| i.path_id)
     }
 
-    /// Transmits empty `e2e::DG_DATA(seq = 0)` once within `SETUP_TIMEOUT` (no retransmission),
+    /// Transmits empty `e2e::DG_DATA(seq = 0)` once within the scope's setup timeout (no retransmission),
     /// immediately spawns the steady-state Datagram worker, and reports `PathOutcome::Established`.
     pub async fn confirm(mut self) -> Result<E2eDatagram, CoreError> {
         let Some(inner) = self.inner.take() else {
@@ -367,7 +367,7 @@ impl StagedDatagram {
         } = inner;
 
         let clock = Arc::clone(&scope.runtime.clock);
-        let confirm_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+        let confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
         let floor = path_mtu.floor();
         let mut confirm_mtu_watch = binding.mtu_watch();
         let mut shutdown_rx = scope.subscribe_shutdown();
@@ -429,6 +429,7 @@ impl StagedDatagram {
             binding,
             remote_cid,
             mtu_watch,
+            wire_mtu_channel: None,
             tx,
             rx,
             lease,
@@ -513,46 +514,26 @@ async fn fetch_initial_credentials(
     destination: PublicKey,
     endpoint: &str,
     path: &ExplicitPath,
+    shutdown_rx: &mut WatchReceiver<bool>,
 ) -> Result<(Credential, Vec<Credential>), CoreError> {
     let clock = &*scope.runtime.clock;
     let timeout = scope.auth_limits.auth_timeout;
 
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
     // Destination credential first (Spec §6.1 Step 6).
     let dest_dl = clock.now().saturating_add(timeout);
-    let dest_cred = match with_deadline(
-        clock,
-        dest_dl,
-        scope.credentials.credential(CredentialRequest {
-            verifier: destination,
-            target: TargetRef::Endpoint {
-                name: endpoint,
-                plane,
-            },
-            destination,
-            endpoint,
-            path_id: path.id,
-            is_refresh: false,
-            prior: &[],
-        }),
-    )
-    .await
-    {
-        Ok(c) if c.len() <= CREDENTIAL_MAX => c,
-        Ok(_) => return Err(CoreError::credential(CoreError::InvalidParameter)),
-        Err(e) => return Err(CoreError::credential(e)),
-    };
-
-    // Each intermediate hop sequentially (0..N).
-    let mut hop_creds = Vec::with_capacity(path.hops.len());
-    for hop in &path.hops {
-        let dl = clock.now().saturating_add(timeout);
-        let cred = match with_deadline(
+    let dest_cred = match race2(
+        wait_shutdown(shutdown_rx),
+        with_deadline(
             clock,
-            dl,
+            dest_dl,
             scope.credentials.credential(CredentialRequest {
-                verifier: hop.peer,
-                target: TargetRef::Transit {
-                    name: &hop.target,
+                verifier: destination,
+                target: TargetRef::Endpoint {
+                    name: endpoint,
                     plane,
                 },
                 destination,
@@ -561,14 +542,54 @@ async fn fetch_initial_credentials(
                 is_refresh: false,
                 prior: &[],
             }),
+        ),
+    )
+    .await
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(Ok(c)) if c.len() <= CREDENTIAL_MAX => c,
+        Either::Right(Ok(_)) => return Err(CoreError::credential(CoreError::InvalidParameter)),
+        Either::Right(Err(e)) => return Err(CoreError::credential(e)),
+    };
+
+    // Each intermediate hop sequentially (0..N).
+    let mut hop_creds = Vec::with_capacity(path.hops.len());
+    for hop in &path.hops {
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
+        let dl = clock.now().saturating_add(timeout);
+        let cred = match race2(
+            wait_shutdown(shutdown_rx),
+            with_deadline(
+                clock,
+                dl,
+                scope.credentials.credential(CredentialRequest {
+                    verifier: hop.peer,
+                    target: TargetRef::Transit {
+                        name: &hop.target,
+                        plane,
+                    },
+                    destination,
+                    endpoint,
+                    path_id: path.id,
+                    is_refresh: false,
+                    prior: &[],
+                }),
+            ),
         )
         .await
         {
-            Ok(c) if c.len() <= CREDENTIAL_MAX => c,
-            Ok(_) => return Err(CoreError::credential(CoreError::InvalidParameter)),
-            Err(e) => return Err(CoreError::credential(e)),
+            Either::Left(()) => return Err(CoreError::Closed),
+            Either::Right(Ok(c)) if c.len() <= CREDENTIAL_MAX => c,
+            Either::Right(Ok(_)) => return Err(CoreError::credential(CoreError::InvalidParameter)),
+            Either::Right(Err(e)) => return Err(CoreError::credential(e)),
         };
         hop_creds.push(cred);
+    }
+
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
     }
 
     Ok((dest_cred, hop_creds))
@@ -583,6 +604,40 @@ fn validate_path_names(endpoint: &str, path: &ExplicitPath) -> Result<(), CoreEr
         ValidatedName::validate_str(&hop.target)?;
     }
     Ok(())
+}
+
+async fn resolve_path_bounded(
+    scope: &ScopeCore,
+    peer: PublicKey,
+    endpoint: &str,
+    plane: Plane,
+    min_mtu: u16,
+) -> Result<ExplicitPath, CoreError> {
+    // Subscribe BEFORE checking `is_shutting_down()` and BEFORE invoking `path_source`
+    // so concurrent `begin_shutdown()` can never be missed and an already-shutting-down
+    // scope never invokes `resolve_path_with_min_mtu`.
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let clock = &*scope.runtime.clock;
+    let deadline = clock.now().saturating_add(scope.setup_timeout);
+    let resolve_fut = scope
+        .path_source
+        .resolve_path_with_min_mtu(peer, endpoint, plane, min_mtu);
+
+    match with_deadline_val(
+        clock,
+        deadline,
+        race2(wait_shutdown(&mut shutdown_rx), resolve_fut),
+    )
+    .await
+    {
+        Ok(Either::Left(())) => Err(CoreError::Closed),
+        Ok(Either::Right(res)) => res,
+        Err(err) => Err(err),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,12 +661,7 @@ pub(crate) async fn stage_stream(
 
     let path = match explicit_path {
         Some(p) => p,
-        None => {
-            scope
-                .path_source
-                .resolve_path(peer, endpoint, Plane::Stream)
-                .await?
-        }
+        None => resolve_path_bounded(&scope, peer, endpoint, Plane::Stream, STREAM_MIN_MTU).await?,
     };
 
     let path_id = path.id;
@@ -652,11 +702,23 @@ async fn stage_stream_inner(
         return Err(CoreError::MtuTooSmall(carrier_mtu));
     }
 
-    let (dest_cred, hop_creds) =
-        fetch_initial_credentials(&scope, Plane::Stream, peer, endpoint, path).await?;
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let (dest_cred, hop_creds) = fetch_initial_credentials(
+        &scope,
+        Plane::Stream,
+        peer,
+        endpoint,
+        path,
+        &mut shutdown_rx,
+    )
+    .await?;
 
     let clock = Arc::clone(&scope.runtime.clock);
-    let deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+    let deadline = clock.now().saturating_add(scope.setup_timeout);
     let max_attempts = path.hops.len().saturating_add(2);
     let mut cookies: HashMap<usize, Zeroizing<[u8; COOKIE_LEN]>> = HashMap::new();
 
@@ -669,12 +731,25 @@ async fn stage_stream_inner(
     let mut established_parts: Option<EstablishedStreamParts> = None;
 
     for _attempt in 0..max_attempts {
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
         if clock.now() >= deadline {
             return Err(CoreError::Timeout);
         }
 
-        let stream =
-            with_deadline(&*clock, deadline, carrier.dial_stream(&path.first_locator)).await?;
+        let stream = match race2(
+            wait_shutdown(&mut shutdown_rx),
+            with_deadline(&*clock, deadline, carrier.dial_stream(&path.first_locator)),
+        )
+        .await
+        {
+            Either::Left(()) => return Err(CoreError::Closed),
+            Either::Right(res) => res?,
+        };
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
         let caps = stream.caps();
         let origin_local_mtu = caps.mtu();
         if origin_local_mtu < min_mtu {
@@ -708,8 +783,24 @@ async fn stage_stream_inner(
             wall_time_ms: scope.runtime.wall_time_ms(),
         })?;
 
-        with_deadline(&*clock, deadline, write_frame(&mut *writer, &flight, &*clock)).await?;
-        let reply = read_setup_reply(&mut *reader, &*clock, deadline).await?;
+        match race2(
+            wait_shutdown(&mut shutdown_rx),
+            with_deadline(&*clock, deadline, write_frame(&mut *writer, &flight, &*clock)),
+        )
+        .await
+        {
+            Either::Left(()) => return Err(CoreError::Closed),
+            Either::Right(res) => res?,
+        }
+        let reply = match race2(
+            wait_shutdown(&mut shutdown_rx),
+            read_setup_reply(&mut *reader, &*clock, deadline),
+        )
+        .await
+        {
+            Either::Left(()) => return Err(CoreError::Closed),
+            Either::Right(res) => res?,
+        };
 
         match reply {
             StreamSetupReply::Err(frame) => {
@@ -728,6 +819,10 @@ async fn stage_stream_inner(
                 break;
             }
         }
+    }
+
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
     }
 
     let Some((est, reader, writer, mtu_watch)) = established_parts else {
@@ -804,10 +899,8 @@ pub(crate) async fn stage_datagram(
     let path = match explicit_path {
         Some(p) => p,
         None => {
-            scope
-                .path_source
-                .resolve_path(peer, endpoint, Plane::Datagram)
-                .await?
+            let effective_min_mtu = caller_min_mtu.max(DATAGRAM_MIN_MTU);
+            resolve_path_bounded(&scope, peer, endpoint, Plane::Datagram, effective_min_mtu).await?
         }
     };
 
@@ -859,14 +952,37 @@ async fn stage_datagram_inner(
         return Err(CoreError::MtuTooSmall(carrier_mtu));
     }
 
-    let (dest_cred, hop_creds) =
-        fetch_initial_credentials(&scope, Plane::Datagram, peer, endpoint, path).await?;
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let (dest_cred, hop_creds) = fetch_initial_credentials(
+        &scope,
+        Plane::Datagram,
+        peer,
+        endpoint,
+        path,
+        &mut shutdown_rx,
+    )
+    .await?;
 
     let clock = Arc::clone(&scope.runtime.clock);
-    let deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+    let deadline = clock.now().saturating_add(scope.setup_timeout);
 
     // Open first_channel link ONCE before the cookie-retry loop and reuse ONE Binding across retries (Spec §6.1).
-    let link = with_deadline(&*clock, deadline, carrier.open_link(&path.first_locator)).await?;
+    let link = match race2(
+        wait_shutdown(&mut shutdown_rx),
+        with_deadline(&*clock, deadline, carrier.open_link(&path.first_locator)),
+    )
+    .await
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    };
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
     let (port, _port_hold) = ports.attach_outbound(link)?;
     let binding = port.bind(Some(Arc::clone(&scope.metrics)))?;
 
@@ -875,6 +991,9 @@ async fn stage_datagram_inner(
     let mut established: Option<OriginEstablished> = None;
 
     for _attempt in 0..max_attempts {
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
         if clock.now() >= deadline {
             return Err(CoreError::Timeout);
         }
@@ -910,10 +1029,29 @@ async fn stage_datagram_inner(
         })?;
 
         let mut state_slot = Some(origin_state);
-        let mut replies = SetupReplies::send(&binding, &flight, &*clock, deadline).await?;
+        let mut replies = match race2(
+            wait_shutdown(&mut shutdown_rx),
+            SetupReplies::send(&binding, &flight, &*clock, deadline),
+        )
+        .await
+        {
+            Either::Left(()) => return Err(CoreError::Closed),
+            Either::Right(res) => res?,
+        };
 
         let retry_cookie = loop {
-            let pkt = replies.next_reply(deadline).await?;
+            if scope.is_shutting_down() {
+                return Err(CoreError::Closed);
+            }
+            let pkt = match race2(
+                wait_shutdown(&mut shutdown_rx),
+                replies.next_reply(deadline),
+            )
+            .await
+            {
+                Either::Left(()) => return Err(CoreError::Closed),
+                Either::Right(res) => res?,
+            };
             let bytes = pkt.payload();
             let Some(&op) = bytes.first() else {
                 continue;
@@ -967,6 +1105,10 @@ async fn stage_datagram_inner(
             continue;
         }
         break;
+    }
+
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
     }
 
     let Some(est) = established else {

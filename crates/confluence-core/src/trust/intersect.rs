@@ -50,11 +50,13 @@ pub(crate) fn intersect_leases(mut local: Lease, external: Lease) -> Lease {
         (None, None) => None,
     };
     local.guards.extend(external.guards);
+    local.lease_guards.extend(external.lease_guards);
     let extensions = local.extensions.merge_prefer_self(&external.extensions);
     Lease {
         ttl,
         gate,
         guards: local.guards,
+        lease_guards: local.lease_guards,
         extensions,
     }
 }
@@ -63,8 +65,10 @@ pub(crate) fn intersect_leases(mut local: Lease, external: Lease) -> Lease {
 /// `external` verifier (Spec §7.2).
 ///
 /// - Evaluates `local` FIRST; if `local` denies, `external` is never called.
-/// - Intersects granted leases: `min(ttl)`, fail-closed `IntersectGate`, concatenated `guards`,
-///   and `AuthExtensions` merged with `local`-key precedence.
+/// - Intersects granted leases: `min(ttl)`, fail-closed `IntersectGate`, concatenated
+///   session-scoped `guards` (strictly preserved across renewals), concatenated epoch-scoped
+///   `lease_guards` (atomically replaced on the next committed renewal), and `AuthExtensions`
+///   merged with `local`-key precedence.
 /// - Collects both `revocation_streams()` vectors directly with zero intermediate tasks.
 pub struct IntersectAuthorizer {
     local: Arc<dyn Authorizer>,
@@ -111,7 +115,7 @@ mod tests {
     use crate::error::CoreError;
     use crate::seam::auth::revocation_channel;
     use crate::testing::TestSpawner;
-    use crate::types::{Plane, PublicKey, TargetRef};
+    use crate::types::{Plane, PublicationId, PublicKey, SessionId, TargetRef};
 
     #[derive(Clone)]
     struct FixedLeaseSpec {
@@ -168,15 +172,17 @@ mod tests {
     #[test]
     fn intersect_authorizer_enforces_local_veto_and_merges_with_local_precedence() {
         let spawner = TestSpawner::new();
-        let req = AuthRequest {
-            peer: PublicKey::from_bytes([9u8; 32]),
-            target: TargetRef::Endpoint {
+        let req = AuthRequest::new(
+            PublicKey::from_bytes([9u8; 32]),
+            TargetRef::Endpoint {
                 name: "ep",
                 plane: Plane::Datagram,
             },
-            credential: &[],
-            is_renewal: false,
-        };
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        );
 
         // Case 1: local veto short-circuits without calling external.
         let local_calls = Arc::new(AtomicUsize::new(0));
@@ -261,5 +267,134 @@ mod tests {
             gate.charge_stream(Direction::Ingress, 100),
             StreamAction::Delay(Duration::from_millis(50))
         );
+    }
+
+    #[test]
+    fn intersect_authorizer_lease_guards_host_sovereignty_and_busy_rollback() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::testing::VirtualClock;
+        use crate::trust::lease::LeaseHandle;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct GuardAuth {
+            attach_session_on_init: Option<Arc<AtomicUsize>>,
+            attach_lease_guard: Option<Arc<AtomicUsize>>,
+            return_busy: Arc<AtomicBool>,
+        }
+
+        impl Authorizer for GuardAuth {
+            fn authorize<'a>(
+                &'a self,
+                req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                Box::pin(async move {
+                    if self.return_busy.load(Ordering::Acquire) {
+                        return Err(AuthDenied::Busy);
+                    }
+                    let mut lease = Lease::new(Duration::from_secs(30));
+                    if !req.is_renewal {
+                        if let Some(ref c) = self.attach_session_on_init {
+                            lease = lease.with_guard(DropCounter(Arc::clone(c)));
+                        }
+                    }
+                    if let Some(ref c) = self.attach_lease_guard {
+                        lease = lease.with_lease_guard(DropCounter(Arc::clone(c)));
+                    }
+                    Ok(lease)
+                })
+            }
+        }
+
+        let spawner = TestSpawner::new();
+        let clock = VirtualClock::new();
+        let peer = PublicKey::from_bytes([0x55; 32]);
+        let req_init = AuthRequest::new(
+            peer,
+            TargetRef::Endpoint {
+                name: "ep",
+                plane: Plane::Datagram,
+            },
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        );
+        let mut req_renew = req_init;
+        req_renew.is_renewal = true;
+
+        let local_session_drops = Arc::new(AtomicUsize::new(0));
+        let local_lease_drops = Arc::new(AtomicUsize::new(0));
+        let ext_lease_drops = Arc::new(AtomicUsize::new(0));
+        let ext_busy = Arc::new(AtomicBool::new(false));
+
+        let combined = IntersectAuthorizer::new(
+            Arc::new(GuardAuth {
+                attach_session_on_init: Some(Arc::clone(&local_session_drops)),
+                attach_lease_guard: Some(Arc::clone(&local_lease_drops)),
+                return_busy: Arc::new(AtomicBool::new(false)),
+            }),
+            Arc::new(GuardAuth {
+                attach_session_on_init: None,
+                attach_lease_guard: Some(Arc::clone(&ext_lease_drops)),
+                return_busy: Arc::clone(&ext_busy),
+            }),
+        );
+
+        // Initial setup: local attaches 1 session guard + 1 lease_guard, external attaches 1 lease_guard.
+        let init_lease = spawner
+            .try_block_on(combined.authorize(req_init))
+            .unwrap()
+            .unwrap();
+        let handle =
+            LeaseHandle::new(peer, init_lease, Duration::from_secs(60), clock).unwrap();
+        assert_eq!(local_session_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(local_lease_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(ext_lease_drops.load(Ordering::SeqCst), 0);
+
+        // Renewal 1 succeeds: both local and external prior lease_guards drop atomically,
+        // while local's session-scoped guard MUST stay alive (Host Sovereignty)!
+        let r1 = spawner
+            .try_block_on(combined.authorize(req_renew))
+            .unwrap()
+            .unwrap();
+        handle
+            .renew_lease_with_max_ttl(r1, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(local_session_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(local_lease_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(ext_lease_drops.load(Ordering::SeqCst), 1);
+
+        // Renewal 2: local succeeds with a new lease_guard, then external returns AuthDenied::Busy!
+        // Local's uncommitted lease_guard MUST drop immediately while active LeaseHandle keeps
+        // its committed epoch-1 local & external lease_guards intact!
+        ext_busy.store(true, Ordering::Release);
+        assert!(matches!(
+            spawner.try_block_on(combined.authorize(req_renew)),
+            Some(Err(AuthDenied::Busy))
+        ));
+        assert_eq!(
+            local_lease_drops.load(Ordering::SeqCst),
+            2,
+            "local's uncommitted lease_guard must drop immediately on external Busy"
+        );
+        assert_eq!(
+            ext_lease_drops.load(Ordering::SeqCst),
+            1,
+            "committed external lease_guard must remain intact on failed renewal"
+        );
+        assert_eq!(local_session_drops.load(Ordering::SeqCst), 0);
+
+        // Session close: drops local session guard + committed epoch-1 local & external lease_guards.
+        drop(handle);
+        assert_eq!(local_session_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(local_lease_drops.load(Ordering::SeqCst), 3);
+        assert_eq!(ext_lease_drops.load(Ordering::SeqCst), 2);
     }
 }

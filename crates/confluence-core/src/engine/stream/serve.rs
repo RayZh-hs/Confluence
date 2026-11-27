@@ -5,7 +5,7 @@ use core::future::{Future, poll_fn};
 use core::task::Poll;
 use std::sync::Arc;
 
-use crate::constants::{CLOSE_SEND_TIMEOUT, SETUP_TIMEOUT, ST_OVERHEAD, STREAM_CHUNK};
+use crate::constants::{CLOSE_SEND_TIMEOUT, ST_OVERHEAD, STREAM_CHUNK};
 use crate::crypto::cipher::StreamCipher;
 use crate::engine::admission::AdmittedEndpoint;
 use crate::engine::context::{
@@ -76,13 +76,25 @@ pub(crate) async fn serve_stream_destination(
     }
     .encode_base(&reply);
 
-    let confirm_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
-    with_deadline(
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+
+    let confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
+    match with_deadline_val(
         &*clock,
         confirm_deadline,
-        write_frame(&mut *writer, &ok_wire, &*clock),
+        race2(
+            wait_shutdown(&mut shutdown_rx),
+            write_frame(&mut *writer, &ok_wire, &*clock),
+        ),
     )
-    .await?;
+    .await?
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    }
 
     let mut tx_cipher = StreamCipher::new(session_keys.tx_key());
     let mut rx_cipher = StreamCipher::new(session_keys.rx_key());
@@ -90,7 +102,6 @@ pub(crate) async fn serve_stream_destination(
     let mut frame_reader = StreamFrameReader::new();
     let mut e2e_scratch = Vec::with_capacity(64);
     let mut chunk_scratch = Vec::with_capacity(64);
-    let mut shutdown_rx = scope.subscribe_shutdown();
 
     let negotiated_mtu = forwarded_mtu;
     let max_write_size =
@@ -161,7 +172,10 @@ pub(crate) async fn serve_stream_destination(
         }
     };
 
-    // Step 2: Re-check lease & live MTU, then release AwaitingConfirm permits!
+    // Step 2: Re-check shutdown, lease & live MTU, then release AwaitingConfirm permits!
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
     lease.remaining()?;
     let cur_mtu = mtu_watch.current();
     if cur_mtu < floor {
@@ -178,15 +192,36 @@ pub(crate) async fn serve_stream_destination(
             match gate.charge_stream(Direction::Ingress, data.len()) {
                 StreamAction::Allow => {}
                 StreamAction::Delay(d) => {
-                    if let Err(err) = sleep_paced(d, &*clock, &lease, &mut mtu_watch, floor).await {
-                        send_best_effort_terminal_close(
-                            &mut *writer,
-                            &mut terminal_ctrl,
-                            &err,
-                            &*clock,
-                        )
-                        .await;
-                        return Err(err);
+                    if scope.is_shutting_down() {
+                        return Err(CoreError::Closed);
+                    }
+                    match race2(
+                        wait_shutdown(&mut shutdown_rx),
+                        sleep_paced(d, &*clock, &lease, &mut mtu_watch, floor),
+                    )
+                    .await
+                    {
+                        Either::Left(()) => {
+                            // Local shutdown cancellation: skip `CLOSE_SEND_TIMEOUT` (50 ms)
+                            // terminal close wait so `SessionPermit` drains in 0 ms even on
+                            // stalled carrier writers.
+                            return Err(CoreError::Closed);
+                        }
+                        Either::Right(Ok(())) => {}
+                        Either::Right(Err(err)) => {
+                            if !(err == CoreError::Closed && scope.is_shutting_down()) {
+                                send_best_effort_terminal_close(
+                                    &mut *writer,
+                                    &mut terminal_ctrl,
+                                    &err,
+                                    &*clock,
+                                    &scope,
+                                    &mut shutdown_rx,
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 StreamAction::Close(err) => {
@@ -195,6 +230,8 @@ pub(crate) async fn serve_stream_destination(
                         &mut terminal_ctrl,
                         &err,
                         &*clock,
+                        &scope,
+                        &mut shutdown_rx,
                     )
                     .await;
                     return Err(err);
@@ -203,38 +240,86 @@ pub(crate) async fn serve_stream_destination(
         }
     }
 
-    // Step 4: Invoke EndpointHandler::open strictly AFTER confirmation, bounded by SETUP_TIMEOUT,
-    // lease.cancelled(), and mtu < floor (Spec §6.3 Step 4).
-    let open_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
-    let open_res = with_deadline(
+    // Steps 4–5: Single unified post-confirmation budget (`<= scope.setup_timeout`) covering
+    // BOTH `StreamEndpointHandler::open` and `OPEN_OK` transmission, raced against
+    // `wait_shutdown`, `lease.cancelled()`, and `mtu < floor` (Spec §6.3 Steps 4–5).
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+    let post_confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
+    let open_res = with_deadline_val(
         &*clock,
-        open_deadline,
-        race_session_guards(
-            handler.open(lease.session_auth()),
-            &lease,
-            &mut mtu_watch,
-            floor,
+        post_confirm_deadline,
+        race2(
+            wait_shutdown(&mut shutdown_rx),
+            race_session_guards(
+                handler.open(lease.session_auth()),
+                &lease,
+                &mut mtu_watch,
+                floor,
+            ),
         ),
     )
     .await;
 
     let app_stream = match open_res {
-        Ok(s) => s,
-        Err(err) => {
-            // Map lease cancel / MTU floor / timeout / handler errors to TARGET_* (Spec §6.3 Step 4).
-            let status = if !lease.is_active() || mtu_watch.current() < floor {
-                StreamOpenStatus::TargetUnreachable
-            } else {
-                StreamOpenStatus::from_handler_error(&err)
-            };
-            let dl = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
-            let _ = with_deadline(
+        Ok(Either::Left(())) => return Err(CoreError::Closed),
+        Ok(Either::Right(Ok(s))) => s,
+        Ok(Either::Right(Err(err))) => {
+            if err == CoreError::Closed && scope.is_shutting_down() {
+                return Err(CoreError::Closed);
+            }
+            send_target_error_and_shutdown(
+                &mut *writer,
+                &mut tx_cipher,
+                &lease,
+                &mtu_watch,
+                floor,
+                &err,
                 &*clock,
-                dl,
+                &scope,
+                &mut shutdown_rx,
+                &mut e2e_scratch,
+                &mut chunk_scratch,
+            )
+            .await;
+            return Err(err);
+        }
+        Err(err) => {
+            send_target_error_and_shutdown(
+                &mut *writer,
+                &mut tx_cipher,
+                &lease,
+                &mtu_watch,
+                floor,
+                &err,
+                &*clock,
+                &scope,
+                &mut shutdown_rx,
+                &mut e2e_scratch,
+                &mut chunk_scratch,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    if scope.is_shutting_down() {
+        drop(app_stream);
+        return Err(CoreError::Closed);
+    }
+
+    // Step 5: Send OPEN_OK (empty body) within the SAME unified `post_confirm_deadline`.
+    match with_deadline_val(
+        &*clock,
+        post_confirm_deadline,
+        race2(
+            wait_shutdown(&mut shutdown_rx),
+            race_session_guards(
                 write_e2e_record(
                     &mut *writer,
                     &mut tx_cipher,
-                    status.opcode(),
+                    e2e_st::OPEN_OK,
                     &[],
                     mtu_watch.current(),
                     floor,
@@ -242,36 +327,20 @@ pub(crate) async fn serve_stream_destination(
                     &mut e2e_scratch,
                     &mut chunk_scratch,
                 ),
-            )
-            .await;
-            let _ = with_deadline(&*clock, clock.now().saturating_add(CLOSE_SEND_TIMEOUT), writer.shutdown()).await;
-            return Err(err);
-        }
-    };
-
-    // Step 5: Send OPEN_OK (empty body, bounded by SETUP_TIMEOUT).
-    let ok_send_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
-    with_deadline(
-        &*clock,
-        ok_send_deadline,
-        race_session_guards(
-            write_e2e_record(
-                &mut *writer,
-                &mut tx_cipher,
-                e2e_st::OPEN_OK,
-                &[],
-                mtu_watch.current(),
+                &lease,
+                &mut mtu_watch,
                 floor,
-                &*clock,
-                &mut e2e_scratch,
-                &mut chunk_scratch,
             ),
-            &lease,
-            &mut mtu_watch,
-            floor,
         ),
     )
-    .await?;
+    .await?
+    {
+        Either::Left(()) => {
+            drop(app_stream);
+            return Err(CoreError::Closed);
+        }
+        Either::Right(res) => res?,
+    }
 
     scope
         .metrics
@@ -306,28 +375,109 @@ pub(crate) async fn serve_stream_destination(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
+    writer: &mut W,
+    tx_cipher: &mut StreamCipher,
+    lease: &crate::trust::lease::LeaseHandle,
+    mtu_watch: &MtuWatch,
+    floor: u16,
+    err: &CoreError,
+    clock: &dyn crate::runtime::Clock,
+    scope: &ScopeCore,
+    shutdown_rx: &mut WatchReceiver<bool>,
+    e2e_scratch: &mut Vec<u8>,
+    chunk_scratch: &mut Vec<u8>,
+) {
+    if scope.is_shutting_down() {
+        return;
+    }
+    // Map lease cancel / MTU floor / timeout / handler errors to TARGET_* (Spec §6.3 Step 4).
+    let status = if !lease.is_active() || mtu_watch.current() < floor {
+        StreamOpenStatus::TargetUnreachable
+    } else {
+        StreamOpenStatus::from_handler_error(err)
+    };
+    let dl = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
+    if matches!(
+        race2(
+            wait_shutdown(shutdown_rx),
+            with_deadline(
+                clock,
+                dl,
+                write_e2e_record(
+                    writer,
+                    tx_cipher,
+                    status.opcode(),
+                    &[],
+                    mtu_watch.current(),
+                    floor,
+                    clock,
+                    e2e_scratch,
+                    chunk_scratch,
+                ),
+            ),
+        )
+        .await,
+        Either::Left(())
+    ) {
+        return;
+    }
+    if scope.is_shutting_down() {
+        return;
+    }
+    let _ = race2(
+        wait_shutdown(shutdown_rx),
+        with_deadline(
+            clock,
+            clock.now().saturating_add(CLOSE_SEND_TIMEOUT),
+            writer.shutdown(),
+        ),
+    )
+    .await;
+}
+
 async fn send_best_effort_terminal_close<W: StreamWrite + ?Sized>(
     writer: &mut W,
     terminal_ctrl: &mut crate::crypto::cipher::ControlCipher,
     err: &CoreError,
     clock: &dyn crate::runtime::Clock,
+    scope: &ScopeCore,
+    shutdown_rx: &mut WatchReceiver<bool>,
 ) {
+    if scope.is_shutting_down() {
+        return;
+    }
     if *err != CoreError::Closed {
         let payload = encode_wire_error_bytes(err);
         if let Ok(sealed) = terminal_ctrl.seal(outer::ST_CLOSE, &payload) {
             let dl = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
-            let _ = with_deadline(
-                clock,
-                dl,
-                write_hop_control(writer, outer::ST_CLOSE, 0, &sealed, clock),
-            )
-            .await;
+            if matches!(
+                race2(
+                    wait_shutdown(shutdown_rx),
+                    with_deadline(
+                        clock,
+                        dl,
+                        write_hop_control(writer, outer::ST_CLOSE, 0, &sealed, clock),
+                    ),
+                )
+                .await,
+                Either::Left(())
+            ) {
+                return;
+            }
         }
     }
-    let _ = with_deadline(
-        clock,
-        clock.now().saturating_add(CLOSE_SEND_TIMEOUT),
-        writer.shutdown(),
+    if scope.is_shutting_down() {
+        return;
+    }
+    let _ = race2(
+        wait_shutdown(shutdown_rx),
+        with_deadline(
+            clock,
+            clock.now().saturating_add(CLOSE_SEND_TIMEOUT),
+            writer.shutdown(),
+        ),
     )
     .await;
 }

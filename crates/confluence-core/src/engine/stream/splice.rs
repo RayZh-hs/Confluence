@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::constants::{
-    CLOSE_SEND_TIMEOUT, MAX_CONTROL, SETUP_TIMEOUT, ST_HOP_HEADER, STREAM_CHUNK,
-    STREAM_SPLICE_QUANTUM,
+    CLOSE_SEND_TIMEOUT, MAX_CONTROL, ST_HOP_HEADER, STREAM_CHUNK, STREAM_SPLICE_QUANTUM,
 };
 use crate::crypto::cipher::ControlCipher;
 use crate::engine::admission::AdmittedTransit;
@@ -63,7 +62,11 @@ pub(crate) async fn handle_stream_transit(
     node_pending_permit: Option<NodePendingPermit>,
 ) -> Result<(), CoreError> {
     let clock = Arc::clone(&scope.runtime.clock);
-    let setup_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+    let setup_deadline = clock.now().saturating_add(scope.setup_timeout);
 
     let AdmittedTransit {
         peer,
@@ -78,13 +81,17 @@ pub(crate) async fn handle_stream_transit(
     } = admitted;
 
     type EstablishedDownstream = (
+        Vec<u8>,
         Box<dyn StreamRead>,
         Box<dyn StreamWrite>,
         MtuWatch,
         SessionPermit,
     );
     let pre_ok: Result<Option<EstablishedDownstream>, CoreError> = async {
-        // Step 1: Open downstream stream racing lease.cancelled(), SETUP_TIMEOUT, and left MTU floor.
+        // Step 1: Open downstream stream racing wait_shutdown, lease.cancelled(), setup_deadline, and left MTU floor.
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
         lease.remaining()?;
         let cur_left_mtu = left_mtu_watch.sample();
         if cur_left_mtu < floor {
@@ -94,22 +101,31 @@ pub(crate) async fn handle_stream_transit(
             &*clock,
             setup_deadline,
             race2(
+                wait_shutdown(&mut shutdown_rx),
                 race2(
-                    lease.cancelled(),
-                    wait_mtu_below_floor(&mut left_mtu_watch, floor),
+                    race2(
+                        lease.cancelled(),
+                        wait_mtu_below_floor(&mut left_mtu_watch, floor),
+                    ),
+                    handler.open(&subtarget, lease.session_auth()),
                 ),
-                handler.open(&subtarget, lease.session_auth()),
             ),
         )
         .await
         {
-            Ok(Either::Right(Ok(stream))) => stream,
-            Ok(Either::Right(Err(err))) => return Err(err),
-            Ok(Either::Left(Either::Left(err))) => return Err(err),
-            Ok(Either::Left(Either::Right(mtu))) => return Err(CoreError::MtuTooSmall(mtu)),
+            Ok(Either::Left(())) => return Err(CoreError::Closed),
+            Ok(Either::Right(Either::Right(Ok(stream)))) => stream,
+            Ok(Either::Right(Either::Right(Err(err)))) => return Err(err),
+            Ok(Either::Right(Either::Left(Either::Left(err)))) => return Err(err),
+            Ok(Either::Right(Either::Left(Either::Right(mtu)))) => {
+                return Err(CoreError::MtuTooSmall(mtu));
+            }
             Err(err) => return Err(err),
         };
 
+        if scope.is_shutting_down() {
+            return Err(CoreError::Closed);
+        }
         lease.remaining()?;
 
         let right_caps = right_stream.caps();
@@ -123,7 +139,7 @@ pub(crate) async fn handle_stream_transit(
 
         let (mut right_r, mut right_w) = right_stream.into_halves();
 
-        // Step 2: Forward rewritten SETUP_FWD downstream and read reply racing lease + SETUP_TIMEOUT.
+        // Step 2: Forward rewritten SETUP_FWD downstream and read reply racing wait_shutdown + lease + setup_deadline.
         let fwd = HopSetupRewrite::rewrite_forward(
             hdr_max_mtu,
             cur_inbound_mtu,
@@ -135,43 +151,65 @@ pub(crate) async fn handle_stream_transit(
             &*clock,
             setup_deadline,
             race2(
-                lease.cancelled(),
-                async {
+                wait_shutdown(&mut shutdown_rx),
+                race2(lease.cancelled(), async {
                     write_frame(&mut *right_w, &fwd, &*clock).await?;
                     read_setup_reply(&mut *right_r, &*clock, setup_deadline).await
-                },
+                }),
             ),
         )
         .await
         {
-            Ok(Either::Right(Ok(reply))) => reply,
-            Ok(Either::Right(Err(err))) => return Err(err),
-            Ok(Either::Left(err)) => return Err(err),
+            Ok(Either::Left(())) => return Err(CoreError::Closed),
+            Ok(Either::Right(Either::Right(Ok(reply)))) => reply,
+            Ok(Either::Right(Either::Right(Err(err)))) => return Err(err),
+            Ok(Either::Right(Either::Left(err))) => return Err(err),
             Err(err) => return Err(err),
         };
 
         match reply {
             StreamSetupReply::Err(err_frame) => {
+                if scope.is_shutting_down() {
+                    return Err(CoreError::Closed);
+                }
                 let rewritten = HopSetupRewrite::rewrite_err(&err_frame, Cid::UNBOUND)?;
-                let _ = with_deadline(
-                    &*clock,
-                    setup_deadline,
-                    write_frame(&mut *left_w, &rewritten, &*clock),
+                match race2(
+                    wait_shutdown(&mut shutdown_rx),
+                    with_deadline(
+                        &*clock,
+                        setup_deadline,
+                        write_frame(&mut *left_w, &rewritten, &*clock),
+                    ),
                 )
-                .await;
-                Ok(None)
+                .await
+                {
+                    Either::Left(()) => Err(CoreError::Closed),
+                    Either::Right(_) => Ok(None),
+                }
             }
             StreamSetupReply::Cookie(cookie_frame) => {
+                if scope.is_shutting_down() {
+                    return Err(CoreError::Closed);
+                }
                 let rewritten = HopSetupRewrite::rewrite_cookie(&cookie_frame, Cid::UNBOUND)?;
-                let _ = with_deadline(
-                    &*clock,
-                    setup_deadline,
-                    write_frame(&mut *left_w, &rewritten, &*clock),
+                match race2(
+                    wait_shutdown(&mut shutdown_rx),
+                    with_deadline(
+                        &*clock,
+                        setup_deadline,
+                        write_frame(&mut *left_w, &rewritten, &*clock),
+                    ),
                 )
-                .await;
-                Ok(None)
+                .await
+                {
+                    Either::Left(()) => Err(CoreError::Closed),
+                    Either::Right(_) => Ok(None),
+                }
             }
             StreamSetupReply::Ok(mut ok_wire) => {
+                if scope.is_shutting_down() {
+                    return Err(CoreError::Closed);
+                }
                 let ttl_ms = u64::try_from(lease.remaining()?.as_millis())
                     .unwrap_or(u64::MAX)
                     .max(1);
@@ -195,35 +233,63 @@ pub(crate) async fn handle_stream_transit(
 
                 let session_permit = scope.try_acquire_session(Plane::Stream, Role::Transit)?;
 
-                with_deadline(
-                    &*clock,
-                    setup_deadline,
-                    write_frame(&mut *left_w, &ok_wire, &*clock),
-                )
-                .await?;
-
-                Ok(Some((right_r, right_w, right_mtu_watch, session_permit)))
+                Ok(Some((
+                    ok_wire,
+                    right_r,
+                    right_w,
+                    right_mtu_watch,
+                    session_permit,
+                )))
             }
         }
     }
     .await;
 
-    let Some((right_r, right_w, right_mtu_watch, session_permit)) = (match pre_ok {
+    let Some((ok_wire, right_r, right_w, right_mtu_watch, session_permit)) = (match pre_ok {
         Ok(opt) => opt,
         Err(err) => {
-            let (code, arg) = encode_wire_error(&err);
-            let frame = SetupErrFrame {
-                distance: 0,
-                target_cid: Cid::UNBOUND,
-                body: hop_key.seal_setup_error(code, arg),
+            if err == CoreError::Closed && scope.is_shutting_down() {
+                return Err(CoreError::Closed);
             }
-            .encode();
-            write_frame_best_effort(&mut *left_w, &frame, &*clock).await;
+            if !scope.is_shutting_down() {
+                let (code, arg) = encode_wire_error(&err);
+                let frame = SetupErrFrame {
+                    distance: 0,
+                    target_cid: Cid::UNBOUND,
+                    body: hop_key.seal_setup_error(code, arg),
+                }
+                .encode();
+                let _ = race2(
+                    wait_shutdown(&mut shutdown_rx),
+                    write_frame_best_effort(&mut *left_w, &frame, &*clock),
+                )
+                .await;
+            }
             return Err(err);
         }
     }) else {
         return Ok(());
     };
+
+    // Transmit rewritten `SETUP_OK` strictly OUTSIDE the `pre_ok` `SETUP_ERR` fallback so any
+    // failure, timeout, or local shutdown cancellation returns immediately WITHOUT ever writing
+    // `SETUP_ERR` onto a potentially partially-written `SETUP_OK` frame on `left_w`.
+    if scope.is_shutting_down() {
+        return Err(CoreError::Closed);
+    }
+    match with_deadline_val(
+        &*clock,
+        setup_deadline,
+        race2(
+            wait_shutdown(&mut shutdown_rx),
+            write_frame(&mut *left_w, &ok_wire, &*clock),
+        ),
+    )
+    .await?
+    {
+        Either::Left(()) => return Err(CoreError::Closed),
+        Either::Right(res) => res?,
+    }
 
     // Release setup permits BEFORE entering steady-state splice.
     drop(pending_setup);
@@ -687,6 +753,10 @@ async fn run_stream_splice(
                                 pending_renew_ack = Some(ack_id);
                             }
                             VerifierRenewalAction::AuthorizeNew(new_id) => {
+                                let Some((session_id, publication_id)) = lease.verifier_ids()
+                                else {
+                                    break Err(CoreError::Closed);
+                                };
                                 let cred = match Credential::from_slice(cred_slice) {
                                     Ok(c) => c,
                                     Err(_) => break Err(CoreError::Malformed),
@@ -704,6 +774,8 @@ async fn run_stream_splice(
                                             },
                                             credential: cred.as_bytes(),
                                             is_renewal: true,
+                                            session_id,
+                                            publication_id,
                                         })
                                         .await;
                                     (new_id, res)

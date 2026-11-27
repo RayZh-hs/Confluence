@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use crate::constants::{DEFAULT_MAX_DATAGRAM_PORTS, DEFAULT_NODE_MAX_PENDING};
 use crate::engine::context::{NodePendingGate, ScopeCore, ScopeResolver};
 use crate::engine::datagram::inbound::InboundDatagramDispatcher;
-use crate::engine::datagram::port::{PortMetricOwner, PortRegistry};
+use crate::engine::datagram::port::{DetachTarget, PortMetricOwner, PortRegistry};
 use crate::engine::stream::spawn_inbound_stream;
 use crate::error::CoreError;
 use crate::host::scope::ScopeInstance;
@@ -22,7 +22,7 @@ use crate::seam::channel::{
     BoxedStream, DatagramIngress, DatagramLink, DatagramListener, IntoStreamHalves, StreamListener,
 };
 use crate::stats::{NodeMetrics, NodeStats};
-use crate::types::ScopeKid;
+use crate::types::{LinkId, ScopeKid};
 
 static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -114,7 +114,10 @@ impl NodeBuilder {
             limits,
             metrics,
             pending,
-            membership: Mutex::new(HashMap::new()),
+            membership: Mutex::new(NodeMembership {
+                scopes: HashMap::new(),
+                shutting_down: false,
+            }),
             scope_cores,
             resolver,
             ports,
@@ -160,6 +163,11 @@ impl ScopeResolver for NodeScopeResolver {
     }
 }
 
+struct NodeMembership {
+    scopes: HashMap<ScopeKid, Arc<ScopeInstance>>,
+    shutting_down: bool,
+}
+
 /// Multi-scope runtime container mounting isolated [`ScopeInstance`]s behind shared listeners.
 pub struct Node {
     id: u64,
@@ -167,8 +175,8 @@ pub struct Node {
     limits: NodeLimits,
     metrics: Arc<NodeMetrics>,
     pending: Arc<NodePendingGate>,
-    /// Lock Level 1: serializes scope mounting/unmounting and port adoption.
-    membership: Mutex<HashMap<ScopeKid, Arc<ScopeInstance>>>,
+    /// Lock Level 1: serializes scope mounting/unmounting, shutdown fencing, and port adoption.
+    membership: Mutex<NodeMembership>,
     scope_cores: Arc<RwLock<HashMap<ScopeKid, Arc<ScopeCore>>>>,
     resolver: Arc<NodeScopeResolver>,
     ports: Arc<PortRegistry>,
@@ -250,6 +258,7 @@ impl Node {
     /// Mounts `scope` onto this `Node` (Spec §8.2 Rules 1, 2, 4).
     ///
     /// - Enforces exact `Arc::ptr_eq` shared [`crate::runtime::Clock`] identity (`InvalidParameter`).
+    /// - Atomically rejects mounts once [`Self::begin_shutdown_all`] has been called (`Closed`).
     /// - Atomically claims single-Node membership at `scope` (`AlreadyPublished` on concurrent mount).
     /// - Rejects duplicate `PublicKey` or duplicate `ScopeKid` (`AlreadyPublished`).
     /// - Atomically validates capacity (`Busy`) and non-conflicting `LinkId`s (`AlreadyPublished`)
@@ -261,14 +270,20 @@ impl Node {
         }
 
         // Lock Level 1: membership.
-        let mut mounted = self
+        let mut membership = self
             .membership
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        if membership.shutting_down {
+            return Err(CoreError::Closed);
+        }
+
         let kid = scope.scope_kid();
         let pk = scope.public_key();
-        if mounted.contains_key(&kid) || mounted.values().any(|s| s.public_key() == pk) {
+        if membership.scopes.contains_key(&kid)
+            || membership.scopes.values().any(|s| s.public_key() == pk)
+        {
             return Err(CoreError::AlreadyPublished);
         }
 
@@ -286,19 +301,42 @@ impl Node {
         })?;
 
         claim.commit();
-        mounted.insert(kid, scope);
+        membership.scopes.insert(kid, scope);
         self.metrics.mounted_scopes.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Returns the mounted [`ScopeInstance`] identified by `kid`, if currently mounted on this `Node`.
+    #[must_use]
+    pub fn scope(&self, kid: ScopeKid) -> Option<Arc<ScopeInstance>> {
+        self.membership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scopes
+            .get(&kid)
+            .cloned()
+    }
+
+    /// Returns a point-in-time snapshot of all [`ScopeInstance`]s currently mounted on this `Node`.
+    #[must_use]
+    pub fn scopes(&self) -> Vec<Arc<ScopeInstance>> {
+        self.membership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scopes
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Unmounts the scope identified by `kid`, removing it from node demultiplexing and from all
     /// explicit scope lists on attached `DatagramPort`s (Spec §8.2 Rule 4, DG-03, DG-06).
     pub fn remove_scope(&self, kid: ScopeKid) -> Option<Arc<ScopeInstance>> {
-        let mut mounted = self
+        let mut membership = self
             .membership
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let scope = mounted.remove(&kid)?;
+        let scope = membership.scopes.remove(&kid)?;
         {
             let mut cores = self
                 .scope_cores
@@ -334,6 +372,35 @@ impl Node {
             return Err(CoreError::Closed);
         }
         self.ports.attach_inbound(Arc::new(link), None, true)
+    }
+
+    /// Detaches current node-wide inbound ownership (`Node::attach_datagram`) on the
+    /// `DatagramPort` identified by `link_id`.
+    ///
+    /// Returns `true` if `link_id` had active node-wide inbound ownership on a non-closing port
+    /// that was cleared, or `false` if no node-wide attachment existed or the port was already
+    /// closing (without mutating its recorded close reason).
+    ///
+    /// Never removes explicit per-scope attachments (`ScopeInstance::attach_datagram`) and never
+    /// tears down active circuits sharing `link_id`.
+    ///
+    /// **Shared-port [`DatagramIngress::closed`] semantics:** If explicit per-scope inbound
+    /// owners or active circuits (`outbound_refs > 0`) remain on `link_id`, the port remains
+    /// alive and any [`DatagramIngress::closed`] future for `link_id` resolves only once the
+    /// underlying `DatagramPort` itself retires (with [`CoreError::Closed`]) or fails (with its
+    /// terminal carrier error).
+    ///
+    /// **Same-tick re-attachment (`CoreError::Busy`):** If no inbound owners and no active
+    /// circuits remain, the port retires cleanly with [`CoreError::Closed`]: its
+    /// `max_datagram_ports` permit is freed immediately for unrelated [`LinkId`]s and its
+    /// 60-second CID quarantine history is preserved, while attempting to re-attach the **exact
+    /// same** `link_id`—either inbound via `attach_datagram` or outbound via
+    /// [`crate::channel::DatagramCarrier::open_link`] / dialing—before the woken receive pump exits
+    /// returns [`CoreError::Busy`]. Once the pump exits (guaranteed once [`DatagramIngress::closed`]
+    /// resolves), re-attaching `link_id` succeeds immediately and inherits its quarantine history.
+    pub fn detach_datagram(&self, link_id: LinkId) -> bool {
+        self.ports
+            .detach_inbound(link_id, DetachTarget::NodeWide, None)
     }
 
     /// Runs a shared inbound Stream listener loop, ignoring per-connection admission errors and
@@ -380,8 +447,63 @@ impl Node {
     }
 
     /// Closes the shared node ingress gate so `accept_stream` and `attach_datagram` fail with `Closed`.
+    ///
+    /// Unlike [`Self::begin_shutdown_all`], this closes only shared ingress admission without
+    /// shutting down mounted scopes or rejecting subsequent [`Self::add_scope`] calls.
     pub fn close_admission(&self) {
         self.pending.close();
+    }
+
+    /// Closes shared node admission ([`Self::close_admission`]), atomically rejects any
+    /// concurrent or subsequent [`Self::add_scope`] calls with [`CoreError::Closed`], and invokes
+    /// [`ScopeInstance::begin_shutdown`] on every scope currently mounted on this `Node`.
+    ///
+    /// Unlike [`Self::close_admission`] (which remains unchanged and closes only shared ingress
+    /// admission), `begin_shutdown_all` transitions the `Node` into a permanent shutting-down
+    /// state so no newly mounted scope can race past shutdown.
+    ///
+    /// Idempotent and imposes no hard drain timeout (Spec §6.8); callers poll [`Self::is_drained`]
+    /// and apply their own outer shutdown deadline if desired.
+    pub fn begin_shutdown_all(&self) {
+        self.close_admission();
+        let scopes: Vec<Arc<ScopeInstance>> = {
+            let mut membership = self
+                .membership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            membership.shutting_down = true;
+            membership.scopes.values().cloned().collect()
+        };
+        for scope in scopes {
+            scope.begin_shutdown();
+        }
+    }
+
+    /// Returns `true` once all node-level pre-demux pending permits are released AND every
+    /// currently mounted [`ScopeInstance`] reports [`ScopeInstance::is_drained`].
+    ///
+    /// Synchronized via `SeqCst` Dekker ordering against [`Self::close_admission`] /
+    /// [`Self::begin_shutdown_all`]: once admission is closed, `is_drained() == true` guarantees
+    /// no racing node-level or scope-level permit acquisition can still be in flight.
+    ///
+    /// **Boundary between [`Self::close_admission`] and [`Self::begin_shutdown_all`]:**
+    /// Calling [`Self::close_admission`] closes only shared node ingress (`accept_stream` /
+    /// `attach_datagram`); it does **not** shut down mounted scopes and does **not** block
+    /// subsequent [`Self::add_scope`] calls (so mounted or newly added scopes may still accept
+    /// standalone activity or originate dials). For coordinated whole-node draining where no
+    /// mounted or concurrently added scope can escape shutdown, call [`Self::begin_shutdown_all`]
+    /// before polling `is_drained()`.
+    #[must_use]
+    pub fn is_drained(&self) -> bool {
+        if self.pending.in_use() != 0 {
+            return false;
+        }
+        let membership = self
+            .membership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        membership.scopes.values().all(|scope| scope.is_drained())
+            && self.pending.in_use() == 0
     }
 
     /// Captures a lock-free atomic telemetry snapshot for this node.
@@ -399,11 +521,12 @@ impl Drop for Node {
         self.pending.close();
 
         let scopes: Vec<Arc<ScopeInstance>> = {
-            let mut mounted = self
+            let mut membership = self
                 .membership
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mounted.drain().map(|(_, s)| s).collect()
+            membership.shutting_down = true;
+            membership.scopes.drain().map(|(_, s)| s).collect()
         };
 
         {

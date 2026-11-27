@@ -4,7 +4,7 @@ use core::fmt;
 use core::time::Duration;
 use std::sync::{Arc, Weak};
 
-use crate::constants::COOKIE_ROTATION_INTERVAL;
+use crate::constants::{COOKIE_ROTATION_INTERVAL, SETUP_TIMEOUT};
 use crate::crypto::identity::ScopeKeypair;
 use crate::engine::context::{ScopeCore, ScopeLimits, SingleScopeResolver};
 use crate::engine::datagram::inbound::InboundDatagramDispatcher;
@@ -16,7 +16,9 @@ use crate::engine::stream::spawn_inbound_stream;
 use crate::error::CoreError;
 use crate::protocol::setup::precheck_datagram_setup_frame;
 use crate::runtime::Runtime;
-use crate::seam::auth::{Authorizer, CredentialProvider, DenyAllAuthorizer, EmptyCredentials};
+use crate::seam::auth::{
+    Authorizer, CredentialProvider, DenyAllAuthorizer, EmptyCredentials, RevocationReceiver,
+};
 use crate::seam::channel::{
     BoxedStream, DatagramCarrier, DatagramIngress, DatagramLink, DatagramListener,
     IntoStreamHalves, StreamCarrier, StreamListener,
@@ -28,7 +30,7 @@ use crate::seam::path::{ExplicitPath, NoRoutes, PathSource};
 use crate::stats::ScopeStats;
 use crate::trust::gate::AuthLimits;
 use crate::trust::registry::PublishGuard;
-use crate::types::{PublicKey, ScopeKid};
+use crate::types::{LinkId, PublicKey, ScopeKid};
 
 /// Builder configuring a [`ScopeInstance`] with fail-closed defaults
 /// (`DenyAllAuthorizer`, `EmptyCredentials`, `NoRoutes`).
@@ -38,6 +40,7 @@ pub struct ScopeBuilder {
     limits: ScopeLimits,
     auth_limits: AuthLimits,
     cookie_rotation: Duration,
+    setup_timeout: Duration,
     authorizer: Arc<dyn Authorizer>,
     credentials: Arc<dyn CredentialProvider>,
     path_source: Arc<dyn PathSource>,
@@ -53,6 +56,7 @@ impl ScopeBuilder {
             limits: ScopeLimits::default(),
             auth_limits: AuthLimits::default(),
             cookie_rotation: COOKIE_ROTATION_INTERVAL,
+            setup_timeout: SETUP_TIMEOUT,
             authorizer: Arc::new(DenyAllAuthorizer),
             credentials: Arc::new(EmptyCredentials),
             path_source: Arc::new(NoRoutes),
@@ -101,6 +105,41 @@ impl ScopeBuilder {
         self
     }
 
+    /// Configures the per-phase setup timeout for this scope (default [`SETUP_TIMEOUT`] = `3 s`,
+    /// clamped to `[MIN_SETUP_TIMEOUT (1 s), MAX_SETUP_TIMEOUT (15 s)]`).
+    ///
+    /// # Scope of Effect (Configurable Per-Scope Setup Phases)
+    /// Governs strictly scope-owned setup deadlines (all immediately cancelled on
+    /// [`ScopeInstance::begin_shutdown`]):
+    /// - Originator path resolution ([`PathSource::resolve_path_with_min_mtu`]), stream and
+    ///   datagram setup handshakes, and 1.0 RTT confirmation ([`StagedStream::confirm`],
+    ///   [`StagedDatagram::confirm`]);
+    /// - Stream Destination `SETUP_OK` transmission, awaiting 1.0 RTT confirmation, and one
+    ///   unified post-confirmation budget covering [`StreamEndpointHandler::open`] plus
+    ///   `OPEN_OK` transmission;
+    /// - Datagram Destination `SETUP_OK` transmission, awaiting 1.0 RTT confirmation, and
+    ///   [`DatagramEndpointHandler::open`];
+    /// - Stream and Datagram Transit downstream open ([`StreamTransitHandler::open`],
+    ///   [`DatagramTransitHandler::open`]), setup forwarding, and `SETUP_OK` reply transmission;
+    /// - Datagram Transit cookie-retry outbound binding cache and outbound link keep-alive
+    ///   (preserving the outbound link's source tag and circuit binding across flood-cookie
+    ///   retries).
+    ///
+    /// # Intentionally Fixed `3 s` Boundaries (Unchanged)
+    /// Does **NOT** alter:
+    /// - Pre-scope inbound Stream `SETUP_FWD` header reads (`3 s`, before [`ScopeKid`] lookup
+    ///   and `mac1` verification, protecting against unauthenticated slowloris);
+    /// - Per-link Datagram setup fragment reassembly active and completed entry expiry (`3 s`,
+    ///   shared across mounted scopes on a [`crate::Node`] and coupled to the fixed `[150, 300, 600]` ms
+    ///   fragment burst retry schedule);
+    /// - [`crate::constants::STREAM_WRITE_RETRY_BUDGET`] (`3 s`, per-frame Stream carrier write-retry budget,
+    ///   still capped by the enclosing scope setup timeout during setup).
+    #[must_use]
+    pub const fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
     /// Builds the [`ScopeInstance`] and spawns its revocation listener task (if any streams exist).
     #[must_use]
     pub fn build(self) -> Arc<ScopeInstance> {
@@ -110,11 +149,12 @@ impl ScopeBuilder {
             self.limits,
             self.auth_limits,
             self.cookie_rotation,
+            self.setup_timeout,
             self.authorizer,
             self.credentials,
             self.path_source,
         );
-        let resolver = SingleScopeResolver::new(Arc::clone(&core));
+        let resolver = SingleScopeResolver::new(&core);
         let standalone_ports = PortRegistry::new(
             core.limits.max_datagram_ports,
             PortMetricOwner::Scope(Arc::clone(&core.metrics)),
@@ -136,6 +176,7 @@ impl fmt::Debug for ScopeBuilder {
             .field("kid", &self.keypair.scope_kid())
             .field("limits", &self.limits)
             .field("auth_limits", &self.auth_limits)
+            .field("setup_timeout", &self.setup_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -208,6 +249,12 @@ impl ScopeInstance {
         self.core.auth_limits
     }
 
+    /// Returns the effective clamped per-phase setup timeout for this scope (`[1 s, 15 s]`).
+    #[must_use]
+    pub fn setup_timeout(&self) -> Duration {
+        self.core.setup_timeout
+    }
+
     // -----------------------------------------------------------------------
     // Outbound First-Hop Carrier Registration (Default-Deny Forwarding)
     // -----------------------------------------------------------------------
@@ -232,6 +279,32 @@ impl ScopeInstance {
         carrier: C,
     ) -> Result<(), CoreError> {
         self.core.registry.register_datagram_carrier(name, carrier)
+    }
+
+    /// Unregisters the outbound Stream carrier registered under `name`.
+    ///
+    /// Returns `true` if a carrier was registered under `name` and removed, or `false` if no
+    /// Stream carrier was registered under `name`.
+    ///
+    /// Future outbound Stream dials referencing `name` fail with [`CoreError::Unpublished`]
+    /// prior to credential acquisition. Already-established sessions, in-flight dials that have
+    /// already resolved the carrier, and published [`crate::StaticTransit`] /
+    /// [`crate::DynamicTransit`] handlers are unaffected.
+    pub fn unregister_stream_carrier(&self, name: &str) -> bool {
+        self.core.registry.unregister_stream_carrier(name)
+    }
+
+    /// Unregisters the outbound Datagram carrier registered under `name`.
+    ///
+    /// Returns `true` if a carrier was registered under `name` and removed, or `false` if no
+    /// Datagram carrier was registered under `name`.
+    ///
+    /// Future outbound Datagram dials referencing `name` fail with [`CoreError::Unpublished`]
+    /// prior to credential acquisition. Already-established sessions, in-flight dials that have
+    /// already resolved the carrier, and published [`crate::StaticTransit`] /
+    /// [`crate::DynamicTransit`] handlers are unaffected.
+    pub fn unregister_datagram_carrier(&self, name: &str) -> bool {
+        self.core.registry.unregister_datagram_carrier(name)
     }
 
     // -----------------------------------------------------------------------
@@ -414,7 +487,7 @@ impl ScopeInstance {
     /// Admits one inbound pure byte stream for this scope.
     pub fn accept_stream<S: IntoStreamHalves>(&self, stream: S) -> Result<(), CoreError> {
         let permit = self.core.try_acquire_pending()?;
-        let resolver = SingleScopeResolver::new(Arc::clone(&self.core));
+        let resolver = SingleScopeResolver::new(&self.core);
         spawn_inbound_stream(
             resolver,
             Arc::clone(&self.core.runtime.clock),
@@ -436,6 +509,34 @@ impl ScopeInstance {
         }
         self.ports
             .attach_inbound(Arc::new(link), Arc::clone(&self.core))
+    }
+
+    /// Detaches this scope's current inbound attachment on the `DatagramPort` identified by
+    /// `link_id`.
+    ///
+    /// Returns `true` if this scope held an active inbound attachment on a non-closing port for
+    /// `link_id` that was removed, or `false` if no such attachment existed or the port was
+    /// already closing (without mutating its recorded close reason).
+    ///
+    /// Never removes node-wide (`Node::attach_datagram`) or sibling-scope inbound ownership,
+    /// and never tears down active circuits sharing `link_id`.
+    ///
+    /// **Shared-port [`DatagramIngress::closed`] semantics:** If other inbound owners or active
+    /// circuits (`outbound_refs > 0`) remain on `link_id`, the port remains alive and any
+    /// [`DatagramIngress::closed`] future for `link_id` resolves only once the underlying
+    /// `DatagramPort` itself retires (with [`CoreError::Closed`]) or fails (with its terminal
+    /// carrier error).
+    ///
+    /// **Same-tick re-attachment (`CoreError::Busy`):** If no inbound owners and no active
+    /// circuits remain, the port retires cleanly with [`CoreError::Closed`]: its
+    /// `max_datagram_ports` permit is freed immediately for unrelated [`LinkId`]s and its
+    /// 60-second CID quarantine history is preserved, while attempting to re-attach the **exact
+    /// same** `link_id`—either inbound via `attach_datagram` or outbound via
+    /// [`DatagramCarrier::open_link`] / dialing—before the woken receive pump exits returns
+    /// [`CoreError::Busy`]. Once the pump exits (guaranteed once [`DatagramIngress::closed`]
+    /// resolves), re-attaching `link_id` succeeds immediately and inherits its quarantine history.
+    pub fn detach_datagram(&self, link_id: LinkId) -> bool {
+        self.ports.detach_inbound(link_id, self.scope_kid())
     }
 
     /// Runs an inbound Stream listener loop, ignoring per-connection admission errors and
@@ -499,6 +600,32 @@ impl ScopeInstance {
         self.core.registry.revoke_transit(name);
     }
 
+    /// Immediately revokes all active inbound sessions admitted to endpoint `name` with
+    /// [`CoreError::Unpublished`] and bumps the endpoint's TOCTOU revocation epoch (aborting
+    /// racing in-flight admissions with [`CoreError::Revoked`]), without unpublishing `name`.
+    pub fn revoke_endpoint(&self, name: &str) {
+        self.core.registry.revoke_endpoint(name);
+    }
+
+    /// Returns `true` if `peer` is currently in this scope's local hard veto set
+    /// (added via [`Self::revoke_peer`] and not yet cleared via [`Self::unrevoke_peer`]).
+    #[must_use]
+    pub fn is_vetoed(&self, peer: PublicKey) -> bool {
+        self.core.registry.is_vetoed(peer)
+    }
+
+    /// Registers an additional live [`RevocationReceiver`] on this scope after build.
+    ///
+    /// Events received on `rx` are processed identically to streams returned by
+    /// [`Authorizer::revocation_streams`] (Spec §7.5), including fail-closed
+    /// [`crate::auth::RevocationRecvError::Lagged`] invalidation of all active scope leases,
+    /// coexistence with build-time streams on the scope's single revocation listener,
+    /// clean re-registration even after all earlier streams have closed, and
+    /// automatic task cleanup when the scope drops or all streams close.
+    pub fn add_revocation_stream(&self, rx: RevocationReceiver) {
+        self.core.add_revocation_stream(rx);
+    }
+
     /// Sets a manual `under_load` flood-cookie override, or restores automatic hysteresis (`None`).
     pub fn set_under_load(&self, override_load: Option<bool>) {
         self.core.set_under_load(override_load);
@@ -526,6 +653,9 @@ impl ScopeInstance {
 
 impl Drop for ScopeInstance {
     fn drop(&mut self) {
+        // Clear any cached cookie-retry outbound bindings BEFORE shutting down standalone ingress
+        // so their `OutboundPortHold`s drop immediately even when dropped without `begin_shutdown()`.
+        self.core.clear_cookie_retry_links();
         // Disable standalone inbound ingress and wake/retire any idle receive pumps so pumps
         // never leak indefinitely in `link.recv()` once the final `Arc<ScopeInstance>` drops (DG-05).
         self.ports.standalone().shutdown_ingress();

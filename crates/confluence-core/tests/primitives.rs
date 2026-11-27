@@ -38,7 +38,7 @@ use confluence_core::auth::{
 use confluence_core::channel::{
     ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, DatagramListener,
     IntoStreamHalves, LinkId, MtuWatch, StreamCarrier, StreamListener, StreamReadExt,
-    StreamWriteExt,
+    StreamWriteExt, TrySendError,
 };
 use confluence_core::constants::{
     DATAGRAM_MIN_MTU, FRAG_MAX_ACTIVE, FRAG_MAX_COMPLETED, HEADROOM_BYTES, MAX_EPOCHS, MAX_SETUP,
@@ -55,7 +55,7 @@ use confluence_core::testing::{
 };
 use confluence_core::{
     AuthLimits, Cid, CoreError, Credential, FailureClass, IntersectAuthorizer, PacketBuf, Plane,
-    PublicKey, ScopeKeypair, TargetRef,
+    PublicationId, PublicKey, ScopeKeypair, SessionId, TargetRef,
 };
 
 // ---------------------------------------------------------------------------
@@ -1003,15 +1003,17 @@ fn mtu_reporter_renewal_driver_and_trust_enforcement_conformance() {
     let _pending = gate.acquire_pending(peer).unwrap();
     let lease = rt
         .spawner
-        .try_block_on(gate.authorize(AuthRequest {
+        .try_block_on(gate.authorize(AuthRequest::new(
             peer,
-            target: TargetRef::Endpoint {
+            TargetRef::Endpoint {
                 name: "ep",
                 plane: Plane::Datagram,
             },
-            credential: &[],
-            is_renewal: false,
-        }))
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        )))
         .unwrap()
         .unwrap();
     assert_eq!(lease.ttl, Duration::from_secs(30));
@@ -1053,7 +1055,11 @@ fn mtu_reporter_renewal_driver_and_trust_enforcement_conformance() {
     }
     struct DummyDgEp;
     impl DatagramEndpointHandler for DummyDgEp {
-        fn open(&self, _: confluence_core::auth::SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _: confluence_core::auth::SessionAuth,
+            _: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             Box::pin(async { Err(CoreError::Closed) })
         }
     }
@@ -1092,9 +1098,17 @@ fn seam_ergonomics_rpitit_arc_link_ext_and_combinators() {
         fn poll_send_ready(&self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Result<(), CoreError>> {
             self.inner.poll_send_ready(cx)
         }
-        fn try_send(&self, mut packet: PacketBuf) -> Result<(), CoreError> {
-            packet.prepend_header(&[0xDE, 0xAD, 0xBE, 0xEF])?;
-            self.inner.try_send(packet)
+        fn try_send(&self, mut packet: PacketBuf) -> Result<(), TrySendError> {
+            if let Err(err) = packet.prepend_header(&[0xDE, 0xAD, 0xBE, 0xEF]) {
+                return Err(TrySendError::new(err, packet));
+            }
+            self.inner.try_send(packet).map_err(|mut err| {
+                let _ = err.packet.strip_header(4);
+                if let CoreError::MtuTooSmall(m) = err.error {
+                    err.error = CoreError::MtuTooSmall(m.saturating_sub(4));
+                }
+                err
+            })
         }
         fn poll_recv(&self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Result<PacketBuf, CoreError>> {
             match self.inner.poll_recv(cx) {
@@ -1264,4 +1278,855 @@ fn independent_noise_ik_transcript_verifies_tail_aad_before_target_pk() {
         .decrypt_in_place_detached(Nonce::from_slice(&[0u8; 12]), &h, &mut dec_pt, tag_p)
         .expect("Message 1 payload decryption failed!");
     assert_eq!(dec_pt.as_slice(), &*pt);
+}
+
+// ---------------------------------------------------------------------------
+// PR-0002 — PublicKey::scope_kid() & Public wire::outer Zero-Alloc & Truth-Table Proofs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn public_key_scope_kid_zero_alloc_and_wire_outer_public_surface() {
+    use confluence_core::wire::outer as pub_outer;
+
+    const _: () = {
+        assert!(pub_outer::SETUP_FWD == 0x11);
+        assert!(pub_outer::SETUP_FRAG == 0x15);
+        assert!(pub_outer::is_datagram(pub_outer::SETUP_FWD));
+        assert!(pub_outer::is_datagram(pub_outer::SETUP_FRAG));
+        assert!(pub_outer::is_stream(pub_outer::SETUP_FWD));
+        assert!(!pub_outer::is_stream(pub_outer::SETUP_FRAG));
+        assert!(!pub_outer::is_stream(0x16));
+        assert!(pub_outer::is_datagram(0x16));
+        assert!(pub_outer::is_core(0x16));
+        assert!(pub_outer::is_reserved(0x21));
+        assert!(pub_outer::is_reserved(0x22));
+        assert!(pub_outer::is_reserved(0x31));
+        assert!(pub_outer::is_reserved(0x32));
+        assert!(!pub_outer::is_core(0x00));
+        assert!(!pub_outer::is_core(0x40));
+    };
+
+    let kp = ScopeKeypair::from_secret_bytes([0x37; 32]);
+    let pk = kp.public_key();
+    let expected_kid = &blake3::derive_key("confluence-v1-kid", pk.as_bytes())[0..8];
+
+    // PublicKey::scope_kid() MUST perform 0 heap allocations and 0 deallocations.
+    let (allocs, deallocs, derived) = measure_allocs(|| pk.scope_kid());
+    assert_eq!((allocs, deallocs), (0, 0));
+    assert_eq!(derived, kp.scope_kid());
+    assert_eq!(derived, derive_scope_kid(&pk));
+    assert_eq!(derived.as_bytes(), expected_kid);
+
+    // Exhaustive 256-byte check on public confluence_core::wire::outer classifiers (0 allocs).
+    let (o_allocs, o_deallocs, ()) = measure_allocs(|| {
+        for op in 0u8..=255u8 {
+            let probe = [op, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(pub_outer::is_datagram(op), route_cid(&probe).is_some());
+
+            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x33..=0x35);
+            let expected_res = matches!(op, 0x21 | 0x22 | 0x31 | 0x32);
+            assert_eq!(pub_outer::is_stream(op), expected_st);
+            assert_eq!(pub_outer::is_reserved(op), expected_res);
+            assert_eq!(
+                pub_outer::is_core(op),
+                pub_outer::is_datagram(op) || pub_outer::is_stream(op) || pub_outer::is_reserved(op)
+            );
+            assert!(!(pub_outer::is_reserved(op) && pub_outer::is_datagram(op)));
+            assert!(!(pub_outer::is_reserved(op) && pub_outer::is_stream(op)));
+        }
+    });
+    assert_eq!((o_allocs, o_deallocs), (0, 0));
+    for op in 0x00u8..=0x03u8 {
+        assert!(!pub_outer::is_core(op));
+    }
+    for op in 0x40u8..=0xFFu8 {
+        assert!(!pub_outer::is_core(op));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PR-0006 — PacketBuf Owned Vec<u8> Conversions, Sensitivity & Zero-Alloc Proofs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_alloc_packet_buf_owned_vec_roundtrip_sensitivity_and_partial_eq() {
+    let key = [0x6Bu8; 32];
+    let mut tx = DatagramTx::new(&key);
+    let mut rx = DatagramRx::new(&key);
+
+    // 1. PacketBuf::into_vec() on a non-sensitive buffer: (0 allocs, 0 deallocs).
+    let pkt_non_sens = PacketBuf::from_payload(b"owned-vec-zero-alloc-payload");
+    let (a1, d1, extracted) = measure_allocs(|| pkt_non_sens.into_vec().unwrap());
+    assert_eq!((a1, d1), (0, 0));
+    assert_eq!(extracted, b"owned-vec-zero-alloc-payload");
+    assert!(extracted.capacity() >= extracted.len() + HEADROOM_BYTES + TAILROOM_BYTES);
+
+    // 2. PacketBuf::from_vec(v) with sufficient capacity (>= len + 128): (0 allocs, 0 deallocs).
+    let (a2, d2, pkt_from_v) = measure_allocs(|| PacketBuf::from_vec(extracted));
+    assert_eq!((a2, d2), (0, 0));
+    assert_eq!(pkt_from_v.headroom(), HEADROOM_BYTES);
+    assert_eq!(pkt_from_v.tailroom(), TAILROOM_BYTES);
+    assert_eq!(pkt_from_v.payload(), b"owned-vec-zero-alloc-payload");
+
+    // 3. PacketBuf::into_vec() on a sensitive-marked buffer AFTER DatagramTx::seal: (0, 0).
+    let mut sens_seal = PacketBuf::from_payload(b"sensitive-then-sealed-payload");
+    sens_seal.mark_payload_sensitive();
+    assert!(sens_seal.is_sensitive());
+    let (a3, d3, sealed_vec) = measure_allocs(|| {
+        tx.seal(e2e_dg::DG_DATA, &mut sens_seal).unwrap();
+        assert!(!sens_seal.is_sensitive());
+        sens_seal.into_vec().unwrap()
+    });
+    assert_eq!((a3, d3), (0, 0));
+    let mut rx_check = PacketBuf::from_vec(sealed_vec);
+    assert_eq!(rx.open(&mut rx_check).unwrap(), (0, e2e_dg::DG_DATA));
+    assert_eq!(rx_check.payload(), b"sensitive-then-sealed-payload");
+
+    // 4. Full cycle: into_vec() -> mutate in place -> from_vec() -> DatagramTx::seal ->
+    //    DatagramRx::open -> into_vec() with (0 allocs, 0 deallocs)!
+    let mut cycle_pkt = PacketBuf::with_capacity(256);
+    cycle_pkt.spare_payload()[..16].copy_from_slice(b"initial-cycle-00");
+    cycle_pkt.advance_payload(16).unwrap();
+
+    let (a4, d4, final_vec) = measure_allocs(|| {
+        let mut v = cycle_pkt.into_vec().unwrap();
+        v.clear();
+        v.extend_from_slice(b"mutated-in-place-zero-alloc-body");
+        let mut p = PacketBuf::from_vec(v);
+        tx.seal(e2e_dg::DG_DATA, &mut p).unwrap();
+        let (_seq, op) = rx.open(&mut p).unwrap();
+        assert_eq!(op, e2e_dg::DG_DATA);
+        p.into_vec().unwrap()
+    });
+    assert_eq!((a4, d4), (0, 0));
+    assert_eq!(final_vec, b"mutated-in-place-zero-alloc-body");
+
+    // 5. mark_payload_sensitive() + reset() -> (0, 0); mark_payload_sensitive() + Drop ->
+    //    0 extra allocations and exactly 1 expected backing Vec<u8> deallocation.
+    let mut reset_pkt = PacketBuf::from_payload(b"wipe-on-reset-zero-alloc");
+    let (a5a, d5a, ()) = measure_allocs(|| {
+        reset_pkt.mark_payload_sensitive();
+        assert!(reset_pkt.is_sensitive());
+        reset_pkt.reset();
+        assert!(!reset_pkt.is_sensitive());
+    });
+    assert_eq!((a5a, d5a), (0, 0));
+
+    let mut drop_pkt = PacketBuf::from_payload(b"wipe-on-drop-zero-extra-alloc");
+    let (a5b, d5b, ()) = measure_allocs(|| {
+        drop_pkt.mark_payload_sensitive();
+        drop(drop_pkt);
+    });
+    assert_eq!(a5b, 0, "mark_payload_sensitive() + Drop must perform 0 heap allocations");
+    assert_eq!(
+        d5b, 1,
+        "mark_payload_sensitive() + Drop must perform only the 1 backing Vec<u8> deallocation"
+    );
+
+    // 6. Payload-scoped PartialEq across post-seal/open, stripped residue, pooled reuse, & sensitivity.
+    let mut opened = PacketBuf::from_payload(b"eq-check-payload");
+    tx.seal(e2e_dg::DG_DATA, &mut opened).unwrap();
+    rx.open(&mut opened).unwrap();
+    let fresh = PacketBuf::from_payload(b"eq-check-payload");
+    let mut sens_eq = PacketBuf::from_payload(b"eq-check-payload");
+    sens_eq.mark_payload_sensitive();
+    assert_eq!(opened, fresh);
+    assert_eq!(fresh, sens_eq);
+    assert_eq!(opened, sens_eq);
+    assert_eq!(sens_eq, opened);
+}
+
+// ---------------------------------------------------------------------------
+// PR-0001 — Zero-Alloc Blanket Arc<T> TrafficGate & Generic Wrapper Proofs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_alloc_arc_traffic_gate_and_generic_wrapper() {
+    use confluence_core::Direction;
+    use confluence_core::auth::TrafficGate;
+
+    struct CountingGate {
+        dg_calls: AtomicUsize,
+        st_calls: AtomicUsize,
+    }
+
+    impl TrafficGate for CountingGate {
+        fn check_datagram(&self, _dir: Direction, bytes: usize) -> DatagramAction {
+            self.dg_calls.fetch_add(1, Ordering::Relaxed);
+            if bytes > 1000 {
+                DatagramAction::Drop
+            } else {
+                DatagramAction::Allow
+            }
+        }
+
+        fn charge_stream(&self, _dir: Direction, bytes: usize) -> StreamAction {
+            self.st_calls.fetch_add(1, Ordering::Relaxed);
+            if bytes > 4096 {
+                StreamAction::Delay(Duration::from_millis(1))
+            } else {
+                StreamAction::Allow
+            }
+        }
+    }
+
+    struct WrapGate<G: TrafficGate>(G);
+
+    impl<G: TrafficGate> TrafficGate for WrapGate<G> {
+        fn check_datagram(&self, dir: Direction, bytes: usize) -> DatagramAction {
+            self.0.check_datagram(dir, bytes)
+        }
+
+        fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction {
+            self.0.charge_stream(dir, bytes)
+        }
+    }
+
+    let concrete = Arc::new(CountingGate {
+        dg_calls: AtomicUsize::new(0),
+        st_calls: AtomicUsize::new(0),
+    });
+    let erased: Arc<dyn TrafficGate> = Arc::clone(&concrete) as Arc<dyn TrafficGate>;
+    let wrapped: WrapGate<Arc<dyn TrafficGate>> = WrapGate(Arc::clone(&erased));
+
+    let (a1, d1, ()) = measure_allocs(|| {
+        for _ in 0..64 {
+            assert_eq!(
+                concrete.check_datagram(Direction::Ingress, 512),
+                DatagramAction::Allow
+            );
+            assert_eq!(
+                concrete.charge_stream(Direction::Egress, 2048),
+                StreamAction::Allow
+            );
+            assert_eq!(
+                erased.check_datagram(Direction::Ingress, 1200),
+                DatagramAction::Drop
+            );
+            assert_eq!(
+                erased.charge_stream(Direction::Egress, 8192),
+                StreamAction::Delay(Duration::from_millis(1))
+            );
+            assert_eq!(
+                wrapped.check_datagram(Direction::Egress, 256),
+                DatagramAction::Allow
+            );
+            assert_eq!(
+                wrapped.charge_stream(Direction::Ingress, 512),
+                StreamAction::Allow
+            );
+        }
+    });
+    assert_eq!(
+        (a1, d1),
+        (0, 0),
+        "PR-0001: Arc<ConcreteGate>, Arc<dyn TrafficGate>, and Wrap<Arc<dyn TrafficGate>> must allocate 0 bytes"
+    );
+    assert_eq!(concrete.dg_calls.load(Ordering::Relaxed), 192);
+    assert_eq!(concrete.st_calls.load(Ordering::Relaxed), 192);
+}
+
+// ---------------------------------------------------------------------------
+// PR-0005 — Zero-Alloc DatagramLink::try_send WouldBlock Retry & Vertical Decorator Rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_alloc_try_send_would_block_retry_and_vertical_decorator_rollback() {
+    const HDR: [u8; 8] = *b"VERT_HDR";
+
+    /// Decorator exporting `inner.caps().with_overhead(8).with_cap(cap)`.
+    struct OverheadThenCapLink<L> {
+        inner: L,
+        cap: u16,
+        id: LinkId,
+    }
+    impl<L: DatagramLink> DatagramLink for OverheadThenCapLink<L> {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps().with_overhead(HDR.len() as u16).with_cap(self.cap)
+        }
+        fn poll_send_ready(
+            &self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<(), CoreError>> {
+            self.inner.poll_send_ready(cx)
+        }
+        fn try_send(&self, mut packet: PacketBuf) -> Result<(), TrySendError> {
+            if let Err(err) = packet.prepend_header(&HDR) {
+                return Err(TrySendError::new(err, packet));
+            }
+            self.inner.try_send(packet).map_err(|mut err| {
+                let _ = err.packet.strip_header(HDR.len());
+                if let CoreError::MtuTooSmall(m) = err.error {
+                    err.error =
+                        CoreError::MtuTooSmall(m.saturating_sub(HDR.len() as u16).min(self.cap));
+                }
+                err
+            })
+        }
+        fn poll_recv(
+            &self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<PacketBuf, CoreError>> {
+            match self.inner.poll_recv(cx) {
+                core::task::Poll::Ready(Ok(mut pkt)) => {
+                    pkt.strip_header(HDR.len())?;
+                    core::task::Poll::Ready(Ok(pkt))
+                }
+                other => other,
+            }
+        }
+        fn link_id(&self) -> LinkId {
+            self.id
+        }
+    }
+
+    /// Decorator exporting `inner.caps().with_cap(cap).with_overhead(8)`.
+    struct CapThenOverheadLink<L> {
+        inner: L,
+        cap: u16,
+        id: LinkId,
+    }
+    impl<L: DatagramLink> DatagramLink for CapThenOverheadLink<L> {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps().with_cap(self.cap).with_overhead(HDR.len() as u16)
+        }
+        fn poll_send_ready(
+            &self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<(), CoreError>> {
+            self.inner.poll_send_ready(cx)
+        }
+        fn try_send(&self, mut packet: PacketBuf) -> Result<(), TrySendError> {
+            if let Err(err) = packet.prepend_header(&HDR) {
+                return Err(TrySendError::new(err, packet));
+            }
+            self.inner.try_send(packet).map_err(|mut err| {
+                let _ = err.packet.strip_header(HDR.len());
+                if let CoreError::MtuTooSmall(m) = err.error {
+                    err.error =
+                        CoreError::MtuTooSmall(m.min(self.cap).saturating_sub(HDR.len() as u16));
+                }
+                err
+            })
+        }
+        fn poll_recv(
+            &self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<PacketBuf, CoreError>> {
+            self.inner.poll_recv(cx)
+        }
+        fn link_id(&self) -> LinkId {
+            self.id
+        }
+    }
+
+    let rt = TestRuntime::new();
+    let noop_waker = core::task::Waker::noop();
+
+    // 1. Direct MemoryDatagramLink: WouldBlock -> recover -> drain -> retry -> Ok(()) with (0, 0) allocs!
+    let pair = MemoryDatagramPair::pair(1_400);
+    for _ in 0..256 {
+        pair.a.try_send(PacketBuf::from_payload(b"fill")).unwrap();
+    }
+    let pkt = PacketBuf::from_payload(b"zero-alloc-direct-retry");
+    let orig_ptr = pkt.payload().as_ptr();
+    let orig_head = pkt.headroom();
+    let orig_tail = pkt.tailroom();
+
+    let (a_direct, d_direct, drained_direct) = measure_allocs(|| {
+        let mut cx = core::task::Context::from_waker(noop_waker);
+        let mut p = pkt;
+        for _ in 0..8 {
+            let err = pair.a.try_send(p).unwrap_err();
+            assert_eq!(err.error, CoreError::WouldBlock);
+            assert_eq!(err.packet.payload(), b"zero-alloc-direct-retry");
+            assert_eq!(err.packet.payload().as_ptr(), orig_ptr);
+            assert_eq!(err.packet.headroom(), orig_head);
+            assert_eq!(err.packet.tailroom(), orig_tail);
+            p = err.packet;
+        }
+        // Drain one slot via zero-alloc poll_recv (return drained packet so its drop is outside measure_allocs).
+        let core::task::Poll::Ready(Ok(drained)) = pair.b.poll_recv(&mut cx) else {
+            panic!("expected ready filler packet");
+        };
+        pair.a.try_send(p).unwrap();
+        drained
+    });
+    drop(drained_direct);
+    assert_eq!((a_direct, d_direct), (0, 0));
+
+    // 2. Stacked vertical decorator OverheadThenCapLink: WouldBlock retries with (0, 0) allocs
+    //    AND exact header stripping + cursor/pointer restoration!
+    let pair2 = MemoryDatagramPair::pair(1_400);
+    for _ in 0..256 {
+        pair2.a.try_send(PacketBuf::from_payload(b"fill")).unwrap();
+    }
+    let wrapped_a = OverheadThenCapLink {
+        inner: Arc::clone(&pair2.a),
+        cap: 1_300,
+        id: LinkId::allocate(),
+    };
+    let wrapped_b = OverheadThenCapLink {
+        inner: Arc::clone(&pair2.b),
+        cap: 1_300,
+        id: LinkId::allocate(),
+    };
+    assert_eq!(wrapped_a.caps().mtu(), 1_300);
+
+    let pkt2 = PacketBuf::from_payload(b"zero-alloc-decorator-retry");
+    let ptr2 = pkt2.payload().as_ptr();
+    let head2 = pkt2.headroom();
+    let tail2 = pkt2.tailroom();
+
+    let (a_wrap, d_wrap, drained_from_b) = measure_allocs(|| {
+        let mut cx = core::task::Context::from_waker(noop_waker);
+        let mut p = pkt2;
+        for _ in 0..8 {
+            let err = wrapped_a.try_send(p).unwrap_err();
+            assert_eq!(err.error, CoreError::WouldBlock);
+            assert_eq!(err.packet.payload(), b"zero-alloc-decorator-retry");
+            assert_eq!(err.packet.payload().as_ptr(), ptr2);
+            assert_eq!(err.packet.headroom(), head2);
+            assert_eq!(err.packet.tailroom(), tail2);
+            p = err.packet;
+        }
+        let core::task::Poll::Ready(Ok(drained)) = pair2.b.poll_recv(&mut cx) else {
+            panic!("expected ready filler packet");
+        };
+        wrapped_a.try_send(p).unwrap();
+        drained
+    });
+    drop(drained_from_b);
+    assert_eq!(
+        (a_wrap, d_wrap),
+        (0, 0),
+        "PR-0005: stacked decorator try_send WouldBlock retry loop must perform (0, 0) allocs/deallocs"
+    );
+
+    // Drain remaining 255 filler packets and verify our retried framed packet decodes cleanly!
+    for _ in 0..255 {
+        let _ = rt.spawner.try_block_on(pair2.b.recv()).unwrap().unwrap();
+    }
+    let received = rt.spawner.try_block_on(wrapped_b.recv()).unwrap().unwrap();
+    assert_eq!(received.payload(), b"zero-alloc-decorator-retry");
+
+    // 3. Mandatory MtuTooSmall adjustment for BOTH `.with_overhead().with_cap()` AND `.with_cap().with_overhead()`!
+    // 3a. OverheadThenCapLink(overhead=8, cap=1300):
+    //     - Inner MTU 1400 -> (1400 - 8).min(1300) == 1300
+    let big1 = PacketBuf::with_payload_len(1_395); // +8 header = 1403 > 1400
+    let big1_ptr = big1.payload().as_ptr();
+    let big1_head = big1.headroom();
+    let big1_tail = big1.tailroom();
+    let mtu_err1 = wrapped_a.try_send(big1).unwrap_err();
+    assert_eq!(mtu_err1.error, CoreError::MtuTooSmall(1_300));
+    assert_eq!(mtu_err1.packet.payload().as_ptr(), big1_ptr);
+    assert_eq!(mtu_err1.packet.headroom(), big1_head);
+    assert_eq!(mtu_err1.packet.tailroom(), big1_tail);
+    assert_eq!(mtu_err1.packet.len(), 1_395);
+
+    //     - Drop inner MTU to 1200 -> (1200 - 8).min(1300) == 1192
+    pair2.a_faults.set_mtu(1_200);
+    assert_eq!(wrapped_a.caps().mtu(), 1_192);
+    let big2 = PacketBuf::with_payload_len(1_195); // +8 header = 1203 > 1200
+    let mtu_err2 = wrapped_a.try_send(big2).unwrap_err();
+    assert_eq!(mtu_err2.error, CoreError::MtuTooSmall(1_192));
+    assert_eq!(mtu_err2.packet.len(), 1_195);
+    assert_eq!(mtu_err2.packet.headroom(), HEADROOM_BYTES);
+    assert_eq!(mtu_err2.packet.tailroom(), TAILROOM_BYTES);
+
+    // 3b. CapThenOverheadLink(cap=1300, overhead=8) over inner MTU 1400:
+    //     - Inner MTU 1400 -> 1400.min(1300) - 8 == 1292 (matches caps().mtu())
+    let pair3 = MemoryDatagramPair::pair(1_400);
+    let cap_then_ov = CapThenOverheadLink {
+        inner: Arc::clone(&pair3.a),
+        cap: 1_300,
+        id: LinkId::allocate(),
+    };
+    assert_eq!(cap_then_ov.caps().mtu(), 1_292);
+    let big3 = PacketBuf::with_payload_len(1_395);
+    let mtu_err3 = cap_then_ov.try_send(big3).unwrap_err();
+    assert_eq!(mtu_err3.error, CoreError::MtuTooSmall(1_292));
+    assert_eq!(mtu_err3.packet.len(), 1_395);
+
+    // 4. Sensitive PacketBuf dropped inside TrySendError (directly and via CoreError::from)
+    //    performs 0 heap allocations and exactly 1 backing Vec deallocation.
+    let mut sens_direct = PacketBuf::from_payload(b"sensitive-try-send-drop");
+    sens_direct.mark_payload_sensitive();
+    let err_direct = TrySendError::new(CoreError::WouldBlock, sens_direct);
+    let (a_sd, d_sd, ()) = measure_allocs(|| drop(err_direct));
+    assert_eq!((a_sd, d_sd), (0, 1));
+
+    let mut sens_from = PacketBuf::from_payload(b"sensitive-try-send-from");
+    sens_from.mark_payload_sensitive();
+    let err_from = TrySendError::new(CoreError::WouldBlock, sens_from);
+    let (a_sf, d_sf, ce) = measure_allocs(|| CoreError::from(err_from));
+    assert_eq!(ce, CoreError::WouldBlock);
+    assert_eq!((a_sf, d_sf), (0, 1));
+}
+
+// ---------------------------------------------------------------------------
+// PR-0008 — Zero-Alloc `E2eDatagram` / `E2eDatagramLink` Hot Path & Nested Sealing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0008_zero_alloc_e2e_datagram_link_poll_queues_and_nested_sealing() {
+    use core::task::{Context, Poll, Waker};
+    use std::task::Wake;
+    use confluence_core::auth::SessionAuth;
+    use confluence_core::path::ExplicitPath;
+    use confluence_core::{E2eDatagramLink, ScopeInstance};
+
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct AllowAll;
+    impl Authorizer for AllowAll {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(60))) })
+        }
+    }
+
+    struct EchoEp(TestRuntime);
+    impl DatagramEndpointHandler for EchoEp {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            let spawner = Arc::clone(&self.0.runtime.spawner);
+            Box::pin(async move {
+                let pair = MemoryDatagramPair::pair(65_535);
+                let b = pair.b;
+                spawner.spawn(Box::pin(async move {
+                    while let Ok(pkt) = b.recv().await {
+                        if b.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(pair.a as Arc<dyn DatagramLink>)
+            })
+        }
+    }
+
+    struct SingleCarrier(Arc<confluence_core::testing::MemoryDatagramLink>);
+    impl DatagramCarrier for SingleCarrier {
+        type Link = Arc<confluence_core::testing::MemoryDatagramLink>;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll))
+        .build();
+    let pair = MemoryDatagramPair::pair(1_500);
+    origin
+        .register_datagram_carrier("mem", SingleCarrier(Arc::clone(&pair.a)))
+        .unwrap();
+    let _ep = dest
+        .publish_datagram_endpoint("echo", 1_152, Arc::new(EchoEp(tr.clone())))
+        .unwrap();
+    let _ing = dest.attach_datagram(Arc::clone(&pair.b)).unwrap();
+    tr.drive_until_idle();
+
+    let e2e = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_152,
+            ExplicitPath::direct(1, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    let link: E2eDatagramLink = e2e.clone().into_link();
+
+    // 1. Pre-allocate PacketBufs outside measurement window; verify 0 allocs on `E2eDatagram::send`,
+    //    `E2eDatagramLink::try_send` (`Ok`, `WouldBlock`, `MtuTooSmall`), `current_mtu`, `source_tag`.
+    let mut batch: Vec<PacketBuf> = (0..16)
+        .map(|i| PacketBuf::from_payload(&[i as u8; 64]))
+        .collect();
+    let p_e2e = batch.pop().unwrap();
+    let (a_send, d_send, res_send) = measure_allocs(|| e2e.send(p_e2e));
+    assert_eq!(res_send, Ok(()));
+    assert_eq!((a_send, d_send), (0, 0), "E2eDatagram::send must do 0 allocs");
+
+    let (a_try, d_try, ()) = measure_allocs(|| {
+        for pkt in batch.drain(..) {
+            link.try_send(pkt).unwrap();
+        }
+    });
+    assert_eq!((a_try, d_try), (0, 0), "E2eDatagramLink::try_send Ok must do 0 allocs");
+
+    // 17th packet -> WouldBlock returning PacketBuf with 0 allocs!
+    let p_wb = PacketBuf::from_payload(b"would-block");
+    let (a_wb, d_wb, err_wb) = measure_allocs(|| link.try_send(p_wb).unwrap_err());
+    assert_eq!(err_wb.error, CoreError::WouldBlock);
+    assert_eq!((a_wb, d_wb), (0, 0), "E2eDatagramLink::try_send WouldBlock must do 0 allocs");
+
+    // Oversized packet -> MtuTooSmall returning PacketBuf with 0 allocs!
+    let p_big = PacketBuf::with_payload_len(1_471);
+    let (a_big, d_big, err_big) = measure_allocs(|| link.try_send(p_big).unwrap_err());
+    assert_eq!(err_big.error, CoreError::MtuTooSmall(1_470));
+    assert_eq!((a_big, d_big), (0, 0), "E2eDatagramLink::try_send MtuTooSmall must do 0 allocs");
+
+    // Lock-free `current_mtu` and precomputed `source_tag` -> 0 allocs!
+    let (a_meta, d_meta, (mtu_val, tag_val)) = measure_allocs(|| (link.current_mtu(), link.source_tag()));
+    assert_eq!(mtu_val, 1_470);
+    assert_eq!(
+        tag_val,
+        blake3::derive_key("confluence-v1-e2e-source-tag", dest.public_key().as_bytes())[..16]
+    );
+    assert_eq!((a_meta, d_meta), (0, 0));
+
+    // 2. Repeated `poll_send_ready -> Pending` -> worker drain -> wake -> `poll_send_ready -> Ready`
+    //    AND `poll_recv` cycles (32 cycles) proving 0 allocations on `poll_send_ready` & `poll_recv`!
+    let cw = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&cw));
+    let mut cx = Context::from_waker(&waker);
+
+    // First drain the initial 16 packets so queue is synced.
+    let (a_pr, d_pr, p_res) = measure_allocs(|| link.poll_send_ready(&mut cx));
+    assert!(matches!(p_res, Poll::Pending));
+    assert_eq!((a_pr, d_pr), (0, 0));
+    tr.drive_until_idle();
+    assert!(cw.0.load(Ordering::SeqCst) >= 1);
+
+    let mut rx_drain_buf = Vec::with_capacity(16);
+    let (a_rx, d_rx, ()) = measure_allocs(|| {
+        for _ in 0..16 {
+            match link.poll_recv(&mut cx) {
+                Poll::Ready(Ok(p)) => rx_drain_buf.push(p),
+                other => panic!("expected Ready(Ok), got {other:?}"),
+            }
+        }
+        assert!(matches!(link.poll_recv(&mut cx), Poll::Pending));
+    });
+    assert_eq!((a_rx, d_rx), (0, 0), "poll_recv draining 16 packets + Pending must do 0 allocs");
+    drop(rx_drain_buf);
+
+    for _ in 0..32 {
+        let mut fill: Vec<PacketBuf> = (0..16).map(|_| PacketBuf::from_payload(b"cyc")).collect();
+        let (a_cyc, d_cyc, ()) = measure_allocs(|| {
+            assert!(matches!(link.poll_send_ready(&mut cx), Poll::Ready(Ok(()))));
+            for pkt in fill.drain(..) {
+                link.try_send(pkt).unwrap();
+            }
+            assert!(matches!(link.poll_send_ready(&mut cx), Poll::Pending));
+            // Re-poll dedup via `will_wake` must also do 0 allocs!
+            assert!(matches!(link.poll_send_ready(&mut cx), Poll::Pending));
+        });
+        assert_eq!(
+            (a_cyc, d_cyc),
+            (0, 0),
+            "repeated poll_send_ready saturate/Pending cycles must perform (0, 0) allocs"
+        );
+        tr.drive_until_idle();
+        let mut drained = Vec::with_capacity(16);
+        let (a_r2, d_r2, ()) = measure_allocs(|| {
+            assert!(matches!(link.poll_send_ready(&mut cx), Poll::Ready(Ok(()))));
+            for _ in 0..16 {
+                match link.poll_recv(&mut cx) {
+                    Poll::Ready(Ok(p)) => drained.push(p),
+                    other => panic!("expected echoed packet, got {other:?}"),
+                }
+            }
+        });
+        assert_eq!((a_r2, d_r2), (0, 0));
+        drop(drained);
+    }
+
+    // 3. Nested double-layer `PacketBuf` sealing (`14 + 14 = 28 <= 64 B` headroom,
+    //    `16 + 16 = 32 <= 64 B` tailroom) executes with strictly (0, 0) heap allocations
+    //    and an identical backing pointer across BOTH layers!
+    let inner_key = [0x11u8; 32];
+    let outer_key = [0x22u8; 32];
+    let mut inner_tx = DatagramTx::new(&inner_key);
+    let mut inner_rx = DatagramRx::new(&inner_key);
+    let mut outer_tx = DatagramTx::new(&outer_key);
+    let mut outer_rx = DatagramRx::new(&outer_key);
+    let inner_cid = Cid::from_parts(3, 7).unwrap();
+    let outer_cid = Cid::from_parts(9, 13).unwrap();
+
+    let mut nested_pkt = PacketBuf::with_payload_len(1_240);
+    nested_pkt.payload_mut().fill(0x42);
+    let ptr_before = nested_pkt.payload().as_ptr();
+    assert_eq!(nested_pkt.headroom(), HEADROOM_BYTES);
+    assert_eq!(nested_pkt.tailroom(), TAILROOM_BYTES);
+
+    let (a_nest, d_nest, ()) = measure_allocs(|| {
+        // Inner seal (+9 B head, +16 B tail) + inner hop header (+5 B head) = +14 head, +16 tail.
+        inner_tx.seal(e2e_dg::DG_DATA, &mut nested_pkt).unwrap();
+        prepend_dg_data_header(&mut nested_pkt, inner_cid).unwrap();
+        assert_eq!(nested_pkt.headroom(), HEADROOM_BYTES - 14);
+        assert_eq!(nested_pkt.tailroom(), TAILROOM_BYTES - 16);
+
+        // Outer seal (+9 B head, +16 B tail) + outer hop header (+5 B head) = +28 head, +32 tail.
+        outer_tx.seal(e2e_dg::DG_DATA, &mut nested_pkt).unwrap();
+        prepend_dg_data_header(&mut nested_pkt, outer_cid).unwrap();
+        assert_eq!(nested_pkt.headroom(), HEADROOM_BYTES - 28);
+        assert_eq!(nested_pkt.tailroom(), TAILROOM_BYTES - 32);
+
+        // Unwrap outer -> unwrap inner -> original payload restored in place!
+        assert_eq!(strip_dg_data_header(&mut nested_pkt).unwrap(), outer_cid);
+        assert_eq!(outer_rx.open(&mut nested_pkt).unwrap().1, e2e_dg::DG_DATA);
+        assert_eq!(strip_dg_data_header(&mut nested_pkt).unwrap(), inner_cid);
+        assert_eq!(inner_rx.open(&mut nested_pkt).unwrap().1, e2e_dg::DG_DATA);
+    });
+    assert_eq!(
+        (a_nest, d_nest),
+        (0, 0),
+        "nested double-layer Datagram PacketBuf sealing/opening must perform (0, 0) allocs"
+    );
+    assert_eq!(nested_pkt.payload().as_ptr(), ptr_before);
+    assert_eq!(nested_pkt.len(), 1_240);
+    assert!(nested_pkt.payload().iter().all(|&b| b == 0x42));
+}
+
+// ---------------------------------------------------------------------------
+// PR-0003 & PR-0009 — CountingAlloc Zero-Alloc Verification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0003_pr0009_zero_alloc_accessors_unregister_and_node_is_drained() {
+    use confluence_core::auth::{AuthExtensions, SessionAuth};
+    use confluence_core::{Node, ScopeInstance};
+
+    let tr = TestRuntime::new();
+    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let node = Node::builder(tr.runtime.clone()).build();
+    node.add_scope(Arc::clone(&scope_a)).unwrap();
+    node.add_scope(Arc::clone(&scope_b)).unwrap();
+
+    // 1. PR-0003 3A: absent / invalid-length carrier unregistration performs (0, 0) allocs.
+    let too_long = "x".repeat(256);
+    let (a_unreg, d_unreg, ()) = measure_allocs(|| {
+        assert!(!scope_a.unregister_stream_carrier("missing"));
+        assert!(!scope_a.unregister_stream_carrier(""));
+        assert!(!scope_a.unregister_stream_carrier(&too_long));
+        assert!(!scope_a.unregister_datagram_carrier("missing"));
+        assert!(!scope_a.unregister_datagram_carrier(""));
+        assert!(!scope_a.unregister_datagram_carrier(&too_long));
+    });
+    assert_eq!(
+        (a_unreg, d_unreg),
+        (0, 0),
+        "absent/invalid unregister_*_carrier must perform (0, 0) allocs"
+    );
+
+    // 2. PR-0003 3C: `Node::is_drained()` performs (0, 0) allocs across mounted scopes.
+    let (a_drain, d_drain, drained) = measure_allocs(|| node.is_drained());
+    assert!(drained);
+    assert_eq!(
+        (a_drain, d_drain),
+        (0, 0),
+        "Node::is_drained() must perform (0, 0) allocs"
+    );
+
+    // 3. PR-0009 #12a & #15a: `SessionAuth::session_id()` and `SessionAuth::target()` perform
+    //    (0, 0) allocs on repeated reads.
+    let sid = SessionId::next();
+    let target = TargetRef::Transit {
+        name: "relay/eu/bob",
+        plane: Plane::Datagram,
+    };
+    let auth = SessionAuth::new(scope_a.public_key(), AuthExtensions::empty())
+        .with_session_id(sid)
+        .with_target(target);
+    let (a_sa, d_sa, (got_sid, got_target)) = measure_allocs(|| {
+        let mut last_sid = None;
+        let mut last_plane = None;
+        for _ in 0..32 {
+            last_sid = auth.session_id();
+            last_plane = auth.target().map(|t| (t.name().len(), t.plane()));
+        }
+        (last_sid, last_plane)
+    });
+    assert_eq!(got_sid, Some(sid));
+    assert_eq!(got_target, Some(("relay/eu/bob".len(), Plane::Datagram)));
+    assert_eq!(
+        (a_sa, d_sa),
+        (0, 0),
+        "SessionAuth::session_id() and SessionAuth::target() must perform (0, 0) allocs"
+    );
+}
+
+#[test]
+fn pr0011_zero_alloc_setup_timeout_accessor_and_precheck() {
+    use confluence_core::ScopeInstance;
+    use confluence_core::constants::{MAX_SETUP_TIMEOUT, MIN_SETUP_TIMEOUT, SETUP_TIMEOUT};
+
+    let tr = TestRuntime::new();
+    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_setup_timeout(Duration::from_secs(10))
+        .build();
+    let other_kp = ScopeKeypair::generate();
+    let origin_kp = ScopeKeypair::generate();
+
+    // Build a valid flight for `scope` (corrupted mac1) and a flight for an unknown scope.
+    let cookies = HashMap::new();
+    let (_st1, mut bad_mac1) = SetupFlightBuilder::build(&SetupFlightParams {
+        local: &origin_kp,
+        plane: Plane::Datagram,
+        origin_local_mtu: 1232,
+        min_mtu: 1152,
+        upstream_cid: Cid::from_parts(1, 1).unwrap(),
+        destination: scope.public_key(),
+        endpoint: "ep",
+        dest_credential: b"",
+        hops: &[],
+        cookies: &cookies,
+        wall_time_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+    let last = bad_mac1.len() - 1;
+    bad_mac1[last] ^= 0x01;
+
+    let (_st2, unknown_scope) = SetupFlightBuilder::build(&SetupFlightParams {
+        local: &origin_kp,
+        plane: Plane::Datagram,
+        origin_local_mtu: 1232,
+        min_mtu: 1152,
+        upstream_cid: Cid::from_parts(2, 1).unwrap(),
+        destination: other_kp.public_key(),
+        endpoint: "ep",
+        dest_credential: b"",
+        hops: &[],
+        cookies: &cookies,
+        wall_time_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+
+    let (a, d, (t, bad, unk)) = measure_allocs(|| {
+        let t = scope.setup_timeout();
+        let bad = scope.precheck_datagram_setup(&bad_mac1);
+        let unk = scope.precheck_datagram_setup(&unknown_scope);
+        (t, bad, unk)
+    });
+    assert_eq!(t, Duration::from_secs(10));
+    assert!(!bad);
+    assert!(!unk);
+    assert_eq!(MIN_SETUP_TIMEOUT, Duration::from_secs(1));
+    assert_eq!(SETUP_TIMEOUT, Duration::from_secs(3));
+    assert_eq!(MAX_SETUP_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(
+        (a, d),
+        (0, 0),
+        "setup_timeout() and pre-DH precheck rejections must perform (0, 0) allocs"
+    );
 }

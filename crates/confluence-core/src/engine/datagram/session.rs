@@ -1,12 +1,14 @@
-//! End-to-end encrypted Datagram session (`E2eDatagram`) and steady-state worker
-//! driving live Path MTU agreement, idempotent in-band lease renewal, and `TrafficGate` (Spec §5.7.1, §5.8.1, §6.5–6.7).
+//! End-to-end encrypted Datagram session (`E2eDatagram`), zero-cost Seam 1 adapter
+//! (`E2eDatagramLink`), and steady-state worker driving live Path MTU agreement,
+//! idempotent in-band lease renewal, and `TrafficGate` (Spec §5.7.1, §5.8.1, §6.5–6.7).
 
 use core::fmt;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
-use core::task::Poll;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_core::Stream as FuturesStream;
 use futures_util::stream::FuturesUnordered;
@@ -28,12 +30,12 @@ use crate::protocol::renewal::{
     CredentialFetchOutcome, RenewalAction, RenewalDriver, RenewalSlot, RenewalVerifierState,
     VerifierRenewalAction,
 };
-use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch, WatchReceiver};
+use crate::runtime::sync::{Watch, WatchReceiver};
 use crate::seam::auth::{AuthRequest, CredentialRequest, DatagramAction, Lease};
-use crate::seam::channel::MtuWatch;
+use crate::seam::channel::{ChannelCaps, DatagramLink, MtuSender, MtuWatch, TrySendError};
 use crate::seam::path::PathOutcome;
 use crate::trust::lease::{LeaseHandle, TrafficGateCache};
-use crate::types::{Cid, Credential, Direction, Plane, PublicKey, Role, TargetRef};
+use crate::types::{Cid, Credential, Direction, LinkId, Plane, PublicKey, Role, TargetRef};
 use crate::wire::datagram::{
     DgHopControlHeader, decode_mtu_ack_payload, decode_mtu_payload, decode_renew_ok_payload,
     decode_renew_payload, encode_mtu_ack_payload, encode_mtu_payload, encode_renew_ok_payload,
@@ -41,13 +43,300 @@ use crate::wire::datagram::{
 };
 use crate::wire::opcodes::{decode_wire_error_bytes, e2e_dg, encode_wire_error_bytes, outer};
 
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 // ---------------------------------------------------------------------------
-// Public `E2eDatagram` Handle
+// Zero-`unsafe`, Zero-Alloc Steady-State Bounded Poll Queue (PR-0008)
 // ---------------------------------------------------------------------------
 
-struct QueuedOutbound {
-    pkt: PacketBuf,
-    _permit: SemaphorePermit,
+const WAKE_BATCH_CAP: usize = 8;
+
+struct WakeBatch {
+    wakers: [Option<Waker>; WAKE_BATCH_CAP],
+    len: usize,
+}
+
+impl WakeBatch {
+    const fn new() -> Self {
+        Self {
+            wakers: [const { None }; WAKE_BATCH_CAP],
+            len: 0,
+        }
+    }
+
+    fn pop_from(waiters: &mut VecDeque<Waker>, limit: &mut usize) -> Self {
+        let mut batch = Self::new();
+        while batch.len < WAKE_BATCH_CAP && *limit > 0 {
+            let Some(w) = waiters.pop_front() else {
+                *limit = 0;
+                break;
+            };
+            batch.wakers[batch.len] = Some(w);
+            batch.len += 1;
+            *limit -= 1;
+        }
+        batch
+    }
+
+    fn wake_all(&mut self) {
+        for slot in &mut self.wakers[..self.len] {
+            if let Some(w) = slot.take() {
+                w.wake();
+            }
+        }
+        self.len = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuePushError {
+    Full,
+    Closed,
+}
+
+struct PacketQueueState {
+    buf: VecDeque<PacketBuf>,
+    space_waiters: VecDeque<Waker>,
+    data_waiters: VecDeque<Waker>,
+    closed: bool,
+}
+
+struct PacketQueue {
+    cap: usize,
+    closed: AtomicBool,
+    state: Mutex<PacketQueueState>,
+}
+
+impl PacketQueue {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            closed: AtomicBool::new(false),
+            state: Mutex::new(PacketQueueState {
+                buf: VecDeque::with_capacity(cap),
+                space_waiters: VecDeque::with_capacity(WAKE_BATCH_CAP),
+                data_waiters: VecDeque::with_capacity(WAKE_BATCH_CAP),
+                closed: false,
+            }),
+        }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn register_waiter(waiters: &mut VecDeque<Waker>, waker: &Waker) {
+        if !waiters.iter().any(|existing| existing.will_wake(waker)) {
+            waiters.push_back(waker.clone());
+        }
+    }
+
+    fn finish_wake(
+        &self,
+        mut first_batch: WakeBatch,
+        mut remaining: usize,
+        select: fn(&mut PacketQueueState) -> &mut VecDeque<Waker>,
+    ) {
+        first_batch.wake_all();
+        while remaining > 0 {
+            let mut next_batch = {
+                let mut st = lock_unpoisoned(&self.state);
+                WakeBatch::pop_from(select(&mut st), &mut remaining)
+            };
+            if next_batch.len == 0 {
+                break;
+            }
+            next_batch.wake_all();
+        }
+    }
+
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        let mut st = lock_unpoisoned(&self.state);
+        if st.closed {
+            return Poll::Ready(Err(()));
+        }
+        if st.buf.len() < self.cap {
+            return Poll::Ready(Ok(()));
+        }
+        Self::register_waiter(&mut st.space_waiters, cx.waker());
+        Poll::Pending
+    }
+
+    fn try_push(&self, pkt: PacketBuf) -> Result<(), (QueuePushError, PacketBuf)> {
+        let (batch, remaining) = {
+            let mut st = lock_unpoisoned(&self.state);
+            if st.closed {
+                return Err((QueuePushError::Closed, pkt));
+            }
+            if st.buf.len() >= self.cap {
+                return Err((QueuePushError::Full, pkt));
+            }
+            st.buf.push_back(pkt);
+            let mut remaining = st.data_waiters.len();
+            let batch = WakeBatch::pop_from(&mut st.data_waiters, &mut remaining);
+            (batch, remaining)
+        };
+        self.finish_wake(batch, remaining, |st| &mut st.data_waiters);
+        Ok(())
+    }
+
+    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<PacketBuf>> {
+        let (pkt, batch, remaining) = {
+            let mut st = lock_unpoisoned(&self.state);
+            if let Some(pkt) = st.buf.pop_front() {
+                let mut remaining = st.space_waiters.len();
+                let batch = WakeBatch::pop_from(&mut st.space_waiters, &mut remaining);
+                (pkt, batch, remaining)
+            } else if st.closed {
+                return Poll::Ready(None);
+            } else {
+                Self::register_waiter(&mut st.data_waiters, cx.waker());
+                return Poll::Pending;
+            }
+        };
+        self.finish_wake(batch, remaining, |st| &mut st.space_waiters);
+        Poll::Ready(Some(pkt))
+    }
+
+    fn close_internal(&self, discard_buffered: bool) {
+        let mut discarded: [Option<PacketBuf>; DATAGRAM_SESSION_QUEUE_CAP] =
+            [const { None }; DATAGRAM_SESSION_QUEUE_CAP];
+        let mut discarded_len = 0usize;
+
+        let (space_batch, space_rem, data_batch, data_rem) = {
+            let mut st = lock_unpoisoned(&self.state);
+            st.closed = true;
+            self.closed.store(true, Ordering::Release);
+            if discard_buffered {
+                while let Some(pkt) = st.buf.pop_front() {
+                    if discarded_len < discarded.len() {
+                        discarded[discarded_len] = Some(pkt);
+                        discarded_len += 1;
+                    } else {
+                        drop(pkt);
+                    }
+                }
+            }
+            let mut space_rem = st.space_waiters.len();
+            let space_batch = WakeBatch::pop_from(&mut st.space_waiters, &mut space_rem);
+            let mut data_rem = st.data_waiters.len();
+            let data_batch = WakeBatch::pop_from(&mut st.data_waiters, &mut data_rem);
+            (space_batch, space_rem, data_batch, data_rem)
+        };
+
+        for slot in &mut discarded[..discarded_len] {
+            drop(slot.take());
+        }
+        self.finish_wake(space_batch, space_rem, |st| &mut st.space_waiters);
+        self.finish_wake(data_batch, data_rem, |st| &mut st.data_waiters);
+    }
+
+    fn close_discard(&self) {
+        self.close_internal(true);
+    }
+
+    fn close_keep_buffered(&self) {
+        self.close_internal(false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Session State, HandleGuard, Public `E2eDatagram` & `E2eDatagramLink`
+// ---------------------------------------------------------------------------
+
+const E2E_SOURCE_TAG_DOMAIN: &str = "confluence-v1-e2e-source-tag";
+
+fn derive_e2e_source_tag(peer: PublicKey) -> [u8; 16] {
+    let derived = blake3::derive_key(E2E_SOURCE_TAG_DOMAIN, peer.as_bytes());
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&derived[..16]);
+    tag
+}
+
+struct SessionShared {
+    tx_queue: PacketQueue,
+    rx_queue: PacketQueue,
+    current_mtu: AtomicU16,
+    max_payload: AtomicUsize,
+    initial_wire_mtu: u16,
+    payload_mtu_watch: MtuWatch,
+    closed_rx: WatchReceiver<Option<CoreError>>,
+    close_req: Watch<Option<CoreError>>,
+    link_id: LinkId,
+    source_tag: [u8; 16],
+}
+
+impl SessionShared {
+    #[inline]
+    fn mtu(&self) -> u16 {
+        self.current_mtu.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn max_payload(&self) -> usize {
+        self.max_payload.load(Ordering::Acquire)
+    }
+
+    fn payload_mtu_watch(&self) -> MtuWatch {
+        let mut watch = self.payload_mtu_watch.clone();
+        let _ = watch.sample();
+        watch
+    }
+
+    fn terminal_err(&self) -> CoreError {
+        self.closed_rx
+            .borrow_cloned()
+            .or_else(|| self.close_req.borrow_cloned())
+            .unwrap_or(CoreError::Closed)
+    }
+
+    fn poll_tx_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        match self.tx_queue.poll_send_ready(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(())) => Poll::Ready(Err(self.terminal_err())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+        match self.rx_queue.poll_pop(cx) {
+            Poll::Ready(Some(pkt)) => Poll::Ready(Ok(pkt)),
+            Poll::Ready(None) => Poll::Ready(Err(self.terminal_err())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Latches strictly the FIRST close error in `close_req` BEFORE closing `tx_queue` so the
+    /// worker always observes the first recorded error (even on `Ev::Outbound(None)` or when
+    /// `HandleGuard::drop` runs immediately after `close_with_error`, PR-0008).
+    fn close_with_error(&self, err: CoreError) {
+        let _ = self.close_req.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(err);
+                true
+            } else {
+                false
+            }
+        });
+        self.tx_queue.close_discard();
+    }
+}
+
+/// RAII last-clone handle guard shared across all [`E2eDatagram`] and [`E2eDatagramLink`] handles
+/// for a single session. Dropping the final application handle cleanly initiates teardown without
+/// overwriting any earlier latched `close_with_error` reason.
+struct HandleGuard {
+    shared: Arc<SessionShared>,
+}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        self.shared.close_with_error(CoreError::Closed);
+    }
 }
 
 /// Established end-to-end encrypted discrete datagram session (Datagram Plane).
@@ -56,13 +345,8 @@ struct QueuedOutbound {
 /// transmitting on the wire or closing the session (Spec §6.5).
 #[derive(Clone)]
 pub struct E2eDatagram {
-    tx_sem: Arc<CloseableSemaphore>,
-    tx_queue: async_channel::Sender<QueuedOutbound>,
-    rx_queue: async_channel::Receiver<PacketBuf>,
-    current_mtu: Arc<AtomicU16>,
-    max_payload: Arc<AtomicUsize>,
-    closed_rx: WatchReceiver<Option<CoreError>>,
-    close_req: Watch<Option<CoreError>>,
+    shared: Arc<SessionShared>,
+    guard: Arc<HandleGuard>,
     peer: PublicKey,
 }
 
@@ -76,17 +360,42 @@ impl E2eDatagram {
     /// Returns the live authenticated wire path MTU across all legs.
     #[must_use]
     pub fn mtu(&self) -> u16 {
-        self.current_mtu.load(Ordering::Acquire)
+        self.shared.mtu()
     }
 
     /// Returns the live maximum application payload bytes (`mtu.saturating_sub(30)`).
     #[must_use]
     pub fn max_payload(&self) -> usize {
-        self.max_payload.load(Ordering::Acquire)
+        self.shared.max_payload()
     }
 
-    fn terminal_err(&self) -> CoreError {
-        self.closed_rx.borrow_cloned().unwrap_or(CoreError::Closed)
+    /// Returns a live [`MtuWatch`] tracking this session's maximum end-to-end
+    /// **application payload** size in bytes (`path_mtu.saturating_sub(DG_OVERHEAD)`,
+    /// matching [`Self::max_payload`]), pre-synchronized to the current payload MTU at call time.
+    ///
+    /// - Wakes [`MtuWatch::changed`] whenever the authenticated path payload MTU increases
+    ///   or decreases while staying at or above the negotiated floor.
+    /// - Resolves [`MtuWatch::changed`] to `None` immediately when the session enters teardown
+    ///   (strictly before best-effort `DG_CLOSE` network sends).
+    #[must_use]
+    pub fn payload_mtu_watch(&self) -> MtuWatch {
+        self.shared.payload_mtu_watch()
+    }
+
+    /// Converts this [`E2eDatagram`] handle into a zero-cost Seam 1 [`E2eDatagramLink`]
+    /// adapter implementing [`DatagramLink`].
+    ///
+    /// Shares the exact same underlying session state, queues, `MtuWatch`, and `LinkId`
+    /// with zero extra background tasks and zero packet copies. Callers needing both handles
+    /// may call `e2e.clone().into_link()`, though a session attached to a `DatagramPort`
+    /// should have a single receive consumer.
+    #[must_use]
+    pub fn into_link(self) -> E2eDatagramLink {
+        E2eDatagramLink {
+            shared: self.shared,
+            guard: self.guard,
+            peer: self.peer,
+        }
     }
 
     /// Non-blocking datagram send (Spec §6.5).
@@ -99,49 +408,35 @@ impl E2eDatagram {
         if pkt.len() > max {
             return Err(CoreError::MessageTooLarge(max));
         }
-        let permit = match self.tx_sem.try_acquire() {
-            Ok(p) => p,
-            Err(CoreError::Busy) => return Err(CoreError::WouldBlock),
-            Err(_) => return Err(self.terminal_err()),
-        };
-        self.tx_queue
-            .try_send(QueuedOutbound {
-                pkt,
-                _permit: permit,
-            })
-            .map_err(|_| self.terminal_err())
+        match self.shared.tx_queue.try_push(pkt) {
+            Ok(()) => Ok(()),
+            Err((QueuePushError::Full, _)) => Err(CoreError::WouldBlock),
+            Err((QueuePushError::Closed, _)) => Err(self.shared.terminal_err()),
+        }
     }
 
     /// Awaits outbound queue capacity, re-checks live `max_payload`, and enqueues `pkt` (Spec §6.5).
-    pub async fn send_wait(&self, pkt: PacketBuf) -> Result<(), CoreError> {
-        let max = self.max_payload();
-        if pkt.len() > max {
-            return Err(CoreError::MessageTooLarge(max));
+    pub async fn send_wait(&self, mut pkt: PacketBuf) -> Result<(), CoreError> {
+        loop {
+            let max = self.max_payload();
+            if pkt.len() > max {
+                return Err(CoreError::MessageTooLarge(max));
+            }
+            match self.shared.tx_queue.try_push(pkt) {
+                Ok(()) => return Ok(()),
+                Err((QueuePushError::Closed, _)) => return Err(self.shared.terminal_err()),
+                Err((QueuePushError::Full, returned)) => {
+                    pkt = returned;
+                    poll_fn(|cx| self.shared.poll_tx_ready(cx)).await?;
+                }
+            }
         }
-        let permit = self
-            .tx_sem
-            .acquire()
-            .await
-            .map_err(|_| self.terminal_err())?;
-        // Re-check live max_payload after awaiting capacity (Spec §6.5).
-        let max_after = self.max_payload();
-        if pkt.len() > max_after {
-            return Err(CoreError::MessageTooLarge(max_after));
-        }
-        self.tx_queue
-            .try_send(QueuedOutbound {
-                pkt,
-                _permit: permit,
-            })
-            .map_err(|_| self.terminal_err())
     }
 
-    /// Receives the next authenticated inbound application datagram.
+    /// Receives the next authenticated inbound application datagram, draining any buffered RX
+    /// packets in FIFO order before returning the terminal session error on close.
     pub async fn recv(&self) -> Result<PacketBuf, CoreError> {
-        self.rx_queue
-            .recv()
-            .await
-            .map_err(|_| self.terminal_err())
+        poll_fn(|cx| self.shared.poll_recv(cx)).await
     }
 
     /// Cleanly initiates session teardown with [`CoreError::Closed`].
@@ -154,19 +449,11 @@ impl E2eDatagram {
     ///
     /// Preserves the first close reason if called multiple times.
     pub(crate) fn close_with_error(&self, err: CoreError) {
-        self.tx_sem.close();
-        let _ = self.close_req.send_if_modified(|slot| {
-            if slot.is_none() {
-                *slot = Some(err);
-                true
-            } else {
-                false
-            }
-        });
+        self.shared.close_with_error(err);
     }
 
     pub(crate) fn subscribe_closed(&self) -> WatchReceiver<Option<CoreError>> {
-        self.closed_rx.clone()
+        self.shared.closed_rx.clone()
     }
 }
 
@@ -177,6 +464,109 @@ impl fmt::Debug for E2eDatagram {
             .field("mtu", &self.mtu())
             .field("max_payload", &self.max_payload())
             .finish()
+    }
+}
+
+/// Zero-cost Seam 1 [`DatagramLink`] adapter over an established [`E2eDatagram`] session.
+///
+/// Created via [`E2eDatagram::into_link`]. Separates Seam 1 `DatagramLink` /
+/// [`crate::channel::DatagramLinkExt`] semantics (live payload MTU caps, `MtuTooSmall` oversize
+/// errors, `LinkId`, `source_tag`) cleanly from Seam 4 [`E2eDatagram`] (`MessageTooLarge` oversize
+/// errors, inherent `send`), avoiding any method-resolution collision on `Arc<E2eDatagram>::send`.
+#[derive(Clone)]
+pub struct E2eDatagramLink {
+    shared: Arc<SessionShared>,
+    guard: Arc<HandleGuard>,
+    peer: PublicKey,
+}
+
+impl E2eDatagramLink {
+    /// Returns the authenticated remote peer's static public key.
+    #[must_use]
+    pub const fn peer(&self) -> PublicKey {
+        self.peer
+    }
+
+    /// Cleanly initiates session teardown with [`CoreError::Closed`].
+    pub fn close(&self) {
+        let _ = &self.guard;
+        self.shared.close_with_error(CoreError::Closed);
+    }
+}
+
+impl fmt::Debug for E2eDatagramLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("E2eDatagramLink")
+            .field("peer", &self.peer)
+            .field("link_id", &self.shared.link_id)
+            .field("mtu", &self.current_mtu())
+            .finish()
+    }
+}
+
+impl DatagramLink for E2eDatagramLink {
+    /// Returns live capabilities for this E2E datagram session as a Seam 1 link:
+    /// - `base_mtu()` = initial negotiated wire path MTU,
+    /// - `reliable_underlay()` = `false`,
+    /// - `mtu()` / `mtu_watch()` = live maximum **application payload** bytes
+    ///   (`path_mtu.saturating_sub(DG_OVERHEAD)`, identical to [`E2eDatagram::payload_mtu_watch`]).
+    fn caps(&self) -> ChannelCaps {
+        ChannelCaps::dynamic(
+            self.shared.initial_wire_mtu,
+            false,
+            self.shared.payload_mtu_watch(),
+        )
+    }
+
+    /// Lock-free read of live application payload MTU (`max_payload` clamped to `u16`).
+    fn current_mtu(&self) -> u16 {
+        u16::try_from(self.shared.max_payload()).unwrap_or(u16::MAX)
+    }
+
+    /// Polls until the 16-packet outbound session queue has capacity, or returns the terminal error.
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        self.shared.poll_tx_ready(cx)
+    }
+
+    /// Non-blocking send adhering to the Seam 1 [`DatagramLink::try_send`] contract:
+    /// maps oversize payloads (`packet.len() > max_payload`) to [`CoreError::MtuTooSmall`],
+    /// returns [`CoreError::WouldBlock`] when the 16-packet outbound queue is full, and preserves
+    /// terminal session errors after close—returning `packet` untouched in [`TrySendError`].
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+        if self.shared.tx_queue.is_closed() {
+            return Err(TrySendError::new(self.shared.terminal_err(), packet));
+        }
+        let max = self.shared.max_payload();
+        if packet.len() > max {
+            let max_u16 = u16::try_from(max).unwrap_or(u16::MAX);
+            return Err(TrySendError::new(CoreError::MtuTooSmall(max_u16), packet));
+        }
+        match self.shared.tx_queue.try_push(packet) {
+            Ok(()) => Ok(()),
+            Err((QueuePushError::Full, pkt)) => Err(TrySendError::new(CoreError::WouldBlock, pkt)),
+            Err((QueuePushError::Closed, pkt)) => {
+                Err(TrySendError::new(self.shared.terminal_err(), pkt))
+            }
+        }
+    }
+
+    /// Polls for the next authenticated inbound application datagram, draining any buffered
+    /// RX packets in FIFO order before returning the terminal session error on close.
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+        self.shared.poll_recv(cx)
+    }
+
+    /// Stable, domain-separated per-peer 16-byte source tag computed once at session spawn via
+    /// `blake3::derive_key("confluence-v1-e2e-source-tag", peer.as_bytes())[..16]`
+    /// (isolating flood cookies per outer peer when nesting an inner `ScopeInstance`).
+    fn source_tag(&self) -> [u8; 16] {
+        self.shared.source_tag
+    }
+
+    /// Stable unique [`LinkId`] allocated once per session and shared across all clones of
+    /// [`E2eDatagram`] / [`E2eDatagramLink`] (enabling `DatagramPort` deduplication per Spec §8.2 Rule 4).
+    fn link_id(&self) -> LinkId {
+        self.shared.link_id
     }
 }
 
@@ -210,6 +600,7 @@ pub(crate) struct DatagramSessionParams {
     pub binding: Binding,
     pub remote_cid: Cid,
     pub mtu_watch: MtuWatch,
+    pub wire_mtu_channel: Option<(MtuSender, MtuWatch)>,
     pub tx: DatagramTx,
     pub rx: DatagramRx,
     pub lease: Arc<LeaseHandle>,
@@ -218,59 +609,56 @@ pub(crate) struct DatagramSessionParams {
 }
 
 /// Spawns the steady-state E2E Datagram worker and returns the [`E2eDatagram`] handle.
-pub(crate) fn spawn_datagram_session(params: DatagramSessionParams) -> E2eDatagram {
+pub(crate) fn spawn_datagram_session(mut params: DatagramSessionParams) -> E2eDatagram {
     let initial_mtu = match &params.role {
         DatagramSessionRole::Origin(o) => o.path_mtu.current_mtu(),
         DatagramSessionRole::Destination(d) => d.path_mtu.current_mtu(),
     };
     let initial_max_payload = usize::from(initial_mtu).saturating_sub(DG_OVERHEAD);
 
-    let tx_sem = CloseableSemaphore::new(DATAGRAM_SESSION_QUEUE_CAP);
-    let (tx_queue, tx_rx) = async_channel::bounded::<QueuedOutbound>(DATAGRAM_SESSION_QUEUE_CAP);
-    let (rx_tx, rx_queue) = async_channel::bounded::<PacketBuf>(DATAGRAM_SESSION_QUEUE_CAP);
-    let current_mtu = Arc::new(AtomicU16::new(initial_mtu));
-    let max_payload = Arc::new(AtomicUsize::new(initial_max_payload));
+    let (wire_mtu_tx, wire_mtu_watch) = params
+        .wire_mtu_channel
+        .take()
+        .unwrap_or_else(|| MtuWatch::channel(initial_mtu));
+    let payload_mtu_watch = wire_mtu_watch.with_overhead(DG_OVERHEAD as u16);
+
     let (closed_tx, closed_rx) = Watch::new(None::<CoreError>);
     let (close_req, close_req_rx) = Watch::new(None::<CoreError>);
 
     let peer = params.peer;
     let spawner = Arc::clone(&params.scope.runtime.spawner);
-    let handle = E2eDatagram {
-        tx_sem: Arc::clone(&tx_sem),
-        tx_queue,
-        rx_queue,
-        current_mtu: Arc::clone(&current_mtu),
-        max_payload: Arc::clone(&max_payload),
+    let shared = Arc::new(SessionShared {
+        tx_queue: PacketQueue::new(DATAGRAM_SESSION_QUEUE_CAP),
+        rx_queue: PacketQueue::new(DATAGRAM_SESSION_QUEUE_CAP),
+        current_mtu: AtomicU16::new(initial_mtu),
+        max_payload: AtomicUsize::new(initial_max_payload),
+        initial_wire_mtu: initial_mtu,
+        payload_mtu_watch,
         closed_rx,
         close_req,
+        link_id: LinkId::allocate(),
+        source_tag: derive_e2e_source_tag(peer),
+    });
+    let guard = Arc::new(HandleGuard {
+        shared: Arc::clone(&shared),
+    });
+    let handle = E2eDatagram {
+        shared: Arc::clone(&shared),
+        guard,
         peer,
     };
 
     spawner.spawn(Box::pin(async move {
-        run_datagram_session(
-            params,
-            tx_sem,
-            tx_rx,
-            rx_tx,
-            current_mtu,
-            max_payload,
-            closed_tx,
-            close_req_rx,
-        )
-        .await;
+        run_datagram_session(params, shared, wire_mtu_tx, closed_tx, close_req_rx).await;
     }));
 
     handle
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_datagram_session(
     params: DatagramSessionParams,
-    tx_sem: Arc<CloseableSemaphore>,
-    tx_rx: async_channel::Receiver<QueuedOutbound>,
-    rx_tx: async_channel::Sender<PacketBuf>,
-    current_mtu: Arc<AtomicU16>,
-    max_payload: Arc<AtomicUsize>,
+    shared: Arc<SessionShared>,
+    wire_mtu_tx: MtuSender,
     closed_tx: Watch<Option<CoreError>>,
     mut close_req_rx: WatchReceiver<Option<CoreError>>,
 ) {
@@ -280,6 +668,7 @@ async fn run_datagram_session(
         binding,
         remote_cid,
         mut mtu_watch,
+        wire_mtu_channel: _,
         mut tx,
         mut rx,
         lease,
@@ -300,7 +689,7 @@ async fn run_datagram_session(
             scope
                 .metrics
                 .record_rx(Plane::Datagram, first.len() as u64, true);
-            if rx_tx.try_send(first).is_err() {
+            if shared.rx_queue.try_push(first).is_err() {
                 scope
                     .metrics
                     .queue_drops_total
@@ -334,7 +723,7 @@ async fn run_datagram_session(
                 match change {
                     MtuChange::BelowFloor(m) => Some(CoreError::MtuTooSmall(m)),
                     MtuChange::Changed(m) => {
-                        apply_effective_mtu(&current_mtu, &max_payload, m, &scope);
+                        apply_effective_mtu(&shared, &wire_mtu_tx, m, &scope);
                         scope
                             .path_source
                             .report_outcome(orig.path_id, PathOutcome::MtuChanged { mtu: m });
@@ -391,7 +780,7 @@ async fn run_datagram_session(
                 match change {
                     MtuChange::BelowFloor(m) => Some(CoreError::MtuTooSmall(m)),
                     MtuChange::Changed(m) => {
-                        apply_effective_mtu(&current_mtu, &max_payload, m, &scope);
+                        apply_effective_mtu(&shared, &wire_mtu_tx, m, &scope);
                         send_fatal
                     }
                     MtuChange::Unchanged => send_fatal,
@@ -418,7 +807,7 @@ async fn run_datagram_session(
                 LocalClose(CoreError),
                 MtuChanged(u16),
                 Inbound(Result<PacketBuf, CoreError>),
-                Outbound(Result<QueuedOutbound, async_channel::RecvError>),
+                Outbound(Option<PacketBuf>),
                 CredFetched(RenewalSlot, Result<Credential, CoreError>),
                 DestAuthDone(u64, Result<Lease, CoreError>),
                 TimerFired,
@@ -430,7 +819,6 @@ async fn run_datagram_session(
                 let mut cl_fut = Box::pin(wait_close_req(&mut close_req_rx));
                 let mut mtu_fut = Box::pin(wait_mtu_change(&mut mtu_watch));
                 let mut in_fut = Box::pin(binding.recv());
-                let mut out_fut = Box::pin(tx_rx.recv());
                 let mut timer_fut = Box::pin(sleep_optional(&*clock, next_timer));
 
                 poll_fn(|cx| {
@@ -462,7 +850,7 @@ async fn run_datagram_session(
                     // DG-15: Alternate inbound/outbound polling so continuous inbound traffic
                     // cannot starve the application outbound send queue (or vice versa).
                     if prefer_outbound {
-                        if let Poll::Ready(item) = out_fut.as_mut().poll(cx) {
+                        if let Poll::Ready(item) = shared.tx_queue.poll_pop(cx) {
                             return Poll::Ready(Ev::Outbound(item));
                         }
                         if let Poll::Ready(pkt) = in_fut.as_mut().poll(cx) {
@@ -472,7 +860,7 @@ async fn run_datagram_session(
                         if let Poll::Ready(pkt) = in_fut.as_mut().poll(cx) {
                             return Poll::Ready(Ev::Inbound(pkt));
                         }
-                        if let Poll::Ready(item) = out_fut.as_mut().poll(cx) {
+                        if let Poll::Ready(item) = shared.tx_queue.poll_pop(cx) {
                             return Poll::Ready(Ev::Outbound(item));
                         }
                     }
@@ -498,7 +886,7 @@ async fn run_datagram_session(
                             match orig.path_mtu.update_local(new_local_mtu) {
                                 MtuChange::BelowFloor(m) => break CoreError::MtuTooSmall(m),
                                 MtuChange::Changed(m) => {
-                                    apply_effective_mtu(&current_mtu, &max_payload, m, &scope);
+                                    apply_effective_mtu(&shared, &wire_mtu_tx, m, &scope);
                                     scope.path_source.report_outcome(
                                         orig.path_id,
                                         PathOutcome::MtuChanged { mtu: m },
@@ -542,7 +930,7 @@ async fn run_datagram_session(
                             match change {
                                 MtuChange::BelowFloor(m) => break CoreError::MtuTooSmall(m),
                                 MtuChange::Changed(m) => {
-                                    apply_effective_mtu(&current_mtu, &max_payload, m, &scope);
+                                    apply_effective_mtu(&shared, &wire_mtu_tx, m, &scope);
                                 }
                                 MtuChange::Unchanged => {}
                             }
@@ -590,7 +978,7 @@ async fn run_datagram_session(
                                 scope
                                     .metrics
                                     .record_rx(Plane::Datagram, pkt.len() as u64, true);
-                                if rx_tx.try_send(pkt).is_err() {
+                                if shared.rx_queue.try_push(pkt).is_err() {
                                     scope
                                         .metrics
                                         .queue_drops_total
@@ -625,8 +1013,8 @@ async fn run_datagram_session(
                                             }
                                             MtuChange::Changed(m) => {
                                                 apply_effective_mtu(
-                                                    &current_mtu,
-                                                    &max_payload,
+                                                    &shared,
+                                                    &wire_mtu_tx,
                                                     m,
                                                     &scope,
                                                 );
@@ -656,8 +1044,8 @@ async fn run_datagram_session(
                                             }
                                             MtuChange::Changed(m) => {
                                                 apply_effective_mtu(
-                                                    &current_mtu,
-                                                    &max_payload,
+                                                    &shared,
+                                                    &wire_mtu_tx,
                                                     m,
                                                     &scope,
                                                 );
@@ -718,6 +1106,11 @@ async fn run_datagram_session(
                                         }
                                         VerifierRenewalAction::AuthorizeNew(new_id) => {
                                             if let Some((cred_owned, ep_name)) = auth_args {
+                                                let Some((session_id, publication_id)) =
+                                                    lease.verifier_ids()
+                                                else {
+                                                    break CoreError::Closed;
+                                                };
                                                 let scope_c = Arc::clone(&scope);
                                                 dest_auth_fut = Some(Box::pin(async move {
                                                     let res = scope_c
@@ -730,6 +1123,8 @@ async fn run_datagram_session(
                                                             },
                                                             credential: cred_owned.as_bytes(),
                                                             is_renewal: true,
+                                                            session_id,
+                                                            publication_id,
                                                         })
                                                         .await;
                                                     (new_id, res)
@@ -831,7 +1226,7 @@ async fn run_datagram_session(
                                 match orig.path_mtu.on_hop_mtu(dist, epoch, mtu) {
                                     MtuChange::BelowFloor(m) => break CoreError::MtuTooSmall(m),
                                     MtuChange::Changed(m) => {
-                                        apply_effective_mtu(&current_mtu, &max_payload, m, &scope);
+                                        apply_effective_mtu(&shared, &wire_mtu_tx, m, &scope);
                                         scope.path_source.report_outcome(
                                             orig.path_id,
                                             PathOutcome::MtuChanged { mtu: m },
@@ -885,9 +1280,11 @@ async fn run_datagram_session(
                         }
                     }
                 }
-                Ev::Outbound(Err(_)) => break CoreError::Closed,
-                Ev::Outbound(Ok(QueuedOutbound { mut pkt, _permit })) => {
-                    let max = max_payload.load(Ordering::Acquire);
+                Ev::Outbound(None) => {
+                    break close_req_rx.borrow_cloned().unwrap_or(CoreError::Closed);
+                }
+                Ev::Outbound(Some(mut pkt)) => {
+                    let max = shared.max_payload();
                     if pkt.len() > max {
                         continue;
                     }
@@ -930,8 +1327,8 @@ async fn run_datagram_session(
                                         }
                                         MtuChange::Changed(m) => {
                                             apply_effective_mtu(
-                                                &current_mtu,
-                                                &max_payload,
+                                                &shared,
+                                                &wire_mtu_tx,
                                                 m,
                                                 &scope,
                                             );
@@ -989,8 +1386,8 @@ async fn run_datagram_session(
                                         }
                                         MtuChange::Changed(m) => {
                                             apply_effective_mtu(
-                                                &current_mtu,
-                                                &max_payload,
+                                                &shared,
+                                                &wire_mtu_tx,
                                                 m,
                                                 &scope,
                                             );
@@ -1225,9 +1622,9 @@ async fn run_datagram_session(
     );
 
     closed_tx.send(Some(terminal_reason.clone()));
-    tx_sem.close();
-    tx_rx.close();
-    rx_tx.close();
+    shared.tx_queue.close_discard();
+    shared.rx_queue.close_keep_buffered();
+    drop(wire_mtu_tx); // strictly BEFORE best-effort 50 ms e2e/hop DG_CLOSE sends (PR-0008)!
 
     // Teardown per Spec §6.5:
     // Best-effort (50 ms) e2e::DG_CLOSE(reason), plus (if Origin) hop::DG_CLOSE(reason) N-1..0.
@@ -1276,13 +1673,16 @@ async fn wait_close_req(rx: &mut WatchReceiver<Option<CoreError>>) -> CoreError 
 }
 
 fn apply_effective_mtu(
-    current_mtu: &AtomicU16,
-    max_payload: &AtomicUsize,
+    shared: &SessionShared,
+    wire_mtu_tx: &MtuSender,
     mtu: u16,
     scope: &ScopeCore,
 ) {
-    current_mtu.store(mtu, Ordering::Release);
-    max_payload.store(usize::from(mtu).saturating_sub(DG_OVERHEAD), Ordering::Release);
+    shared.current_mtu.store(mtu, Ordering::Release);
+    shared
+        .max_payload
+        .store(usize::from(mtu).saturating_sub(DG_OVERHEAD), Ordering::Release);
+    wire_mtu_tx.set(mtu);
     scope
         .metrics
         .mtu_updates_total
@@ -1375,5 +1775,265 @@ pub(crate) async fn abort_datagram_staged(
             .encode_packet(&sealed);
             binding.send_best_effort(pkt).await;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use super::*;
+
+    struct FlagWaker {
+        woken: AtomicUsize,
+    }
+
+    impl FlagWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                woken: AtomicUsize::new(0),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.woken.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// PR-0008: Multi-waiter (> 8) + cancelled waiters + re-entrant waker anti-livelock +
+    /// zero-reallocation capacity/pointer stability across 100 wake cycles.
+    #[test]
+    fn pr0008_packet_queue_multi_waiter_cancellation_reentrant_livelock_and_zero_realloc() {
+        // 1. Multi-waiter (> 8: 12 waiters) on TX `poll_send_ready` + cancelled first 4 waiters.
+        let q = Arc::new(PacketQueue::new(2));
+        q.try_push(PacketBuf::from_payload(b"a")).unwrap();
+        q.try_push(PacketBuf::from_payload(b"b")).unwrap();
+        assert!(matches!(
+            q.try_push(PacketBuf::from_payload(b"c")),
+            Err((QueuePushError::Full, _))
+        ));
+
+        let flags: Vec<Arc<FlagWaker>> = (0..12).map(|_| FlagWaker::new()).collect();
+        for f in &flags {
+            let w = Waker::from(Arc::clone(f));
+            let mut cx = Context::from_waker(&w);
+            assert!(matches!(q.poll_send_ready(&mut cx), Poll::Pending));
+            // Re-poll same waker -> deduplicated via `will_wake`!
+            assert!(matches!(q.poll_send_ready(&mut cx), Poll::Pending));
+        }
+        assert_eq!(lock_unpoisoned(&q.state).space_waiters.len(), 12);
+
+        // Simulate popping 1 item while waiters 0..4 are "cancelled" (never re-polled):
+        // wake-all MUST wake all 12 waiters across two `[Option<Waker>; 8]` batches!
+        let noop_w = Waker::noop();
+        let mut noop_cx = Context::from_waker(noop_w);
+        let popped = q.poll_pop(&mut noop_cx);
+        assert!(matches!(popped, Poll::Ready(Some(ref p)) if p.payload() == b"a"));
+        for (i, f) in flags.iter().enumerate() {
+            assert_eq!(
+                f.count(),
+                1,
+                "TX waiter {i} must be woken even with > 8 waiters and cancelled earlier waiters"
+            );
+        }
+
+        // 2. Multi-waiter (> 8: 12 waiters) on RX `poll_pop` + wake-all on push & close.
+        let rx_q = Arc::new(PacketQueue::new(4));
+        let rx_flags: Vec<Arc<FlagWaker>> = (0..12).map(|_| FlagWaker::new()).collect();
+        for f in &rx_flags {
+            let w = Waker::from(Arc::clone(f));
+            let mut cx = Context::from_waker(&w);
+            assert!(matches!(rx_q.poll_pop(&mut cx), Poll::Pending));
+        }
+        rx_q.try_push(PacketBuf::from_payload(b"rx1")).unwrap();
+        for (i, f) in rx_flags.iter().enumerate() {
+            assert_eq!(f.count(), 1, "RX waiter {i} must wake on push");
+        }
+        // Drain rx1, re-register 12 waiters, close -> all 12 wake!
+        assert!(matches!(
+            rx_q.poll_pop(&mut noop_cx),
+            Poll::Ready(Some(ref p)) if p.payload() == b"rx1"
+        ));
+        for f in &rx_flags {
+            let w = Waker::from(Arc::clone(f));
+            let mut cx = Context::from_waker(&w);
+            assert!(matches!(rx_q.poll_pop(&mut cx), Poll::Pending));
+        }
+        rx_q.close_keep_buffered();
+        for (i, f) in rx_flags.iter().enumerate() {
+            assert_eq!(f.count(), 2, "RX waiter {i} must wake on close");
+        }
+        assert!(matches!(rx_q.poll_pop(&mut noop_cx), Poll::Ready(None)));
+
+        // 3. Re-entrant waker anti-livelock: waker #0 re-registers itself on TX inside `wake()`
+        //    while 11 other waiters are queued (> 8 batch boundary). Must wake ALL 12 original
+        //    waiters and terminate cleanly without looping forever!
+        struct ReentrantWaker {
+            q: Arc<PacketQueue>,
+            woken: AtomicUsize,
+            reenter: AtomicBool,
+        }
+        impl Wake for ReentrantWaker {
+            fn wake(self: Arc<Self>) {
+                self.woken.fetch_add(1, Ordering::SeqCst);
+                if self.reenter.load(Ordering::Acquire) {
+                    // Fill slot again so `poll_send_ready` actually re-inserts us into `space_waiters`!
+                    let _ = self.q.try_push(PacketBuf::from_payload(b"refill"));
+                    let w = Waker::from(Arc::clone(&self));
+                    let mut cx = Context::from_waker(&w);
+                    let _ = self.q.poll_send_ready(&mut cx);
+                }
+            }
+        }
+
+        let rq = Arc::new(PacketQueue::new(1));
+        rq.try_push(PacketBuf::from_payload(b"full")).unwrap();
+        let rw = Arc::new(ReentrantWaker {
+            q: Arc::clone(&rq),
+            woken: AtomicUsize::new(0),
+            reenter: AtomicBool::new(true),
+        });
+        {
+            let w = Waker::from(Arc::clone(&rw));
+            let mut cx = Context::from_waker(&w);
+            assert!(matches!(rq.poll_send_ready(&mut cx), Poll::Pending));
+        }
+        let others: Vec<Arc<FlagWaker>> = (0..11).map(|_| FlagWaker::new()).collect();
+        for f in &others {
+            let w = Waker::from(Arc::clone(f));
+            let mut cx = Context::from_waker(&w);
+            assert!(matches!(rq.poll_send_ready(&mut cx), Poll::Pending));
+        }
+        // Pop triggers wake_all capped at initial count = 12.
+        assert!(matches!(rq.poll_pop(&mut noop_cx), Poll::Ready(Some(_))));
+        rw.reenter.store(false, Ordering::Release);
+        assert_eq!(rw.woken.load(Ordering::SeqCst), 1);
+        for (i, f) in others.iter().enumerate() {
+            assert_eq!(
+                f.count(),
+                1,
+                "original waiter {i} must still wake even when earlier waker re-entered"
+            );
+        }
+
+        // 4. Steady-state capacity retention (no `mem::take` reallocation across 100 wake cycles).
+        let sq = PacketQueue::new(2);
+        let f_tx = FlagWaker::new();
+        let w_tx = Waker::from(Arc::clone(&f_tx));
+        let mut cx_tx = Context::from_waker(&w_tx);
+        let f_rx = FlagWaker::new();
+        let w_rx = Waker::from(Arc::clone(&f_rx));
+        let mut cx_rx = Context::from_waker(&w_rx);
+
+        let initial_space_cap = lock_unpoisoned(&sq.state).space_waiters.capacity();
+        let initial_data_cap = lock_unpoisoned(&sq.state).data_waiters.capacity();
+        assert!(initial_space_cap >= WAKE_BATCH_CAP);
+        assert!(initial_data_cap >= WAKE_BATCH_CAP);
+
+        for _ in 0..100 {
+            assert!(matches!(sq.poll_pop(&mut cx_rx), Poll::Pending));
+            sq.try_push(PacketBuf::from_payload(b"p1")).unwrap();
+            sq.try_push(PacketBuf::from_payload(b"p2")).unwrap();
+            assert!(matches!(sq.poll_send_ready(&mut cx_tx), Poll::Pending));
+            assert!(matches!(sq.poll_pop(&mut cx_rx), Poll::Ready(Some(_))));
+            assert!(matches!(sq.poll_send_ready(&mut cx_tx), Poll::Ready(Ok(()))));
+            assert!(matches!(sq.poll_pop(&mut cx_rx), Poll::Ready(Some(_))));
+        }
+        assert_eq!(f_tx.count(), 100);
+        assert_eq!(f_rx.count(), 100);
+        let st = lock_unpoisoned(&sq.state);
+        assert_eq!(st.space_waiters.capacity(), initial_space_cap);
+        assert_eq!(st.data_waiters.capacity(), initial_data_cap);
+    }
+
+    /// PR-0008: RX FIFO draining on close before returning terminal error, AND `close_with_error`
+    /// first-error precedence over `HandleGuard::drop`.
+    #[test]
+    fn pr0008_rx_fifo_drain_on_close_and_close_with_error_precedence() {
+        let (_wire_tx, wire_watch) = MtuWatch::channel(1_500);
+        let (closed_tx, closed_rx) = Watch::new(None::<CoreError>);
+        let (close_req, close_req_rx) = Watch::new(None::<CoreError>);
+        let peer = PublicKey::from_bytes([0xAB; 32]);
+        let shared = Arc::new(SessionShared {
+            tx_queue: PacketQueue::new(DATAGRAM_SESSION_QUEUE_CAP),
+            rx_queue: PacketQueue::new(DATAGRAM_SESSION_QUEUE_CAP),
+            current_mtu: AtomicU16::new(1_500),
+            max_payload: AtomicUsize::new(1_500 - DG_OVERHEAD),
+            initial_wire_mtu: 1_500,
+            payload_mtu_watch: wire_watch.with_overhead(DG_OVERHEAD as u16),
+            closed_rx,
+            close_req,
+            link_id: LinkId::allocate(),
+            source_tag: derive_e2e_source_tag(peer),
+        });
+        let guard = Arc::new(HandleGuard {
+            shared: Arc::clone(&shared),
+        });
+        let e2e = E2eDatagram {
+            shared: Arc::clone(&shared),
+            guard,
+            peer,
+        };
+        let link = e2e.clone().into_link();
+
+        // 1. Enqueue 3 RX packets, then terminate with `CoreError::Revoked` and close RX queue.
+        shared.rx_queue.try_push(PacketBuf::from_payload(b"m1")).unwrap();
+        shared.rx_queue.try_push(PacketBuf::from_payload(b"m2")).unwrap();
+        shared.rx_queue.try_push(PacketBuf::from_payload(b"m3")).unwrap();
+        closed_tx.send(Some(CoreError::Revoked));
+        shared.rx_queue.close_keep_buffered();
+
+        let noop_w = Waker::noop();
+        let mut cx = Context::from_waker(noop_w);
+        assert_eq!(
+            match link.poll_recv(&mut cx) {
+                Poll::Ready(Ok(p)) => p.payload().to_vec(),
+                other => panic!("expected m1, got {other:?}"),
+            },
+            b"m1"
+        );
+        assert_eq!(
+            match link.poll_recv(&mut cx) {
+                Poll::Ready(Ok(p)) => p.payload().to_vec(),
+                other => panic!("expected m2, got {other:?}"),
+            },
+            b"m2"
+        );
+        assert_eq!(
+            match link.poll_recv(&mut cx) {
+                Poll::Ready(Ok(p)) => p.payload().to_vec(),
+                other => panic!("expected m3, got {other:?}"),
+            },
+            b"m3"
+        );
+        assert_eq!(
+            link.poll_recv(&mut cx),
+            Poll::Ready(Err(CoreError::Revoked)),
+            "after draining buffered RX FIFO, poll_recv must return terminal error"
+        );
+
+        // 2. First-error precedence: `close_with_error(TargetRefused)` BEFORE dropping final handles
+        //    must latch `TargetRefused` in `close_req` and NEVER be overwritten by `Closed`!
+        e2e.close_with_error(CoreError::TargetRefused);
+        drop(e2e);
+        drop(link);
+        assert_eq!(
+            close_req_rx.borrow_cloned(),
+            Some(CoreError::TargetRefused),
+            "HandleGuard::drop must not overwrite earlier close_with_error reason"
+        );
+        assert!(shared.tx_queue.is_closed());
     }
 }

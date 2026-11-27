@@ -17,8 +17,8 @@ use confluence_core::auth::{
     AuthDenied, AuthRequest, Authorizer, CredentialProvider, CredentialRequest, Lease, SessionAuth,
 };
 use confluence_core::channel::{
-    BoxedStream, ChannelCaps, DatagramLink, IntoStreamHalves, StreamCarrier, StreamListener,
-    StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+    BoxedStream, ChannelCaps, DatagramLink, IntoStreamHalves, MtuWatch, StreamCarrier,
+    StreamListener, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
 };
 use confluence_core::constants::STREAM_MIN_MTU;
 use confluence_core::handler::{
@@ -841,7 +841,11 @@ fn stream_write_frame_retryable_partial_write_backoff_and_3s_budget() {
 fn stream_plane_isolation_unpublished_and_default_deny_outbound_carrier() {
     struct DummyDgEp;
     impl DatagramEndpointHandler for DummyDgEp {
-        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+        fn open(
+            &self,
+            _auth: SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
             Box::pin(async { Ok(Arc::new(MemoryDatagramPair::pair(1400).a) as Arc<dyn DatagramLink>) })
         }
     }
@@ -3074,4 +3078,127 @@ fn regression_r2_st03_revoked_staged_stream_confirm_never_triggers_destination()
     assert!(outcomes
         .snapshot()
         .contains(&(302, PathOutcome::Failed(CoreError::Expired))));
+}
+
+// ---------------------------------------------------------------------------
+// PR-0010 — End-to-End Stream In-Band Renewal Swapping `lease_guards` on Idle Session
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stream_in_band_renewal_swaps_lease_guards_on_idle_session() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct EpochGuardAuth {
+        ttl: Duration,
+        session_drops: Arc<AtomicUsize>,
+        lease_drops: Arc<AtomicUsize>,
+        renewals: Arc<AtomicUsize>,
+    }
+
+    impl Authorizer for EpochGuardAuth {
+        fn authorize<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let mut lease = Lease::new(self.ttl)
+                .with_lease_guard(DropCounter(Arc::clone(&self.lease_drops)));
+            if req.is_renewal {
+                self.renewals.fetch_add(1, Ordering::SeqCst);
+            } else {
+                lease = lease.with_guard(DropCounter(Arc::clone(&self.session_drops)));
+            }
+            Box::pin(async move { Ok(lease) })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let session_drops = Arc::new(AtomicUsize::new(0));
+    let lease_drops = Arc::new(AtomicUsize::new(0));
+    let renewals = Arc::new(AtomicUsize::new(0));
+
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(EpochGuardAuth {
+            ttl: Duration::from_secs(10),
+            session_drops: Arc::clone(&session_drops),
+            lease_drops: Arc::clone(&lease_drops),
+            renewals: Arc::clone(&renewals),
+        }))
+        .build();
+
+    let (carrier, listener, _mtu) = memory_stream_channel(16_384);
+    origin.register_stream_carrier("mem", carrier).unwrap();
+    let (echo, _opens) = EchoEndpoint::new(&tr);
+    let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+
+    let dest_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_srv.serve_stream_listener(listener).await;
+    }));
+    tr.drive_until_idle();
+
+    let mut st = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo",
+            ExplicitPath::direct(1, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    assert_eq!(session_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(renewals.load(Ordering::SeqCst), 0);
+
+    // Keep the Stream session COMPLETELY IDLE (zero ST_DATA frames written!) across two renewals.
+    for _ in 0..20 {
+        if lease_drops.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+    assert_eq!(renewals.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lease_drops.load(Ordering::SeqCst),
+        1,
+        "PR-0010: first idle Stream renewal MUST drop epoch-0 lease_guard immediately on commit"
+    );
+    assert_eq!(
+        session_drops.load(Ordering::SeqCst),
+        0,
+        "PR-0010: session-scoped guard MUST stay alive across Stream renewals"
+    );
+
+    for _ in 0..20 {
+        if lease_drops.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tr.advance_and_drive(Duration::from_millis(500));
+    }
+    assert_eq!(renewals.load(Ordering::SeqCst), 2);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 2);
+    assert_eq!(session_drops.load(Ordering::SeqCst), 0);
+
+    // Session is still live after two renewals: verify echo works, then close cleanly.
+    assert_eq!(
+        tr.spawner.try_block_on(async {
+            st.write_all(b"still-live").await?;
+            let mut buf = [0u8; 10];
+            st.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"still-live");
+            Ok::<(), CoreError>(())
+        }),
+        Some(Ok(()))
+    );
+    drop(st);
+    tr.drive_until_idle();
+
+    assert_eq!(session_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(lease_drops.load(Ordering::SeqCst), 3);
+    assert!(dest.is_drained());
+    assert!(origin.is_drained());
 }

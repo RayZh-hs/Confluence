@@ -15,6 +15,7 @@
 //! - [`runtime`] — Executor-agnostic monotonic [`runtime::Clock`], [`runtime::TaskSpawner`], and [`runtime::Runtime`].
 //! - [`stats`] — Immutable atomic telemetry snapshots (`ScopeStats`, `NodeStats`).
 //! - [`constants`] — Normative v1 wire and behavioral protocol constants.
+//! - [`wire`] — Read-only v1 byte-0 outer demux classifiers and opening-frame constants ([`wire::outer`]) for Seam 1 shared-socket/listener demuxers.
 //!
 //! # Quick Start Example
 //!
@@ -115,7 +116,7 @@ mod seam;
 
 // Layer 2 — Pure v1 cryptography & wire codecs (zero async I/O, zero mutual dependency)
 mod crypto;
-mod wire;
+pub mod wire;
 
 // Layer 3 — Pure protocol state machines & trust/publication enforcement (zero mutual dependency)
 mod protocol;
@@ -141,6 +142,7 @@ pub mod channel {
         BoxedStream, ChannelCaps, DatagramAdmission, DatagramCarrier, DatagramIngress,
         DatagramLink, DatagramLinkExt, DatagramListener, IntoStreamHalves, MtuSender, MtuWatch,
         StreamCarrier, StreamListener, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+        TrySendError,
     };
     pub use crate::types::LinkId;
 }
@@ -176,7 +178,7 @@ pub mod handler {
 
 pub use crate::crypto::{ScopeKeypair, SecretHex};
 pub use crate::engine::context::ScopeLimits;
-pub use crate::engine::datagram::session::E2eDatagram;
+pub use crate::engine::datagram::session::{E2eDatagram, E2eDatagramLink};
 pub use crate::engine::origin::{StagedDatagram, StagedStream};
 pub use crate::engine::stream::session::{E2eStream, E2eStreamRead, E2eStreamWrite};
 pub use crate::error::{CoreError, FailureClass};
@@ -187,8 +189,8 @@ pub use crate::seam::handler::{DynamicTransit, StaticTransit};
 pub use crate::seam::path::NoRoutes;
 pub use crate::trust::{AuthLimits, IntersectAuthorizer, PublishGuard, TransitRevoker};
 pub use crate::types::{
-    Cid, Credential, Direction, LinkId, Plane, PublicationId, PublicKey, Role, ScopeKid, TargetRef,
-    ValidatedName,
+    Cid, Credential, Direction, LinkId, Plane, PublicationId, PublicKey, Role, ScopeKid,
+    SessionId, TargetRef, ValidatedName,
 };
 
 // ---------------------------------------------------------------------------

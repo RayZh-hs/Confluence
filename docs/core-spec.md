@@ -111,7 +111,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **
   * **Default-Deny Forwarding:** Registering an outbound first-hop carrier on a scope is exclusively for outbound dials and **MUST NEVER** expose the scope for inbound forwarding. Only explicitly published transits forward traffic.
 * **Route-Integrity-Bound Single-Pass 1-RTT Setup:** Originator `A` builds a nested setup flight (`SETUP_FWD`) containing one Noise_IK segment per hop plus one for destination `B`. Each hop authenticates `A` directly (never trusting the preceding hop) and verifies route integrity via `BLAKE3(dispatch_prefix || remaining_tail)` as AEAD AAD so upstream hops cannot splice, alter, reorder, or truncate downstream legs.
 * **1.0 RTT Replay-Safe Deferred Destination Open:** Destination `B` holds an `AwaitingConfirm` state after sending `SETUP_OK` and invokes its local `EndpointHandler::open` **ONLY** after decrypting `A`'s first `ee`-authenticated end-to-end record (confirmation). Staged dial APIs expose this boundary so out-of-core path racers can compare candidates before triggering destination side effects.
-* **Symmetric Auth ("Verifier, Never Issuer"):** Originators fetch and refresh opaque credentials (`0..=128` bytes) per `(verifier, TargetRef)` via `CredentialProvider`; each verifier's credential is encrypted solely inside its own Noise_IK segment or hop/E2E renewal channel. Verifiers evaluate `Authorizer` strictly on control events (setup and in-band renewal, never per data packet), returning a time-bounded, revocable `Lease` carrying optional out-of-core `TrafficGate` hooks, session-scoped RAII `SessionGuard` permits, and live typed `AuthExtensions` surfaced via `SessionAuth`.
+* **Symmetric Auth ("Verifier, Never Issuer"):** Originators fetch and refresh opaque credentials (`0..=128` bytes) per `(verifier, TargetRef)` via `CredentialProvider`; each verifier's credential is encrypted solely inside its own Noise_IK segment or hop/E2E renewal channel. Verifiers evaluate `Authorizer` strictly on control events (setup and in-band renewal, never per data packet), returning a time-bounded, revocable `Lease` carrying optional out-of-core `TrafficGate` hooks, session-scoped (`guards`) and lease-epoch-scoped (`lease_guards`) RAII `SessionGuard` permits, and live typed `AuthExtensions` surfaced via `SessionAuth`.
 
 ### 2.3 Non-Goals for Core
 
@@ -182,17 +182,17 @@ Core **MUST NOT** implement:
 
 | Parameter | Default / Value | Bounds / Notes |
 | --- | --- | --- |
-| `SETUP_TIMEOUT` | `3 s` | End-to-end setup, confirmation, handler open, fragment reassembly, and cookie-retry hold deadline |
-| Best-effort close/error send timeout | `50 ms` | Timeout when transmitting terminal `SETUP_ERR`, `SETUP_COOKIE`, `TARGET_*`, `ST_CLOSE`, or `DG_CLOSE` |
-| Stream frame write retry budget | `3 s` | Exponential backoff `10 ms -> 20 -> 40 -> 80 -> 160 -> 200 ms` (cap `200 ms`), resets to `10 ms` on any written byte |
+| `SETUP_TIMEOUT` | `3 s` | Default per-scope setup timeout, configurable in `[MIN_SETUP_TIMEOUT (1 s), MAX_SETUP_TIMEOUT (15 s)]` via `ScopeBuilder::with_setup_timeout` (readable via `ScopeInstance::setup_timeout()`). Governs all scope-owned setup, path-resolution, confirmation, handler-open, and cookie-retry hold deadlines |
+| Best-effort close/error send timeout | `50 ms` | Timeout when transmitting terminal `SETUP_ERR`, `SETUP_COOKIE`, `TARGET_*`, `ST_CLOSE`, or `DG_CLOSE` (skipped/cancelled on local shutdown) |
+| Stream frame write retry budget (`STREAM_WRITE_RETRY_BUDGET`) | `3 s` | Fixed `3 s` per-frame budget (not scaled by `setup_timeout`, though capped by enclosing scope `setup_timeout` during setup); exponential backoff `10 ms -> 20 -> 40 -> 80 -> 160 -> 200 ms` (cap `200 ms`), resets to `10 ms` on any written byte |
 | Flood cookie secret rotation | `120 s` | Minimum `1 s`; retains previous secret for 1 grace period |
 | Auto `under_load` hysteresis | `> 75%` ON, `<= 25%` for `5 s` OFF | Specifically: activate when `used > max_pending - ceil(max_pending / 4)`; clear after `used <= max_pending / 4` continuously for `>= 5 s` |
 | `SetupReplay` monotonic TTL | `61 s` (`4096` buckets × `4` ways) | Strictly covers the `±30 s` freshness window (`now - entry > 61 s` expires slot) |
 | `SlabTable` CID quarantine cooldown | `60 s` | Applied when an entry's 8-bit generation wraps from `255` back to `1` |
 | `SlabTable` per-link active limit | `4096` circuits | Per `DatagramPort` |
 | Per-circuit datagram mailbox capacity | `32` packets | Drops packet on full (`queue_drops_total` + `datagram_mailbox_drops_total`) |
-| Datagram fragment reassembly limits | `16` active flights, `MAX_SETUP` aggregate bytes, `32` completed cache | Per `DatagramPort`; incomplete and completed entries expire after `3 s` |
-| Datagram fragment burst retry delays | `[150, 300, 600]` ms | Up to 3 retries within `SETUP_TIMEOUT` |
+| Datagram fragment reassembly limits | `16` active flights, `MAX_SETUP` aggregate bytes, `32` completed cache | Per `DatagramPort`; incomplete and completed entries expire after a fixed `3 s` (Category II, independent of scope `setup_timeout`) |
+| Datagram fragment burst retry delays | `[150, 300, 600]` ms | Up to 3 retries within the sender scope's configured `setup_timeout` (default `3 s`) |
 | MTU report retry delays | `[150, 300, 600, 1200, 2400]` ms | Up to 5 retries; `REASSERT_INTERVAL = 200 ms`; transit floor-violation drain `REPORT_TIMEOUT = 5 s` |
 | Lease renewal trigger jitter | `70% ..= 80%` of granted TTL | Uniform integer percentage `70..=80` |
 | Lease renewal retry backoff | Stream base `1000 ms`, Datagram base `100 ms` | `ceiling = min(base << min(retries, 6), 5000 ms)`, jitter `[ceiling/2, ceiling)`, clamped to `[10 ms, remaining/3]` |
@@ -205,6 +205,8 @@ Core **MUST NOT** implement:
 | `ScopeLimits::max_datagram_ports` | `4096` | Min `1` |
 | `Node` default `max_pending` / `max_datagram_ports` | `512` / `4096` | Each min `1` |
 | Revocation epoch table bound (`MAX_EPOCHS`) | `16384` total entries | On overflow: increment `global_epoch` and clear all fine-grained epoch maps |
+
+> **Configurable Per-Scope Setup Timeout vs. Fixed `3 s` Boundaries:** `ScopeBuilder::with_setup_timeout` clamps the scope's per-phase setup deadline to `[MIN_SETUP_TIMEOUT (1 s), MAX_SETUP_TIMEOUT (15 s)]` (default `SETUP_TIMEOUT = 3 s`; `MAX_SETUP_TIMEOUT` is capped at half the `±30 s` freshness window). All scope-owned setup phases honor the scope's configured `setup_timeout` and cancel immediately on `begin_shutdown()`. Three Category II pre-scope / shared-link / transport-framing boundaries remain **fixed at `3 s`** regardless of scope configuration: (1) pre-scope inbound Stream `SETUP_FWD` header reads (`read_setup_fwd`, prior to `ScopeKid` lookup and `mac1` verification), (2) per-`DatagramPort` `FragmentReassembler` active and completed entry expiry (shared across scopes mounted on a `Node`), and (3) `STREAM_WRITE_RETRY_BUDGET` (per-frame Stream carrier write-retry budget, still capped by the enclosing scope `setup_timeout` during setup).
 
 ---
 
@@ -654,13 +656,13 @@ Applies **only** on the Datagram Plane when an adjacent hop's `SETUP_FWD` flight
 2. Otherwise compute `stride = link_mtu.saturating_sub(16)`. If `stride == 0` or `wire.len() > stride * 8`, fail with `MtuTooSmall(link_mtu)`.
 3. `count = ceil(wire.len() / stride)` (`2 <= count <= 8`). Generate CSPRNG `message_id: u64`.
 4. Split `wire` into `chunks(stride)` and transmit all `count` fragments as a burst (`index = 0..count`). Ignore `WouldBlock` on individual fragment sends; fail immediately on fatal carrier errors.
-5. Schedule up to 3 burst retransmissions at `[150 ms, 300 ms, 600 ms]` within the overall `SETUP_TIMEOUT`.
+5. Schedule up to 3 burst retransmissions at `[150 ms, 300 ms, 600 ms]` within the sender's enclosing scope `setup_timeout` deadline (default `3 s`, configurable `[1 s, 15 s]`).
 6. Stop retransmitting immediately upon receiving a `SETUP_FRAG_ACK` matching `(upstream_cid, message_id)` (or upon receiving a valid setup reply). Unmatched `SETUP_FRAG_ACK` frames are ignored.
 
 #### Receiver Rules (Per `DatagramPort`)
 
 1. Validate `SETUP_FRAG`: `wire.len() > 16`, `wire[3] == 0`, `2 <= count <= 8`, `index < count`, `upstream_cid != 0`.
-2. Expire stale active and completed entries (`expiry <= now`, where lifetime is `SETUP_TIMEOUT = 3 s`) on fragment arrival. (Entries currently authenticating have their assembly buffer removed and are not expired mid-authentication.)
+2. Expire stale active and completed entries (`expiry <= now`, where the per-`DatagramPort` `FragmentReassembler` lifetime remains fixed at `3 s`, independent of any mounted scope's configured `setup_timeout`) on fragment arrival. (Entries currently authenticating have their assembly buffer removed and are not expired mid-authentication.)
 3. If `(upstream_cid, message_id)` is in the `completed` cache (FIFO capacity `32`, `3 s` TTL):
    * If `index == 0`: immediately re-transmit `SETUP_FRAG_ACK` without re-running setup.
    * Otherwise: ignore.
@@ -793,19 +795,19 @@ Originator supports four conceptual dial modes per plane:
 #### Staging Flow
 
 1. If scope is shutting down (`sessions` closed): if caller supplied a path, report `PathOutcome::Failed(Closed)` for `path.id`; return `Closed`.
-2. Resolve `ExplicitPath` (if not caller-supplied).
+2. Resolve `ExplicitPath` (if not caller-supplied) via `PathSource::resolve_path_with_min_mtu(peer, endpoint, plane, effective_min_mtu)` (passing `STREAM_MIN_MTU = 20` on Stream and `max(caller_min_mtu, DATAGRAM_MIN_MTU = 1152)` on Datagram), bounded by the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`) and raced against `begin_shutdown()` (cancelling immediately with `Closed` before or during resolution, or failing with `Timeout` on deadline expiry).
 3. Reject with `Revoked` immediately if destination `peer` is locally vetoed (`is_vetoed`).
 4. Capture outbound revocation epoch (`epoch_for_endpoint(peer, None)`), acquire a `Scope` session permit (`Role::Origin`), compute effective MTU floor:
    * Stream: `min = max(path.min_mtu, 20)`.
    * Datagram: `min = max(path.min_mtu, caller_min_mtu, 1152)`.
 5. Look up registered local outbound carrier `path.first_channel` (`Unpublished` if absent); verify `carrier.caps().mtu() >= min` (`MtuTooSmall` otherwise).
-6. Fetch initial credentials sequentially via `CredentialProvider::credential` (each bounded by `auth_timeout`, `is_refresh: false`, `previous: &[]`): first for `TargetRef::Endpoint { name: ep, plane }` (verifier `peer`), then for each hop `TargetRef::Transit { name: hop.target, plane }` (verifier `hop.peer`). Wrap fetch errors or length `> 128 B` (`InvalidParameter`) in `CoreErr::Credential(...)`.
-7. Execute the **Cookie-Retry Handshake Loop** within a single `SETUP_TIMEOUT` (3 s) deadline, up to `max_attempts = path.hops.len() + 2` iterations:
+6. Fetch initial credentials sequentially via `CredentialProvider::credential` (each bounded by `auth_timeout` and raced against `begin_shutdown()` -> `Closed`, `is_refresh: false`, `prior: &[]`): first for `TargetRef::Endpoint { name: ep, plane }` (verifier `peer`), then for each hop `TargetRef::Transit { name: hop.target, plane }` (verifier `hop.peer`). Wrap fetch errors or length `> 128 B` (`InvalidParameter`) in `CoreErr::Credential(...)`.
+7. Execute the **Cookie-Retry Handshake Loop** within a single scope `setup_timeout` deadline (default `3 s`, configurable `[1 s, 15 s]`) and raced against `begin_shutdown()` (cancelling immediately with `Closed`), up to `max_attempts = path.hops.len() + 2` iterations:
    * **Stream:** Dial a fresh outbound stream on `first_channel` each attempt, verify `stream.caps().mtu() >= min`, build fresh `SETUP_FWD` with current `cookies` map, write `SETUP_FWD` (`upstream_cid = 0`), read reply:
      * `SETUP_ERR`: decrypt and return error (wrapped in `HopRejected` if hop index `< N`).
      * `SETUP_COOKIE`: unseal cookie for `idx`; if `cookies.insert(idx, cookie)` replaces an existing entry (re-challenged for same node), fail with `CookieRequired`; else loop and retry.
      * `SETUP_OK`: validate header + Noise reply + hop trailers + authenticated `path_mtu >= min`. Break with established state.
-   * **Datagram:** Open `first_channel` link ONCE before the loop, attach to `DatagramPort`, allocate one `Binding` (`cid`) reused across retries. Each iteration: verify `binding.mtu() >= min`, build fresh `SETUP_FWD` with `upstream = binding.cid`, transmit via `SetupReplies` (auto-fragmenting if `> binding.mtu()`), receive loop:
+   * **Datagram:** Open `first_channel` link ONCE before the loop (bounded by the same `setup_timeout` deadline and `begin_shutdown()`), attach to `DatagramPort`, allocate one `Binding` (`cid`) reused across retries. Each iteration: verify `binding.mtu() >= min`, build fresh `SETUP_FWD` with `upstream = binding.cid`, transmit via `SetupReplies` (auto-fragmenting if `> binding.mtu()`), receive loop:
      * Ignore malformed, CID-mismatched, or unauthentic replies (on Datagram, spoofed/stray packets MUST NOT abort an in-progress handshake — only authentic `SETUP_ERR`, authentic `SETUP_COOKIE`, or authentic `SETUP_OK` advance state; note `MtuTooSmall` / `Denied` / `Malformed` on an authentic `SETUP_OK` DO fail setup).
      * On authentic `SETUP_COOKIE`: insert into `cookies` (failing with `CookieRequired` on duplicate challenge for same `idx`) and retry on the same `Binding`.
      * On authentic `SETUP_OK`: verify `target == binding.cid && responder != 0`, verify Noise reply + trailers + `path_mtu >= min`. Break.
@@ -816,16 +818,16 @@ Originator supports four conceptual dial modes per plane:
 #### Confirmation & Staged Abort
 
 * **Confirm (`StagedStream::confirm`):**
-  * If scope is shutting down, report `PathOutcome::Failed(Closed)` and return `Closed`.
-  * Transmit empty `e2e::ST_DATA` (`seq = 0`) and await status preamble within `SETUP_TIMEOUT`, racing against `lease.cancelled()`:
+  * Pre-flight check: if scope is shutting down (`Closed`), `lease` is inactive, or live `mtu < floor` (`MtuTooSmall`), report `PathOutcome::Failed(error)` and fail immediately without transmitting confirmation.
+  * Transmit empty `e2e::ST_DATA` (`seq = 0`) and await status preamble within the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), racing against `begin_shutdown()` (`Closed`), `lease.cancelled()`, and live `mtu < floor`:
     * `OPEN_OK` (empty) -> spawn worker, report `PathOutcome::Established { mtu }`, return `E2eStream`.
     * `TARGET_REFUSED` / `TARGET_UNREACHABLE` / `TARGET_BUSY` / `TARGET_DENIED` (empty) -> fail with corresponding `CoreErr`.
     * `hop::ST_CLOSE` -> authenticate with `hops[index]` (if `< N`) or `terminal` (if `== N`) and return decoded error (wrapping hop errors in `HopRejected`).
     * Any other record -> `Malformed`.
   * On failure, report `PathOutcome::Failed(error)`.
 * **Confirm (`StagedDatagram::confirm`):**
-  * If scope is shutting down, report `PathOutcome::Failed(Closed)` and return `Closed`.
-  * Transmit empty `e2e::DG_DATA` (`seq = 0`) once within `SETUP_TIMEOUT` without retransmission (failing reports `PathOutcome::Failed(error)`; any subsequent application `DG_DATA` also confirms Destination if the empty marker is lost in flight).
+  * Pre-flight check: if scope is shutting down (`Closed`), `lease` is inactive, or live `mtu < floor` (`MtuTooSmall`), report `PathOutcome::Failed(error)` and fail immediately without transmitting confirmation.
+  * Transmit empty `e2e::DG_DATA` (`seq = 0`) once within the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`) without retransmission, racing against `begin_shutdown()` (`Closed`), `lease.cancelled()`, and live `mtu < floor` (failing reports `PathOutcome::Failed(error)`; any subsequent application `DG_DATA` also confirms Destination if the empty marker is lost in flight).
   * Immediately spawn worker, report `PathOutcome::Established { mtu }`, and return `E2eDatagram` (zero extra RTT wait).
 * **Drop Without Confirming (Abort):**
   * Report `PathOutcome::Closed` to `PathSource`.
@@ -838,21 +840,21 @@ Originator supports four conceptual dial modes per plane:
 #### Stream Inbound Flow
 
 1. Acquire pending permit (`Node` semaphore first if accepted via `Node`, then `Scope` semaphore after resolving scope).
-2. Read `SETUP_FWD` within `SETUP_TIMEOUT`, performing stack-only `ScopeKid` + `mac1` verification before allocating the tail buffer. Reject `hdr.upstream != 0` with `Malformed`.
-3. Update scope load state, run `CookieProtector::verify_segment(&source_tag, encrypted, has_mac2)`. On `Challenge`, send `SETUP_COOKIE(0, 0, challenge)` (50 ms best-effort) and abort with `CookieRequired`.
+2. Read `SETUP_FWD` within the fixed `3 s` pre-scope read deadline (`read_setup_fwd`, Category II), performing stack-only `ScopeKid` + `mac1` verification before allocating the tail buffer. Reject `hdr.upstream != 0` with `Malformed`.
+3. Update scope load state, run `CookieProtector::verify_segment(&source_tag, encrypted, has_mac2)`. On `Challenge`, send `SETUP_COOKIE(0, 0, challenge)` (50 ms best-effort, skipped/cancelled on `begin_shutdown()`) and abort with `CookieRequired`.
 4. Run `Responder::authenticate` (`mac1`, replay check `insert = false`, Noise decrypt, `±30 s` freshness). Any failure inside `Responder::authenticate` (`BadMac`, `Replay`, `Authentication`, `ClockSkew`) **MUST** drop silently without emitting `SETUP_ERR`.
 5. **If Hop (`is_hop == true`):**
    * Verify `segment.plane == Plane::Stream` (else send `SETUP_ERR(WrongPlane)`).
-   * Parse `(target_name, credential)`, acquire per-peer `PendingSetup`, resolve Stream transit (`Unpublished` / `WrongPlane`), verify `handler.caps().mtu() >= floor` (`floor = max(seg.min_mtu, 20)`), capture `epoch_for_transit`, invoke `AuthGate::authorize(Transit, is_renewal=false)`, create `LeaseHandle`, call `track_transit(epoch, ...)`, call `responder.commit(wall_time_ms())` (rechecking freshness & inserting replay entry), invoke `handler.open(subtarget, session_auth)` racing against `lease.cancelled()` and `SETUP_TIMEOUT`, recheck `lease.remaining()`. On any post-`authenticate` error (including post-decrypt `Malformed` plaintext or `commit()` `ClockSkew`/`Replay`, which encode via catch-all wire code `(10, 0)`) -> send `SETUP_ERR` (50 ms best-effort).
+   * Parse `(target_name, credential)`, acquire per-peer `PendingSetup`, resolve Stream transit (`Unpublished` / `WrongPlane`), verify `handler.caps().mtu() >= floor` (`floor = max(seg.min_mtu, 20)`), capture `epoch_for_transit`, invoke `AuthGate::authorize(Transit, is_renewal=false)` raced against `begin_shutdown()` (pre-/post-checking shutdown and cancelling queued or executing authorizations in `0 ms` with `Closed`), create `LeaseHandle`, call `track_transit(epoch, ...)`, call `responder.commit(wall_time_ms())` (rechecking freshness & inserting replay entry), invoke `handler.open(subtarget, session_auth)` racing against `begin_shutdown()`, `lease.cancelled()`, inbound `mtu < floor`, and the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), recheck shutdown and `lease.remaining()`. On any non-shutdown post-`authenticate` pre-`SETUP_OK` error (including post-decrypt `Malformed` plaintext or `commit()` `ClockSkew`/`Replay`, which encode via catch-all wire code `(10, 0)`) -> send best-effort `SETUP_ERR` (50 ms, skipped/cancelled on `begin_shutdown()`); on local shutdown cancellation (`Closed`), skip the 50 ms `SETUP_ERR` send so setup drains in `0 ms`.
    * Verify actual opened stream `outbound_mtu >= floor && inbound_mtu >= floor` (else send `SETUP_ERR(MtuTooSmall(min))`).
-   * Forward `SETUP_FWD(max_mtu=min(hdr.max_mtu, inbound_mtu, outbound_mtu), upstream=0) || tail` downstream and read reply racing against `lease.cancelled()` and `SETUP_TIMEOUT` (on error/cancel -> send `SETUP_ERR`).
+   * Forward `SETUP_FWD(max_mtu=min(hdr.max_mtu, inbound_mtu, outbound_mtu), upstream=0) || tail` downstream and read reply racing against `begin_shutdown()`, `lease.cancelled()`, and the scope's `setup_timeout` (on non-shutdown error/cancel -> send `SETUP_ERR`).
    * Handle downstream reply:
-     * `SETUP_ERR` / `SETUP_COOKIE`: increment `distance`, forward upstream within deadline, return.
-     * `SETUP_OK`: validate `target == 0 && responder == 0`, increment `hop_acks`, clamp `reverse_mtu`, append 26B trailer (`min(inbound_mtu, outbound_mtu), lease_ttl_ms`), ensure `len <= 16384`, acquire `Scope` session permit (`Role::Transit`), write `SETUP_OK` upstream, release `PendingPermit` and `PendingSetup`, enter `splice`.
+     * `SETUP_ERR` / `SETUP_COOKIE`: increment `distance`, forward upstream within `setup_timeout` (raced against `begin_shutdown()`), return.
+     * `SETUP_OK`: validate `target == 0 && responder == 0`, increment `hop_acks`, clamp `reverse_mtu`, append 26B trailer (`min(inbound_mtu, outbound_mtu), lease_ttl_ms`), ensure `len <= 16384`, acquire `Scope` session permit (`Role::Transit`), write `SETUP_OK` upstream within `setup_timeout` (raced against `begin_shutdown()`), release `PendingPermit` and `PendingSetup`, enter `splice`. Once `SETUP_OK` transmission starts, **MUST NOT** fall back to writing `SETUP_ERR` if the `SETUP_OK` write fails, times out, or is cancelled by shutdown (avoiding corrupting a partially written `SETUP_OK` frame).
 6. **If Destination (`is_hop == false`):**
    * Verify `segment.plane == Plane::Stream` (else `SETUP_ERR(WrongPlane)`).
-   * Parse `(ep_name, credential)`, acquire per-peer `PendingSetup`, capture `epoch_for_endpoint`, look up published endpoint (`Unpublished` / `WrongPlane`), check `forwarded_mtu = min(hdr.max_mtu, inbound_mtu) >= max(seg.min_mtu, 20)` (Stream endpoint publication takes no `min_mtu`; its floor is `0`), invoke `AuthGate::authorize(Endpoint, is_renewal=false)`, create `LeaseHandle`, verify the exact same endpoint publication instance is still registered + `track_endpoint(epoch, ...)`, call `responder.commit(wall_time_ms())`, acquire `Scope` session permit (`Role::Destination`). On any post-`authenticate` error (including `Malformed` plaintext or `commit()` `ClockSkew`/`Replay`, encoded via catch-all `(10, 0)`) -> send `SETUP_ERR`.
-   * Generate Noise Message 2 reply carrying `[inbound_mtu: 2B | ttl_ms: 8B]`, create `AwaitingConfirm` holding both `PendingPermit` and `PendingSetup` with deadline `now + SETUP_TIMEOUT`, write `SETUP_OK(hop_acks=0, reverse_mtu=inbound_mtu, target=0, responder=0) || reply`, enter Stream `serve` (with `negotiated_mtu = forwarded_mtu`).
+   * Parse `(ep_name, credential)`, acquire per-peer `PendingSetup`, capture `epoch_for_endpoint`, look up published endpoint (`Unpublished` / `WrongPlane`), check `forwarded_mtu = min(hdr.max_mtu, inbound_mtu) >= max(seg.min_mtu, 20)` (Stream endpoint publication takes no `min_mtu`; its floor is `0`), invoke `AuthGate::authorize(Endpoint, is_renewal=false)` raced against `begin_shutdown()` (`0 ms` cancellation), create `LeaseHandle`, verify the exact same endpoint publication instance is still registered + `track_endpoint(epoch, ...)`, call `responder.commit(wall_time_ms())`, acquire `Scope` session permit (`Role::Destination`). On any non-shutdown post-`authenticate` error (including `Malformed` plaintext or `commit()` `ClockSkew`/`Replay`, encoded via catch-all `(10, 0)`) -> send best-effort `SETUP_ERR` (skipped/cancelled on `begin_shutdown()`).
+   * Generate Noise Message 2 reply carrying `[inbound_mtu: 2B | ttl_ms: 8B]`, create `AwaitingConfirm` holding both `PendingPermit` and `PendingSetup` with deadline `now + scope.setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), write `SETUP_OK(hop_acks=0, reverse_mtu=inbound_mtu, target=0, responder=0) || reply` (within that deadline and raced against `begin_shutdown()`), enter Stream `serve` (with `negotiated_mtu = forwarded_mtu`).
 
 #### Datagram Inbound Flow
 
@@ -860,42 +862,43 @@ Originator supports four conceptual dial modes per plane:
    * Non-`UNBOUND` `route_cid` -> O(1) `SlabTable` lookup -> `try_send` to circuit's 32-slot mailbox (on full: drop + increment `queue_drops_total` and `datagram_mailbox_drops_total`).
    * `Cid::UNBOUND` (`SETUP_FWD` or `SETUP_FRAG`):
      * If `SETUP_FRAG`, feed into `Reassembly` (Section 5.6); proceed only when reassembled (incomplete fragments keep admission `Idle`).
-     * Track `AdmissionAttempt` on the `DatagramPort` exposed via `DatagramIngress::admission() -> DatagramAdmission` (`attach_datagram` returns `DatagramIngress` exposing async `closed()` and sync `admission()`): starts `Idle` (`in_flight = 0`), reports `Pending` while any opening attempt is in flight (unless already `Admitted`), becomes permanently `Admitted` once transit or destination admission + permit + CID binding succeeds, and reports `Rejected` once `in_flight == 0` after an attempt drops before `Admitted` (subsequent opening packets transition `Rejected -> Pending` and may still reach `Admitted`). Reaching `Rejected` takes **no** automatic action (it does not close or detach the `DatagramPort`), and Core enforces **no** idle timeout on `Idle`/`Rejected` links.
+     * Track `AdmissionAttempt` on the `DatagramPort` exposed via `DatagramIngress::admission() -> DatagramAdmission` (`attach_datagram` returns `DatagramIngress` exposing async `closed()`, sync `admission()`, and non-blocking `detach()`): starts `Idle` (`in_flight = 0`), reports `Pending` while any opening attempt is in flight (unless already `Admitted`), becomes permanently `Admitted` once transit or destination admission + permit + CID binding succeeds, and reports `Rejected` once `in_flight == 0` after an attempt drops before `Admitted` (subsequent opening packets transition `Rejected -> Pending` and may still reach `Admitted`). Reaching `Rejected` takes **no** automatic action (it does not close or detach the `DatagramPort`), and Core enforces **no** idle timeout on `Idle`/`Rejected` links.
+     * **Explicit Inbound Port Detachment:** Hosts explicitly detach inbound ownership via `DatagramIngress::detach()`, `ScopeInstance::detach_datagram(link_id) -> bool`, or `Node::detach_datagram(link_id) -> bool`. Scope detachment removes only that scope's inbound ownership (even after mounting onto a `Node`), and node detachment clears only `node_wide` ownership without disturbing explicit per-scope attachments or active circuits. `DatagramIngress::detach()` is **generation-scoped** and idempotent (stale handles never detach a later re-attachment on a shared port). When detachment leaves no inbound owners and no active circuits or cookie-retry holds (`outbound_refs == 0`), the `DatagramPort` retires cleanly with `Closed`, frees its `max_datagram_ports` permit immediately for unrelated `LinkId`s, preserves its `60 s` CID quarantine history, and wakes its receive pump to exit; attempting to re-attach the exact same `LinkId` (inbound or outbound) before the draining pump finishes exiting returns `Busy` (upholding the single-pump invariant) until `DatagramIngress::closed()` resolves. On shared ports with remaining owners or active circuits, `DatagramIngress::closed()` resolves only once the underlying `DatagramPort` itself retires or fails.
      * Resolve scope via `ScopeKid` + `mac1`, acquire `Scope::pending_permit`, spawn setup task.
-2. Inside setup task: validate `hdr.upstream != 0`, `Segment::parse`, `update_load()`, `CookieProtector::verify_segment` (emitting `SETUP_COOKIE(0, hdr.upstream, challenge)` on challenge and dropping any `FragmentReceipt` without `SETUP_FRAG_ACK`), `Responder::authenticate` (any failure here—including `ClockSkew` or `Replay`—silently drops without `SETUP_ERR` and drops any `FragmentReceipt` without `SETUP_FRAG_ACK`).
-3. If the flight was fragmented, acknowledge the `FragmentReceipt` (`SETUP_FRAG_ACK` + `completed` cache) **immediately after `Responder::authenticate` succeeds**. Post-`authenticate` failures (including plaintext `Malformed` and `commit()` `ClockSkew`/`Replay`) emit best-effort `SETUP_ERR` (using catch-all `(10, 0)` for unlisted errors).
+2. Inside setup task: validate `hdr.upstream != 0`, `Segment::parse`, `update_load()`, `CookieProtector::verify_segment` (emitting `SETUP_COOKIE(0, hdr.upstream, challenge)` raced against `begin_shutdown()` on challenge and dropping any `FragmentReceipt` without `SETUP_FRAG_ACK`), `Responder::authenticate` (any failure here—including `ClockSkew` or `Replay`—silently drops without `SETUP_ERR` and drops any `FragmentReceipt` without `SETUP_FRAG_ACK`).
+3. If the flight was fragmented, acknowledge the `FragmentReceipt` (`SETUP_FRAG_ACK` + `completed` cache, send raced against `begin_shutdown()`) **immediately after `Responder::authenticate` succeeds**. Non-shutdown post-`authenticate` failures (including plaintext `Malformed` and `commit()` `ClockSkew`/`Replay`) emit best-effort `SETUP_ERR` (using catch-all `(10, 0)` for unlisted errors, skipped/cancelled on `begin_shutdown()`).
 4. **If Hop (`is_hop == true`):**
-   * Same transit admission sequence as Stream (with `Plane::Datagram`, `floor = max(seg.min_mtu, 1152)`). On error -> send `SETUP_ERR(0, hdr.upstream)` via inbound link.
+   * Same transit admission sequence as Stream (with `Plane::Datagram`, `floor = max(seg.min_mtu, 1152)`), racing `AuthGate::authorize`, `handler.open`, `SetupReplies` send/receive, and upstream `SETUP_OK` send under the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`) and `begin_shutdown()`. On non-shutdown pre-`SETUP_OK` error -> send best-effort `SETUP_ERR(0, hdr.upstream)` via inbound link (skipped/cancelled on `begin_shutdown()`).
    * Mark inbound port `Admitted`.
-   * Attach outbound `DatagramLink` to `DatagramPort`, allocate `left` binding on inbound port and `right` binding on outbound port, verify `physical = min(inbound_mtu, outbound_mtu) >= floor`.
+   * Attach outbound `DatagramLink` to `DatagramPort` (or reuse an unexpired cached outbound `Binding` from `CookieRetryCache` keyed by `(ingress_link_id, upstream_cid, peer, plane, pub_id, target)`), allocate `left` binding on inbound port and `right` binding on outbound port, verify `physical = min(inbound_mtu, outbound_mtu) >= floor`.
    * Strip leading segment, prepend `ForwardHeader(max_mtu=min(hdr.max_mtu, physical), upstream=right.cid)`, send via `SetupReplies` (auto-fragmenting if needed), receive loop ignoring mismatched CIDs:
-     * `SETUP_OK` (`target == right.cid && responder != 0`): capture `next = ok.responder`, increment `hop_acks`, clamp `reverse_mtu`, rewrite `target = hdr.upstream`, `responder = left.cid`, check `len + 26 <= physical` (else `MtuTooSmall(physical)`), append 26B trailer (`physical, lease_ttl_ms`). Acquire `Scope` session permit (`Role::Transit`; on failure send `SETUP_ERR`), transmit `SETUP_OK` upstream, drop `PendingPermit` and `PendingSetup`, enter `Transit::run`.
-     * `SETUP_ERR` (`target == right.cid`): increment `distance`, rewrite `target = hdr.upstream`, forward upstream, exit.
-     * `SETUP_COOKIE` (`target == right.cid`): increment `distance`, rewrite `target = hdr.upstream`, forward upstream, and **retain an `Arc` to the outbound `DatagramPort` for `SETUP_TIMEOUT` (3 s)** (`hold_for_cookie_retry`) so the outgoing link's `source_tag` remains stable while Origin retries!
+     * `SETUP_OK` (`target == right.cid && responder != 0`): capture `next = ok.responder`, increment `hop_acks`, clamp `reverse_mtu`, rewrite `target = hdr.upstream`, `responder = left.cid`, check `len + 26 <= physical` (else `MtuTooSmall(physical)`), append 26B trailer (`physical, lease_ttl_ms`). Acquire `Scope` session permit (`Role::Transit`; on failure send `SETUP_ERR`), transmit `SETUP_OK` upstream within `setup_timeout` (raced against `begin_shutdown()`, never falling back to `SETUP_ERR` if `SETUP_OK` send fails/cancels), drop `PendingPermit` and `PendingSetup`, enter `Transit::run`.
+     * `SETUP_ERR` (`target == right.cid`): increment `distance`, rewrite `target = hdr.upstream`, pre-check `is_shutting_down()` and forward upstream via `left.send_best_effort` raced against `wait_shutdown`, exit.
+     * `SETUP_COOKIE` (`target == right.cid`): increment `distance`, rewrite `target = hdr.upstream`, record the outbound `Binding` in the bounded per-scope `CookieRetryCache` (atomically rejecting insertion once `begin_shutdown()` has begun) and retain an outbound keep-alive hold on the outbound `DatagramPort` (`hold_for_cookie_retry`) for the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`)—cancelled immediately via `wait_signal` on `begin_shutdown()` or scope drop—so the outgoing link's `source_tag` and outbound `cid` remain stable while Origin retries, then pre-check `is_shutting_down()` and forward `SETUP_COOKIE` upstream via `left.send_best_effort` raced against `wait_shutdown`.
 5. **If Destination (`is_hop == false`):**
-   * Same endpoint admission sequence as Stream (with `Plane::Datagram`, `floor = max(ep.min_mtu, seg.min_mtu, 1152)`), plus acquire `Scope` session permit (`Role::Destination`) and allocate `binding` CID on inbound port. On any error -> send `SETUP_ERR`.
+   * Same endpoint admission sequence as Stream (with `Plane::Datagram`, `floor = max(ep.min_mtu, seg.min_mtu, 1152)`), racing `AuthGate::authorize` against `begin_shutdown()`, plus acquire `Scope` session permit (`Role::Destination`) and allocate `binding` CID on inbound port. On any non-shutdown error -> send best-effort `SETUP_ERR` (skipped/cancelled on `begin_shutdown()`).
    * Mark inbound port `Admitted`.
-   * Generate Noise Message 2 reply carrying `[inbound_mtu: 2B | ttl_ms: 8B]`, create `AwaitingConfirm`, send `SETUP_OK(hop_acks=0, reverse_mtu=inbound_mtu, target=hdr.upstream, responder=binding.cid) || reply`, enter Datagram `serve`.
+   * Generate Noise Message 2 reply carrying `[inbound_mtu: 2B | ttl_ms: 8B]`, create `AwaitingConfirm` with deadline `now + scope.setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), send `SETUP_OK(hop_acks=0, reverse_mtu=inbound_mtu, target=hdr.upstream, responder=binding.cid) || reply` (within that deadline and raced against `begin_shutdown()`), enter Datagram `serve`.
 
 ### 6.3 1.0 RTT Deferred Destination Open
 
 * **Stream Destination (`serve`):**
-  1. Wait (bounded by `AwaitingConfirm.deadline`, `lease.cancelled()`, and inbound `mtu < floor`) for the first E2E record. MUST be `e2e::ST_DATA` (any other record fails with `Authentication`), with `len <= min(negotiated_mtu, 16384) - 19` where `negotiated_mtu = forwarded_mtu = min(hdr.max_mtu, inbound_mtu)` (else `Malformed`).
-  2. Re-check `lease.remaining()`, release `AwaitingConfirm` permits (`PendingPermit` + `PendingSetup`).
-  3. If first `ST_DATA` carries non-empty 1.0 RTT data, charge `TrafficGate::charge_stream(Direction::Ingress, len)` (handling `Delay` while watching `lease.cancelled()` and `mtu < floor`, or `Close`).
-  4. Invoke `EndpointHandler::open(session_auth)` bounded by `SETUP_TIMEOUT`, `lease.cancelled()`, and `mtu < floor`:
-     * On `lease.cancelled()` or `mtu < floor`: send best-effort `TARGET_UNREACHABLE`, abort.
-     * On handler error: map `TargetRefused -> TARGET_REFUSED`, `Busy -> TARGET_BUSY`, `Denied -> TARGET_DENIED`, all other errors (including timeout) -> `TARGET_UNREACHABLE`; send best-effort status record and abort.
-  5. Send `OPEN_OK` (empty body, bounded by `SETUP_TIMEOUT`), start E2E stream worker (pre-seeding `first` if non-empty), and bridge the local `AsyncStream` bidirectionally with clean half-close propagation (`app EOF -> stream.shutdown()`, `stream EOF -> app.shutdown()`).
+  1. Transmit `SETUP_OK` and wait in `AwaitingConfirm` (bounded by `confirm_deadline = now + scope.setup_timeout`, `begin_shutdown()`, `lease.cancelled()`, and inbound `mtu < floor`) for the first E2E record. MUST be `e2e::ST_DATA` (any other record fails with `Authentication`), with `len <= min(negotiated_mtu, 16384) - 19` where `negotiated_mtu = forwarded_mtu = min(hdr.max_mtu, inbound_mtu)` (else `Malformed`).
+  2. Re-check shutdown, `lease.remaining()`, and live `mtu >= floor`, then release `AwaitingConfirm` permits (`PendingPermit` + `NodePendingPermit` + `PendingSetup`).
+  3. If first `ST_DATA` carries non-empty 1.0 RTT data, charge `TrafficGate::charge_stream(Direction::Ingress, len)`: on `Delay`, pace while watching `begin_shutdown()`, `lease.cancelled()`, and `mtu < floor` (on local shutdown cancellation, skip the async `50 ms` `CLOSE_SEND_TIMEOUT` terminal close wait so setup drains in `0 ms`); on `Close`, send best-effort terminal close (skipped/cancelled on shutdown) and abort.
+  4. **Unified Post-Confirm Budget (Steps 4–5):** Invoke `StreamEndpointHandler::open(session_auth)` and transmit `OPEN_OK` (empty body) under one **single** unified `post_confirm_deadline = now + scope.setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), raced against `begin_shutdown()`, `lease.cancelled()`, and `mtu < floor`:
+     * On local shutdown cancellation (`Closed`): abort immediately without awaiting async `CLOSE_SEND_TIMEOUT` (`50 ms`) error/shutdown writes.
+     * On `lease.cancelled()` or `mtu < floor`: send best-effort `TARGET_UNREACHABLE` (skipped/cancelled on shutdown), abort.
+     * On handler error: map `TargetRefused -> TARGET_REFUSED`, `Busy -> TARGET_BUSY`, `Denied -> TARGET_DENIED`, all other errors (including timeout) -> `TARGET_UNREACHABLE`; send best-effort status record (skipped/cancelled on shutdown) and abort.
+  5. After `OPEN_OK` succeeds within that unified `post_confirm_deadline`, start E2E stream worker (pre-seeding `first` if non-empty), and bridge the local `AsyncStream` bidirectionally with clean half-close propagation (`app EOF -> stream.shutdown()`, `stream EOF -> app.shutdown()`).
 * **Datagram Destination (`serve`):**
-  1. Loop (bounded by `AwaitingConfirm.deadline` and `lease.cancelled()`) reading from `binding`, silently ignoring undecryptable/non-`DG_DATA` packets:
+  1. Transmit `SETUP_OK` and loop in `AwaitingConfirm` (bounded by `confirm_deadline = now + scope.setup_timeout`, `lease.cancelled()`, and `begin_shutdown()`) reading from `binding`, silently ignoring undecryptable/non-`DG_DATA` packets (including `0x23..=0x27`):
      * Authenticated `e2e::DG_CLOSE` -> abort with `Closed` (never opening handler).
-     * Authenticated `e2e::DG_DATA`:
-       * If `seq == 0 && body.is_empty()` -> confirmed with `first = None`.
-       * Otherwise, if `lease.is_active()` -> confirmed with `first = Some(body)`.
+     * Authenticated `e2e::DG_DATA`: verify active lease and non-shutdown; if `seq == 0 && body.is_empty()` -> confirmed with `first = None`; otherwise `first = Some(body)`.
+     * On local shutdown cancellation during `AwaitingConfirm` or pre-open/open phases, attempt at most a non-blocking synchronous `e2e::DG_CLOSE(Closed)` without awaiting async `50 ms` `CLOSE_SEND_TIMEOUT` waits so setup drains in `0 ms`.
   2. Release `AwaitingConfirm` permits.
-  3. If `first` is `Some(pkt)`, evaluate `TrafficGate::check_datagram(Direction::Ingress, pkt.len())`: `Drop` clears `first`; `Close(err)` sends best-effort `e2e::DG_CLOSE(err)` and aborts.
-  4. Invoke `EndpointHandler::open(session_auth)` bounded by `SETUP_TIMEOUT` and `lease.cancelled()`. On any failure, send best-effort `e2e::DG_CLOSE(error)` and abort.
+  3. If `first` is `Some(pkt)`, evaluate `TrafficGate::check_datagram(Direction::Ingress, pkt.len())`: `Drop` clears `first`; `Close(err)` sends best-effort `e2e::DG_CLOSE(err)` (raced against `begin_shutdown()`) and aborts.
+  4. Invoke `DatagramEndpointHandler::open(session_auth, payload_mtu)` (passing a live `MtuWatch` initialized provisionally to `min(forwarded_mtu, inbound_mtu) - 30` and reconciled by Origin's startup authenticated `e2e::DG_MTU`) bounded by the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`), `lease.cancelled()`, and `begin_shutdown()`. On non-shutdown failure, send best-effort `e2e::DG_CLOSE(error)` (raced against `begin_shutdown()`) and abort; on local shutdown, skip async `CLOSE_SEND_TIMEOUT` wait and abort immediately.
   5. Start E2E datagram worker (pre-seeding `first` if `Some`) and bridge the local `DatagramLink` bidirectionally. App-originated packets exceeding current `max_payload` (`MessageTooLarge`) are dropped without terminating the session.
 
 ### 6.4 Steady-State Stream Engine
@@ -979,7 +982,7 @@ Both planes use the identical renewal payload format and idempotency state machi
 5. When a slot reaches `refresh_at`:
    * If `retries > 0`, increment `lease_renewal_retries_total`.
    * If `in_flight` is already `Some`: re-enqueue the **exact same `(id, credential)`** without re-querying `CredentialProvider`.
-   * If `in_flight` is `None`: asynchronously invoke `CredentialProvider::credential` with `is_refresh: true`, `previous: last_acknowledged_credential`, bounded by `min(auth_timeout, remaining_slot_lease / 2)`. Validate credential length `<= 128 B` (else wrap `InvalidParameter` in `CoreErr::Credential`).
+   * If `in_flight` is `None`: asynchronously invoke `CredentialProvider::credential` with `is_refresh: true`, `prior: last_acknowledged_credential`, bounded by `min(auth_timeout, remaining_slot_lease / 2)`. Validate credential length `<= 128 B` (else wrap `InvalidParameter` in `CoreErr::Credential`).
      * On success: assign `id = acknowledged.checked_add(1)` (else `Closed`), store `in_flight = Some((id, cred))`, send request.
      * On error: if `!error.is_retryable()`, increment `lease_renewal_failures_total` and immediately fail the session with `error`. If retryable, schedule retry.
    * After every send/retryable-error attempt, schedule next `refresh_at = now + delay`:
@@ -997,7 +1000,7 @@ Both planes use the identical renewal payload format and idempotency state machi
 
 1. Tracks `applied: u64` (initialized to `0`) and evaluates at most one renewal at a time per session/circuit.
 2. On receiving `(id, credential)`:
-   * **`id == applied + 1`:** Invoke `AuthGate::authorize(..., is_renewal: true)` and `LeaseHandle::renew_lease_with_max_ttl(renewed_lease)` (which atomically updates TTL, swaps `TrafficGate`, updates live `AuthExtensions` / `SessionAuth`, and preserves initial `SessionGuard`s while appending any new ones).
+   * **`id == applied + 1`:** Invoke `AuthGate::authorize(..., is_renewal: true)` (passing the same immutable `session_id` and `publication_id` pinned at initial admission) and `LeaseHandle::renew_lease_with_max_ttl(renewed_lease)` (which atomically updates TTL, swaps `TrafficGate`, updates live `AuthExtensions` / `SessionAuth`, strictly preserves monotonic session-scoped `Lease::guards` while appending any new ones, and atomically swaps epoch-scoped `Lease::lease_guards`—dropping retired `lease_guards` outside internal lease locks).
      * On success: set `applied = id` and send `RENEW_OK(id, max(lease.remaining(), 1 ms))`.
      * On retryable error (`Timeout`, `Busy`): do NOT terminate and do NOT send `RENEW_OK` (origin will retry while lease remains valid).
      * On non-retryable error (`Denied`, `Revoked`, `Expired`): immediately terminate the session/circuit.
@@ -1006,13 +1009,16 @@ Both planes use the identical renewal payload format and idempotency state machi
 
 ### 6.8 Graceful Shutdown & Draining
 
-* `begin_shutdown()` on a scope:
-  1. Closes both `pending` and `sessions` semaphores so all new inbound setups, `accept_stream`, `attach_datagram`, and outbound dials fail immediately with `Closed`.
-  2. Signals the scope shutdown watch (with no imposed drain timeout bound):
-     * Active Stream sessions initiate an authenticated `ST_FIN` (once any delayed pending write completes) and remain open until peer `ST_FIN`, carrier EOF/error, `hop::ST_CLOSE`, lease expiry/revocation, MTU floor violation, or local handle drop.
+* `ScopeInstance::begin_shutdown()`:
+  1. Closes both `pending` and `sessions` semaphores so all new inbound setups, `accept_stream`, `attach_datagram`, and outbound dials fail immediately with `Closed`. **Intentionally keeps `AuthGate::concurrency` open** so active gracefully-draining Stream Destination sessions still complete in-band `e2e::ST_RENEW` renewals during unbounded graceful drain until peer `ST_FIN`.
+  2. Clears all cached `CookieRetryCache` outbound bindings (atomically rejecting any post-shutdown insertion) and signals the scope shutdown watch (with no imposed drain timeout bound):
+     * **Immediate `0 ms` Setup & Hold Cancellation:** Cancels all in-flight setup phases—Originator path resolution, credential fetches, handshake loop, and confirmation; verifier `admit_transit` / `admit_endpoint` `Authorizer::authorize` calls (both `auth_concurrency`-queued and actively executing); Transit downstream open, setup forwarding (including `SETUP_ERR`/`SETUP_COOKIE` forward sends), and `SETUP_OK` transmission; Destination `SETUP_OK`, `AwaitingConfirm`, 1.0 RTT `TrafficGate::Delay` pacing, `EndpointHandler::open`, and `OPEN_OK`; and `hold_for_cookie_retry` / `CookieRetryCache` expiry timers (via `wait_signal`, also released immediately if the scope drops without `begin_shutdown()`). Skips async `50 ms` `CLOSE_SEND_TIMEOUT` waits on shutdown-cancelled setup paths so all pending setups drain in `0 ms` even on stalled carrier writers.
+     * Active Stream sessions initiate an authenticated `ST_FIN` (once any delayed pending write completes) and remain open—continuing to process in-band `e2e::ST_RENEW` renewals—until peer `ST_FIN`, carrier EOF/error, `hop::ST_CLOSE`, lease expiry/revocation, MTU floor violation, or local handle drop.
      * Active Datagram sessions and Stream/Datagram transit circuits terminate cleanly with `Closed` (sending best-effort close frames).
-* `is_drained()` returns `true` when all pending permits, session permits, and destination stream bridge tasks have finished and been released.
-* `Node::close_admission()` closes the shared node ingress semaphore (`accept_stream` and `attach_datagram` return `Closed`).
+* `ScopeInstance::is_drained()` returns `true` when all pending permits, session permits, and destination application bridge tasks (Stream and Datagram) have finished and been released.
+* `Node::close_admission()` closes only the shared node ingress semaphore (`accept_stream` and `attach_datagram` return `Closed`), without shutting down mounted scopes or blocking subsequent `Node::add_scope()` calls.
+* `Node::begin_shutdown_all()` closes shared node admission (`close_admission()`), atomically fences concurrent and subsequent `Node::add_scope()` calls so they return `Closed`, and invokes `ScopeInstance::begin_shutdown()` on every currently mounted scope (idempotent, imposing no hard drain timeout).
+* `Node::is_drained()` returns `true` once all node-level pre-demux pending permits are released AND every currently mounted `ScopeInstance` reports `is_drained() == true`.
 
 ---
 
@@ -1036,20 +1042,20 @@ Every `ScopeInstance` wraps its `Authorizer` in an `AuthGate` with clamped `Auth
    * `gate`: if both present, wrap in `IntersectGate`:
      * `check_datagram(dir, bytes)`: call `local` first; only if `local` returns `Allow`, call `external`. Otherwise return `local`'s `Drop` or `Close`.
      * `charge_stream(dir, bytes)`: call `local` first; if `Close`, return immediately; else call `external`. If either returns `Close`, return `Close`; if both `Delay(a)` and `Delay(b)`, return `Delay(max(a, b))`; if one `Delay(d)` and one `Allow`, return `Delay(d)`; else `Allow`.
-   * `guards`: concatenate `local.guards` + `external.guards` (both sets remain alive until session close).
+   * `guards`: concatenate `local.guards` + `external.guards` (monotonic session-scoped permits; both sets remain alive across all renewals until session/circuit close).
+   * `lease_guards`: concatenate `local.lease_guards` + `external.lease_guards` (epoch-scoped permits; both sets remain alive for the committed lease epoch and are atomically replaced together on the next committed in-band renewal. If a renewal fails before commit—e.g., `local` succeeds and `external` returns `Busy`/`Denied`—uncommitted `lease_guards` drop immediately without disturbing the active lease or session-scoped `guards`).
    * `extensions`: type-keyed merge preserving `local`'s entry on same-type collision (external authorizers can never overwrite local host claims).
 3. **Revocation Streams:** Collects both `local` and `external` revocation streams directly without spawning intermediate forwarding tasks.
 
 ### 7.3 `Lease`, `LeaseHandle`, `TrafficGate` & Live `SessionAuth`
 
 * **Lock-Free Hot Path:** `LeaseHandle` stores `expires_at` (monotonic nanos) and `revoked` as atomics (cache-line aligned) so `is_active()` is lock-free with zero contention.
-* **Lock-Free `TrafficGate` Caching:** `LeaseHandle` maintains an atomic `gate_gen` counter incremented whenever renewal swaps `gate`. Per-session tasks cache `(seen_gen, Option<Arc<dyn TrafficGate>>)` so hot-path checks cost a single atomic load between renewals.
+* **Lock-Free `TrafficGate` Caching & Atomic Renewal Snapshots:** `LeaseHandle` publishes `(Option<Arc<dyn TrafficGate>>, AuthExtensions)` as a single versioned snapshot committed atomically alongside `expires_at` so `TrafficGateCache`, `SessionAuth`, and `is_active()` never observe a split renewal state. Per-session `TrafficGateCache` refreshes only when the committed snapshot version changes (a single atomic load on the hot path between renewals, dropping retired gates outside internal locks).
 * **Renewal In-Place Update Semantics:**
-  * Rejects if new `ttl` is `0 ms` or `> max_ttl` (`Denied`), or if the lease is already expired/revoked.
-  * Atomically swaps `gate` and bumps `gate_gen`.
-  * **Preserves all existing `SessionGuard`s** (appending any additional guards returned on renewal); all guards drop only when the `LeaseHandle` drops on session/circuit termination.
-  * Publishes the new `AuthExtensions` snapshot to the watch channel backing all live `SessionAuth` clones so `auth.context::<T>()` immediately reflects updated roles/claims and `auth.changed().await` wakes listeners.
-  * Extends `expires_at = clock.now() + lease.ttl` and wakes expiration sleepers.
+  * Rejects if new `ttl` is `0 ms` or `> max_ttl` (`Denied`), or if the lease is already expired/revoked (preserving committed `gate`, `extensions`, `guards`, and `lease_guards` intact).
+  * Atomically commits the new `gate`, `extensions`, and extended `expires_at = clock.now() + lease.ttl`, then wakes expiration sleepers and `SessionAuth::changed()` listeners.
+  * **Monotonic `Lease::guards` vs. Epoch-Scoped `Lease::lease_guards`:** Strictly preserves all existing session-scoped `Lease::guards` (appending any additional `guards` returned on renewal; all drop only when `LeaseHandle` drops on session/circuit termination). Atomically swaps epoch-scoped `Lease::lease_guards` with the renewed lease's `lease_guards` (`Lease::with_lease_guard`), dropping retired `lease_guards`, retired `TrafficGate`s, and retired claims strictly **outside** internal lease locks to prevent re-entrant destructor deadlocks.
+  * Live `SessionAuth` clones expose `peer()`, `session_id() -> Option<SessionId>` (correlating Seam 4 handlers with Seam 3B `AuthRequest::session_id`), `target() -> Option<TargetRef<'_>>` (Core-verified logical `Endpoint` or full unstripped `Transit` name and `Plane`), `extensions()`, `context::<T>()`, and async `changed()`.
 * **`TrafficGate` Enforcement Contract:**
   * Enforced **strictly on `DATA` frames/chunks** after per-circuit demultiplexing (NEVER on `SETUP*`, `RENEW*`, `CLOSE`, `MTU*`, or `FIN`).
   * Enforced on **verifiers only** (Destinations and Transits; never on Originator).
@@ -1062,7 +1068,7 @@ Every `ScopeInstance` wraps its `Authorizer` in an `AuthGate` with clamped `Auth
 
 ### 7.4 Publication Namespaces, Precedence & Scoped Revocation
 
-* **Name Validation:** All carrier, endpoint, exact-transit, and prefix-transit names MUST be `1..=255` UTF-8 bytes (else `InvalidParameter`). Duplicate registration in the same table returns `AlreadyPublished`.
+* **Name Validation & Carrier Unregistration:** All carrier, endpoint, exact-transit, and prefix-transit names MUST be `1..=255` UTF-8 bytes (else `InvalidParameter`). Duplicate registration in the same table returns `AlreadyPublished`. Registered outbound carriers MAY be explicitly removed via `ScopeInstance::{unregister_stream_carrier, unregister_datagram_carrier}` (returning `bool`; future dials referencing the removed name fail with `Unpublished` prior to credential acquisition without disturbing established sessions or published transits).
 * **Endpoint Namespace:** Single table shared across Stream and Datagram planes. Publishing a Stream endpoint takes no `min_mtu` parameter (implicit floor `0`, clamped to `20` during setup); publishing a Datagram endpoint accepts `min_mtu` and rejects `min_mtu < 1152` at publish time (`MtuTooSmall`). Dialing an endpoint on the wrong plane returns `WrongPlane`.
 * **Transit Namespace:** Four separate tables: `(Stream, exact)`, `(Datagram, exact)`, `(Stream, prefix)`, `(Datagram, prefix)`.
   * Exact and prefix publications for the same plane MAY coexist, and identical names on different planes MAY coexist.
@@ -1071,9 +1077,9 @@ Every `ScopeInstance` wraps its `Authorizer` in an `AuthGate` with clamped `Auth
     2. Longest prefix `p` in `(P, prefix)` such that `T.starts_with(p)` AND `T.len() > p.len()` (suffix MUST be non-empty) -> `subtarget = &T[p.len()..]`.
     3. If `T` matches any exact or prefix entry on the OTHER plane -> `WrongPlane`.
     4. Otherwise -> `Unpublished`.
-  * **Authorization Target Name:** `Authorizer` ALWAYS evaluates the **full requested target name `T`**, whereas `TransitHandler::open` receives `subtarget` (suffix for prefix publications, full name for exact publications).
+  * **Authorization Target Name & Context:** `Authorizer` ALWAYS evaluates the **full requested target name `T`** alongside the session's immutable `SessionId` (`AuthRequest::session_id`) and matched `PublicationId` (`AuthRequest::publication_id`), whereas `TransitHandler::open` receives `subtarget` (suffix for prefix publications, full name for exact publications) alongside `SessionAuth` (whose `target()` exposes the full Core-verified `TargetRef`).
 * **RAII `PublishGuard` & `TransitRevoker`:**
-  * Each transit publication is assigned a unique monotonic `PublicationId`.
+  * Every Endpoint and Transit publication is assigned a unique monotonic `PublicationId` (`PublishGuard::publication_id()`).
   * Dropping an endpoint `PublishGuard` removes the endpoint and revokes all its active sessions with `Unpublished`.
   * Dropping a transit `PublishGuard` marks `publication.active = false`, removes it from its table, and revokes all circuits admitted under that `PublicationId` with `Unpublished` (without disturbing overlapping exact/prefix publications or subsequent replacement publications).
   * `TransitRevoker` (derived from a transit `PublishGuard`) exposes `revoke_target(target)` scoped strictly to that `PublicationId` and plane (taking the suffix for prefix publications, validating `!target.is_empty() && target.len() <= 255 - prefix.len()`, or exact name for exact publications), revoking only matching circuits of that publication with `Revoked`.
@@ -1090,12 +1096,12 @@ Every `ScopeInstance` wraps its `Authorizer` in an `AuthGate` with clamped `Auth
 * **TOCTOU Prevention:** Before awaiting `Authorizer::authorize`, Core captures an `AuthEpoch` snapshot (`global`, `peer`, `endpoint` or `transit`, `transit_prefix`, `publication_target`). After authorization, under the host-state lock, Core verifies no relevant epoch changed, `peer` is not vetoed, and the publication is still active/identical before tracking the lease. If any raced revocation occurred, admission fails with `Revoked` (or `Unpublished`).
 * **Epoch Table Bounding:** If total fine-grained epoch entries reach `16384`, increment `global_epoch` and clear all fine-grained epoch maps.
 * **Revocation Event Semantics:**
-  * Host `Scope::revoke_peer(pk)`: inserts `pk` into `vetoed` (blocking future inbound AND outbound dials) + revokes active sessions (`Revoked`). `unrevoke_peer(pk)` removes from `vetoed`.
+  * Host `ScopeInstance::revoke_peer(pk)`: inserts `pk` into `vetoed` (blocking future inbound AND outbound dials) + revokes active sessions (`Revoked`). `ScopeInstance::unrevoke_peer(pk)` removes from `vetoed`; `ScopeInstance::is_vetoed(pk) -> bool` queries current local veto state.
   * Authorizer `Revocation::Peer(pk)`: revokes active sessions (`Revoked`) WITHOUT inserting into `vetoed` (future dials re-query `Authorizer`).
-  * Authorizer `Revocation::Endpoint(name)`: revokes endpoint sessions (`Unpublished`).
-  * Authorizer `Revocation::Transit(name)` / Host `Scope::revoke_transit(name)`: revokes transit circuits across **both** planes (`Revoked`).
+  * Host `ScopeInstance::revoke_endpoint(name)` / Authorizer `Revocation::Endpoint(name)`: bumps the endpoint TOCTOU epoch (aborting racing in-flight admissions with `Revoked`) and revokes active endpoint sessions with `Unpublished` without unpublishing `name`.
+  * Authorizer `Revocation::Transit(name)` / Host `ScopeInstance::revoke_transit(name)`: revokes transit circuits across **both** planes (`Revoked`).
   * Authorizer `Revocation::All`: increments `global_epoch` and revokes ALL active leases in the scope (`Revoked`).
-  * **Broadcast Lag Fail-Closed:** If a scope's background revocation-stream listener receives `Lagged(n)`, it **MUST** increment `revocation_lag_invalidations_total` and immediately invalidate ALL active leases in the scope (`Revoked`).
+  * **Dynamic Post-Build Revocation Streams & Broadcast Lag Fail-Closed:** In addition to build-time streams returned by `Authorizer::revocation_streams()`, hosts MAY register additional live `RevocationReceiver` handles after construction via `ScopeInstance::add_revocation_stream(rx)`. All build-time and dynamically registered streams coexist on the scope's single background revocation listener, which spawns or respawns atomically if no listener is active (even after all earlier streams closed) and exits cleanly once all streams close or the scope drops. If any monitored stream returns `Lagged(n)`, the listener **MUST** increment `revocation_lag_invalidations_total` and immediately invalidate ALL active leases in the scope (`Revoked`).
 
 ---
 
@@ -1110,21 +1116,22 @@ Every `ScopeInstance` wraps its `Authorizer` in an `AuthGate` with clamped `Auth
 ### 8.2 Multi-Scope `Node` Rules
 
 1. **Shared Clock Domain:** `Node::add_scope(scope)` **MUST** verify the scope shares the exact same `Clock` instance as the `Node` (`InvalidParameter` otherwise).
-2. **Uniqueness & Single Membership:** Mounting fails with `AlreadyPublished` if a scope with the same `PublicKey` or `ScopeKid` is already mounted, or if the scope is already mounted on a `Node`.
+2. **Uniqueness, Single Membership & Shutdown Fencing:** Mounting fails with `Closed` once `Node::begin_shutdown_all()` has been invoked, and fails with `AlreadyPublished` if a scope with the same `PublicKey` or `ScopeKid` is already mounted, or if the scope is already mounted on a `Node`. `Node` exposes `scope(kid) -> Option<Arc<ScopeInstance>>` and `scopes() -> Vec<Arc<ScopeInstance>>` for mounted-scope lookup.
 3. **$O(1)$ Multi-Scope Demultiplexing:**
    * Stream: reads up to the leading segment on a stack buffer, looks up `Scope` by `ScopeKid` (`segment[0..8]`), verifies `mac1`, then acquires the scope's pending permit and dispatches identically to single-scope ingress.
    * Datagram: `DatagramPort` attached via `Node::attach_datagram` marks `node_wide = true` and dispatches any `SETUP_FWD` / `SETUP_FRAG` whose `ScopeKid` matches any mounted scope (after `mac1` verification).
    * Front-door `precheck_datagram_setup(wire) -> bool` (available on both `ScopeInstance` and `Node`) provides stack-only `ScopeKid` + `mac1` filtering for shared UDP listeners. It **MUST** accept both unfragmented `SETUP_FWD` (`0x11`, validating `upstream_cid != 0` and `plane == Datagram`) and fragment 0 of `SETUP_FRAG` (`0x15`, passing `Fragment::opening()` validation) so fragmented setup flights are not dropped at the socket boundary. It **MUST** return `false` once the matching scope stops accepting (`pending.is_closed()`).
-4. **Per-Link `DatagramPort` Deduplication & Adoption:**
+4. **Per-Link `DatagramPort` Deduplication, Adoption & Explicit Detachment:**
    * Concurrent attachments of the same `DatagramLink` (same `LinkId`) across scopes mounted on the same `Node` **MUST** share ONE `DatagramPort` and ONE `SlabTable` (preventing duplicate `recv()` loops and preserving per-link CID isolation).
    * Mounting a scope that already has live attached `DatagramPort`s atomically validates capacity (`max_datagram_ports`, failing `Busy`), checks for conflicting `LinkId` ports (`AlreadyPublished`), and adopts those ports into the `Node` registry with `node_wide = false` (restricted to explicitly attached scopes unless also attached node-wide).
-   * Unmounting a scope (`remove_scope`) removes its `ScopeKid` from the `Node` and from all explicit scope lists on its attached `DatagramPort`s.
+   * Unmounting a scope (`remove_scope`) removes its `ScopeKid` from the `Node` and from all explicit scope lists on its attached `DatagramPort`s. Hosts MAY also explicitly detach inbound ownership without unmounting via `DatagramIngress::detach()`, `ScopeInstance::detach_datagram(link_id)`, or `Node::detach_datagram(link_id)` (retiring idle ports cleanly while leaving active circuits and sibling attachments undisturbed; see Section 6.2).
 5. **Listener Loops:** `serve_stream_listener` and `serve_datagram_listener` (on both `ScopeInstance` and `Node`) ignore per-connection admission errors (e.g., `Busy`) and terminate only when the underlying listener returns an accept error.
 
 ### 8.3 Zero-Copy Packet Buffer (`PacketBuf`) Contract
 
 * Allocates `HEADROOM_BYTES (64) + payload_capacity + TAILROOM_BYTES (64)` with `head = 64`, `tail = 64`.
 * Supports in-place `prepend_header`, `strip_header`, `strip_tail`, `extend_tail` / `append_tag`, `spare_payload`, and `advance_payload` without reallocation.
+* **Owned `Vec<u8>` Conversion & Fail-Closed Sensitivity:** Supports owned construction via `from_vec` / `From<Vec<u8>>` (zero heap allocations when `capacity >= len + 128`, shifting payload right by `HEADROOM_BYTES` and zeroizing the overwritten leading headroom prefix) and zero-allocation extraction via `into_vec` / `TryFrom<PacketBuf>`. Callers MAY mark active payload bytes sensitive via `mark_payload_sensitive()` (queryable via `is_sensitive()`), expanding a tracked backing-buffer envelope across framing mutations that is automatically zeroized on `reset()`, `zeroize_payload()`, or `Drop` (and inherited by `Clone`; `PartialEq` compares active payload bytes only, in constant time whenever either buffer is sensitive). While `is_sensitive() == true`, `into_vec()` **MUST fail closed** with `InvalidParameter` (dropping and zeroizing the buffer) so sensitive plaintext cannot escape into an unguarded `Vec<u8>`; Core's in-place E2E `DatagramTx::seal` wipes any residual out-of-payload sensitive bytes and clears sensitivity once plaintext is replaced with authenticated ciphertext.
 * **Zero-Allocation Hot-Path Requirement:** Sealing a datagram (`DatagramTx`), prepending/rewriting/stripping the 5-byte `DG_DATA` hop header, stacking outer AEAD wrappers, and opening a datagram (`DatagramRx`) **MUST** perform **zero heap allocations** and keep the payload pointer stable in place.
 
 ---
@@ -1137,23 +1144,26 @@ Cleanroom agents MAY redesign exact Rust trait/struct names and signatures for e
 
 1. **Seam 1 — Pure Composable Channels & Listeners:**
    * **Capabilities (`ChannelCaps`) & `MtuWatch`:** Exports `effective_mtu`, `base_mtu`, `reliable_underlay`, and a live `MtuWatch`. `MtuWatch` **MUST** support zero-task vertical composition via `with_overhead(extra)` (subtracting overhead saturatingly) and `with_cap(max)` (capping effective MTU), suppressing spurious notifications when transformed effective MTU did not change, and allowing local `clamp_seen(bound)` on `MtuTooSmall` send failures.
-   * **Stream Plane:** `StreamChannel` (`caps`, `dial_stream(locator)`), `StreamListener` (`accept`), `AsyncStream` (`caps`, `split() -> (Read, Write)`, optional 16-byte `source_tag()` defaulting to `[0; 16]`). Read/Write halves SHOULD be poll-based and dyn-safe for zero-allocation hot-path I/O.
-   * **Datagram Plane:** `DatagramChannel` (`caps`, `open_link(locator)`), `DatagramListener` (`accept_link`), `DatagramLink` (`caps`, `current_mtu`, `poll_send_ready`, `try_send(PacketBuf)`, `poll_recv`, optional 16-byte `source_tag()`, stable logical `LinkId`). `LinkId::allocate()` MUST guarantee unique logical IDs that never collide with pointer-derived fallback IDs (e.g., reserving bit 63 for allocated IDs).
-   * Vertical wrappers MUST compose statically at compile time with single type erasure at the Core boundary.
+   * **Stream Plane:** `StreamCarrier` (`caps`, `dial_stream(locator)`), `StreamListener` (`accept`), `IntoStreamHalves` / `BoxedStream` (`caps`, `into_halves() -> (Read, Write)`, optional 16-byte `source_tag()` defaulting to `[0; 16]`). Read/Write halves SHOULD be poll-based and dyn-safe for zero-allocation hot-path I/O.
+   * **Datagram Plane:** `DatagramCarrier` (`caps`, `open_link(locator)`), `DatagramListener` (`accept_link`), `DatagramLink` (`caps`, `current_mtu`, `poll_send_ready`, `try_send(PacketBuf) -> Result<(), TrySendError>`, `poll_recv`, optional 16-byte `source_tag()`, stable logical `LinkId`). On every `try_send` failure, `TrySendError { error, packet }` returns ownership of the unsent `PacketBuf` with exact `payload()`, `headroom()`, and `tailroom()` restored; vertical wrappers MUST adjust any inner `MtuTooSmall` bound consistently with their `caps()` overhead/cap composition order and MUST NOT strand packets by absorbing `WouldBlock` without an autonomous flush mechanism. `LinkId::allocate()` MUST guarantee unique logical IDs that never collide with pointer-derived fallback IDs (e.g., reserving bit 63 for allocated IDs). `PacketBuf` provides zero-copy headroom/tailroom framing, owned `Vec<u8>` conversion (`from_vec` / fail-closed `into_vec`), and fail-closed sensitivity zeroization (Section 8.3).
+   * **Read-Only v1 Outer Demux Metadata & Shared Ownership:** Core exposes read-only byte-0 opening constants (`wire::outer::{SETUP_FWD, SETUP_FRAG}`), normative classifiers (`wire::outer::{is_datagram, is_stream, is_reserved, is_core}`), and stack-only `PublicKey::scope_kid() -> ScopeKid` so shared-socket/shared-listener Seam 1 transports can demultiplex opening frames without duplicating v1 tables or inspecting post-opening/E2E framing. Vertical wrappers MUST compose statically at compile time with single type erasure at the Core boundary; blanket `Arc<T>` implementations across Seam 1 (`StreamCarrier`, `StreamListener`, `DatagramCarrier`, `DatagramListener`, `DatagramLink`) and Seams 2/3/4 enable sharing non-`Clone` carriers, listeners, and `Arc<dyn Trait>` components across decorators and scopes.
 2. **Seam 2 — Pure Route / Path Source (`PathSource`):**
    * `resolve_path(peer, endpoint, plane) -> Result<ExplicitPath, CoreErr>`
+   * `resolve_path_with_min_mtu(peer, endpoint, plane, min_mtu: u16) -> Result<ExplicitPath, CoreErr>` (defaulting to `resolve_path` for leaf implementations). Core exclusively invokes `resolve_path_with_min_mtu` on non-explicit dials—passing `STREAM_MIN_MTU (20)` on Stream and `max(caller_min_mtu, DATAGRAM_MIN_MTU (1152))` on Datagram—bounded by the scope's configured `setup_timeout` and raced against `begin_shutdown()`. Returned futures MUST be cancellation-safe, and delegating wrappers/combinators MUST forward `resolve_path_with_min_mtu` so `min_mtu` is not silently dropped.
    * `report_outcome(path_id, PathOutcome)` where `PathOutcome` distinguishes `Established { mtu }`, `MtuChanged { mtu }`, `Failed(CoreErr)`, and `Closed`.
    * `ExplicitPath { id: u64, first_channel: String, first_locator: Vec<u8>, min_mtu: u16, hops: Vec<HopSpec> }` where `HopSpec { peer: PublicKey, target: String }` carries **zero credentials** and **zero raw downstream network addresses**.
 3. **Seam 3 — Symmetric Auth (`CredentialProvider` ↔ `Authorizer`):**
-   * `CredentialProvider::credential(CredentialRequest)` receives `{ verifier, target: TargetRef, destination, endpoint, path_id, is_refresh, previous }` and returns `0..=128` opaque bytes.
-   * `Authorizer::authorize(AuthRequest)` receives `{ peer, target: TargetRef, credential, is_renewal }` and returns `Result<Lease, AuthDenied>` (`AuthDenied::Denied | AuthDenied::Busy`), plus optional live revocation stream(s) (`Revocation::{Peer, Endpoint, Transit, All}`).
+   * `CredentialProvider::credential(CredentialRequest)` receives `{ verifier, target: TargetRef, destination, endpoint, path_id, is_refresh, prior }` and returns `0..=128` opaque bytes.
+   * `Authorizer::authorize(AuthRequest)` receives `#[non_exhaustive]` `AuthRequest { peer, target: TargetRef, credential, is_renewal, session_id: SessionId, publication_id: PublicationId }` (where `session_id` and `publication_id` remain immutable across initial setup and every in-band renewal, and wrapper authorizers mutate a copy of the incoming request rather than reconstructing it) and returns `Result<Lease, AuthDenied>` (`AuthDenied::Denied | AuthDenied::Busy`). `Lease` carries `ttl`, optional `gate: Arc<dyn TrafficGate>`, monotonic session-scoped `guards` (`with_guard`, preserved across all renewals), epoch-scoped `lease_guards` (`with_lease_guard`, atomically replaced on renewal commit), and live typed `extensions: AuthExtensions`. Supports build-time `Authorizer::revocation_streams()` (`Revocation::{Peer, Endpoint, Transit, All}`) and dynamic post-build registration via `ScopeInstance::add_revocation_stream(rx)`.
    * Core provides `EmptyCredentials`, `DenyAllAuthorizer`, and `IntersectAuthorizer`.
 4. **Seam 4 — Endpoints & Named Transits:**
-   * `StreamEndpointHandler::open(auth: SessionAuth) -> Result<AsyncStream, CoreErr>`
-   * `DatagramEndpointHandler::open(auth: SessionAuth) -> Result<DatagramLink, CoreErr>`
-   * `StreamTransitHandler` (`caps()`, `open(target: &str, auth: SessionAuth) -> Result<AsyncStream, CoreErr>`)
-   * `DatagramTransitHandler` (`caps()`, `open(target: &str, auth: SessionAuth) -> Result<DatagramLink, CoreErr>`) — designed for 1:N shared neighbor `DatagramLink`s multiplexed by Core's `DatagramPort`.
-   * Core provides built-in `StaticTransit<C>` (binds channel + fixed locator, ignoring `target`) and `DynamicTransit<C>` (forwards `target.as_bytes()` as locator).
+   * `SessionAuth` passed to all Endpoint and Transit handlers exposes `peer()`, `session_id() -> Option<SessionId>` (correlating with `AuthRequest::session_id`), `target() -> Option<TargetRef<'_>>` (Core-verified logical `Endpoint` or full unstripped `Transit` name and `Plane`), `extensions()`, `context::<T>()`, and async `changed()`.
+   * `StreamEndpointHandler::open(auth: SessionAuth) -> Result<BoxedStream, CoreErr>`
+   * `DatagramEndpointHandler::open(auth: SessionAuth, payload_mtu: MtuWatch) -> Result<Arc<dyn DatagramLink>, CoreErr>` — supplies a live `MtuWatch` tracking maximum end-to-end application payload bytes (`path_mtu.saturating_sub(30)`), initialized provisionally to `min(forwarded_mtu, inbound_mtu) - 30`, reconciled immediately by Origin's startup authenticated `e2e::DG_MTU`, and closed (`changed() -> None`) promptly upon teardown or failed open.
+   * **E2E Datagram ↔ Seam 1 Symmetry:** `E2eDatagram` exposes `payload_mtu_watch() -> MtuWatch` and zero-cost `into_link(self) -> E2eDatagramLink` implementing Seam 1 `DatagramLink` (mapping oversize sends to `MtuTooSmall`, returning untouched `PacketBuf` in `TrySendError`, exposing live payload `MtuWatch`, stable `LinkId`, and domain-separated per-peer `source_tag`), enabling zero-copy nested or chained datagram transports.
+   * `StreamTransitHandler` (`caps()`, `open(target: &str, auth: SessionAuth) -> Result<BoxedStream, CoreErr>`)
+   * `DatagramTransitHandler` (`caps()`, `open(target: &str, auth: SessionAuth) -> Result<Arc<dyn DatagramLink>, CoreErr>`) — designed for 1:N shared neighbor `DatagramLink`s multiplexed by Core's `DatagramPort`.
+   * Core provides built-in `StaticTransit<C>` (binds carrier + fixed locator, ignoring `target`) and `DynamicTransit<C>` (forwards `target.as_bytes()` as locator).
 
 ### 9.2 Structured Error Taxonomy, `FailureClass` & Retryability
 
@@ -1211,7 +1221,7 @@ A cleanroom implementation is complete ONLY when automated tests verify every it
 ### 10.2 Flood Cookies & Datagram Setup Fragmentation
 - [ ] `CookieProtector`: 0-RTT when `!under_load`; issues `56 B` XChaCha20-Poly1305 challenge bound to `sent_mac1` AAD when `under_load`; rejects mismatched `source_tag` or wrong `sent_mac1`; accepts previous secret for one rotation period and rejects after two rotations.
 - [ ] Automatic `under_load` hysteresis activates strictly above 75% pending usage and clears only after remaining `<= 25%` for 5 monotonic seconds.
-- [ ] Multi-hop `SETUP_COOKIE` increments `distance` upstream, retains datagram outbound `DatagramPort` for 3 s (`hold_for_cookie_retry`), and fails with `CookieRequired` if the same hop challenges twice.
+- [ ] Multi-hop `SETUP_COOKIE` increments `distance` upstream, retains datagram outbound `DatagramPort` (`hold_for_cookie_retry`) and `CookieRetryCache` outbound binding for the scope's configured `setup_timeout` (default `3 s`, configurable `[1 s, 15 s]`) with immediate `wait_signal` drop cleanup on `begin_shutdown()` or scope drop, and fails with `CookieRequired` if the same hop challenges twice.
 - [ ] Oversized datagram `SETUP_FWD` fragments into `2..=8` `SETUP_FRAG` packets, retransmits at `[150, 300, 600]` ms until `SETUP_FRAG_ACK`, validates fragment 0 (`ScopeKid`, `mac1`, `mac2`, bounds) BEFORE allocating reassembly memory, enforces `16` active / `MAX_SETUP` byte / `32` completed caps, sends `SETUP_FRAG_ACK` ONLY after `Responder::authenticate`, and re-ACKs duplicate fragment 0 without re-running setup.
 
 ### 10.3 Setup, 1.0 RTT Deferred Open, Multi-Hop & Planes
@@ -1227,7 +1237,7 @@ A cleanroom implementation is complete ONLY when automated tests verify every it
 ### 10.4 Live Path MTU, In-Band Renewal, Auth & Multi-Scope `Node`
 - [ ] Live `MtuWatch` drops at Origin, Transit, or Destination propagate via authenticated `DG_MTU` / `DG_MTU_ACK`, trigger `PathOutcome::MtuChanged`, ignore stale epochs, and close on floor violations (with 5 s drain window at Transits so `e2e::DG_CLOSE` reaches `B`).
 - [ ] In-band renewal refreshes Endpoint and every Hop independently at 70–80% TTL, retries retryable credential/network failures reusing the same `(renewal_id, credential)`, ignores late ACKs for old IDs, handles duplicate verifier deliveries idempotently without re-authorizing or extending the lease, and terminates on non-retryable denial or expiry.
-- [ ] `IntersectAuthorizer` enforces local hard veto first, intersects TTL, composes `TrafficGate`s (strictly on `DATA`, immune to control frames), preserves all `SessionGuard`s across renewals until drop, and merges `AuthExtensions` with local precedence while streaming live updates to `SessionAuth`.
-- [ ] TOCTOU revocation epochs block racing setups; `TransitRevoker` revokes only its `PublicationId` + plane + target without affecting overlapping or replacement publications; broadcast revocation lag invalidates all leases fail-closed.
-- [ ] `Node` rejects mismatched clocks, demultiplexes multiple scopes in $O(1)$ by `ScopeKid`, deduplicates concurrent `DatagramLink` attachments into one `DatagramPort`/`SlabTable`, and safely adopts/unmounts scope ports.
-- [ ] `begin_shutdown()` stops new admissions, cleanly winds down active sessions (`ST_FIN` on Stream, `CLOSE` on Datagram), and `is_drained()` becomes `true` once all work completes.
+- [ ] `IntersectAuthorizer` enforces local hard veto first, intersects TTL, composes `TrafficGate`s (strictly on `DATA`, immune to control frames), concatenates and strictly preserves monotonic session-scoped `Lease::guards` across renewals until drop while concatenating and atomically swapping epoch-scoped `Lease::lease_guards` on renewal commit (dropping retired guards outside internal locks and dropping uncommitted guards on failed renewals), and merges `AuthExtensions` with local precedence while streaming live updates to `SessionAuth`.
+- [ ] TOCTOU revocation epochs block racing setups; `TransitRevoker` revokes only its `PublicationId` + plane + target without affecting overlapping or replacement publications; dynamic post-build `add_revocation_stream` shares the scope's single revocation listener, and broadcast revocation lag invalidates all leases fail-closed.
+- [ ] `Node` rejects mismatched clocks, demultiplexes multiple scopes in $O(1)$ by `ScopeKid`, deduplicates concurrent `DatagramLink` attachments into one `DatagramPort`/`SlabTable`, and safely adopts/unmounts/detaches scope ports.
+- [ ] `ScopeInstance::begin_shutdown()` and `Node::begin_shutdown_all()` stop new admissions (fencing `Node::add_scope()` with `Closed`), cancel in-flight setups and cookie-retry holds in `0 ms` while keeping `AuthGate::concurrency` open so active gracefully-draining Stream Destination sessions still complete `e2e::ST_RENEW` until peer `ST_FIN`, cleanly wind down active sessions (`ST_FIN` on Stream, `CLOSE` on Datagram), and report `is_drained() == true` once all work completes.

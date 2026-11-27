@@ -10,10 +10,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use event_listener::Event;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::constants::{
     DEFAULT_MAX_DATAGRAM_PORTS, DEFAULT_SCOPE_MAX_PENDING, DEFAULT_SCOPE_MAX_SESSIONS,
+    MAX_SETUP_TIMEOUT, MIN_SETUP_TIMEOUT,
 };
 use crate::crypto::cookie::CookieProtector;
 use crate::crypto::identity::ScopeKeypair;
@@ -116,6 +118,10 @@ impl NodePendingGate {
 
     pub fn is_closed(&self) -> bool {
         self.sem.is_closed()
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.sem.in_use()
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Result<NodePendingPermit, CoreError> {
@@ -343,6 +349,24 @@ impl CookieRetryCache {
     }
 }
 
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------------------
+// Revocation Intake Hub (Single-Listener Build-Time + Dynamic Coexistence, PR-0009 #12b)
+// ---------------------------------------------------------------------------
+
+struct RevocationIntake {
+    running: bool,
+    queue: VecDeque<RevocationReceiver>,
+}
+
+struct RevocationIntakeHub {
+    state: Mutex<RevocationIntake>,
+    event: Event,
+}
+
 // ---------------------------------------------------------------------------
 // ScopeCore & ScopeResolver
 // ---------------------------------------------------------------------------
@@ -353,6 +377,7 @@ pub(crate) struct ScopeCore {
     pub runtime: Runtime,
     pub limits: ScopeLimits,
     pub auth_limits: AuthLimits,
+    pub setup_timeout: Duration,
     pub metrics: Arc<ScopeMetrics>,
     pub registry: Arc<PublishRegistry>,
     pub auth_gate: Arc<AuthGate>,
@@ -367,6 +392,7 @@ pub(crate) struct ScopeCore {
     /// Owning monotonic `NodeId` (`0` = standalone/unmounted; non-zero = claimed/mounted by that `Node`).
     mounted_node: AtomicU64,
     cookie_retry_links: Mutex<CookieRetryCache>,
+    rev_intake: Arc<RevocationIntakeHub>,
     pub span: tracing::Span,
     /// Dropped automatically when the final `Arc<ScopeCore>` drops, waking background tasks cleanly.
     alive_tx: Watch<()>,
@@ -380,12 +406,14 @@ impl ScopeCore {
         limits: ScopeLimits,
         auth_limits: AuthLimits,
         cookie_rotation: Duration,
+        setup_timeout: Duration,
         authorizer: Arc<dyn Authorizer>,
         credentials: Arc<dyn CredentialProvider>,
         path_source: Arc<dyn PathSource>,
     ) -> Arc<Self> {
         let limits = limits.clamped();
         let auth_limits = auth_limits.clamped();
+        let setup_timeout = setup_timeout.clamp(MIN_SETUP_TIMEOUT, MAX_SETUP_TIMEOUT);
         let now = runtime.clock.now();
         let metrics = Arc::new(ScopeMetrics::new());
         let registry = Arc::new(PublishRegistry::new(Arc::clone(&metrics)));
@@ -408,11 +436,22 @@ impl ScopeCore {
         let (alive_tx, alive_rx) = Watch::new(());
         let span = tracing::info_span!("scope", kid = %keypair.scope_kid());
 
+        let rev_streams = authorizer.revocation_streams();
+        let has_initial_rev_streams = !rev_streams.is_empty();
+        let rev_intake = Arc::new(RevocationIntakeHub {
+            state: Mutex::new(RevocationIntake {
+                running: has_initial_rev_streams,
+                queue: VecDeque::new(),
+            }),
+            event: Event::new(),
+        });
+
         let core = Arc::new(Self {
             keypair,
             runtime,
             limits,
             auth_limits,
+            setup_timeout,
             metrics,
             registry,
             auth_gate,
@@ -426,16 +465,36 @@ impl ScopeCore {
             dest_bridges: AtomicUsize::new(0),
             mounted_node: AtomicU64::new(0),
             cookie_retry_links: Mutex::new(CookieRetryCache::new(limits.max_pending)),
+            rev_intake,
             span,
             alive_tx,
         });
 
-        let rev_streams = authorizer.revocation_streams();
-        if !rev_streams.is_empty() {
+        if has_initial_rev_streams {
             spawn_revocation_listener(&core, rev_streams, alive_rx);
         }
 
         core
+    }
+
+    /// Registers an additional live [`RevocationReceiver`] on this scope's single revocation
+    /// listener, atomically spawning or respawning the listener if none is currently active.
+    pub fn add_revocation_stream(self: &Arc<Self>, rx: RevocationReceiver) {
+        let should_spawn = {
+            let mut intake = lock_unpoisoned(&self.rev_intake.state);
+            intake.queue.push_back(rx);
+            if intake.running {
+                false
+            } else {
+                intake.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            spawn_revocation_listener(self, Vec::new(), self.subscribe_alive());
+        } else {
+            self.rev_intake.event.notify(usize::MAX);
+        }
     }
 
     /// Atomically claims Node membership for `node_id` (non-zero monotonic ID), failing with
@@ -459,21 +518,29 @@ impl ScopeCore {
 
     /// Records the held outbound retry binding scoped strictly to
     /// `(ingress_link_id, upstream_cid, peer, plane, pub_id, target)` (R2-DG-04), dropping any
-    /// expired/evicted entries strictly outside the cache mutex.
+    /// rejected/expired/evicted entries strictly outside the cache mutex.
+    ///
+    /// Returns `None` without inserting if graceful shutdown has already begun (preventing any
+    /// post-shutdown TOCTOU insertion race with [`Self::begin_shutdown`]).
     pub fn record_cookie_retry(
         &self,
         key: CookieRetryKey,
         state: BoxedCookieState,
         now: MonotonicTime,
         expires_at: MonotonicTime,
-    ) -> u64 {
+    ) -> Option<u64> {
         let mut dropped = Vec::new();
         let seq = {
             let mut cache = self
                 .cookie_retry_links
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.record(key, state, now, expires_at, &mut dropped)
+            if self.is_shutting_down() {
+                dropped.push(state);
+                None
+            } else {
+                Some(cache.record(key, state, now, expires_at, &mut dropped))
+            }
         };
         drop(dropped);
         seq
@@ -497,7 +564,7 @@ impl ScopeCore {
         res
     }
 
-    /// Expires a single unconsumed cookie-retry binding once its `SETUP_TIMEOUT` elapses.
+    /// Expires a single unconsumed cookie-retry binding once its setup timeout elapses or on exit.
     pub fn expire_cookie_retry(&self, key: &CookieRetryKey, seq: u64, now: MonotonicTime) {
         let mut dropped = Vec::new();
         {
@@ -506,6 +573,19 @@ impl ScopeCore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.expire(key, seq, now, &mut dropped);
+        }
+        drop(dropped);
+    }
+
+    /// Clears all cached cookie-retry outbound bindings, dropping them strictly outside the mutex.
+    pub fn clear_cookie_retry_links(&self) {
+        let mut dropped = Vec::new();
+        {
+            let mut cache = self
+                .cookie_retry_links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.clear(&mut dropped);
         }
         drop(dropped);
     }
@@ -600,19 +680,16 @@ impl ScopeCore {
     }
 
     /// Initiates graceful scope shutdown (Spec §6.8).
+    ///
+    /// Intentionally keeps `self.auth_gate`'s concurrency semaphore open so active gracefully-
+    /// draining Stream Destination sessions can still complete in-band `e2e::ST_RENEW` renewals
+    /// until peer `ST_FIN`, while closing `pending` and `sessions`, clearing cached cookie-retry
+    /// bindings, and signalling `shutdown_tx` to cancel all in-flight setup/admission phases.
     pub fn begin_shutdown(&self) {
         self.pending.close();
         self.sessions.close();
         self.metrics.accepting.store(false, Ordering::Release);
-        let mut dropped = Vec::new();
-        {
-            let mut cache = self
-                .cookie_retry_links
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.clear(&mut dropped);
-        }
-        drop(dropped);
+        self.clear_cookie_retry_links();
         self.shutdown_tx.send(true);
     }
 
@@ -646,38 +723,52 @@ pub(crate) trait ScopeResolver: Send + Sync + 'static {
     fn record_mac1_drop(&self, matched_scope: Option<&ScopeCore>);
 }
 
-/// Single-scope [`ScopeResolver`] matching strictly one [`ScopeCore`].
+/// Single-scope [`ScopeResolver`] matching strictly one [`ScopeCore`] via a non-owning `Weak`
+/// reference so outbound-only `DatagramPort`s never pin `ScopeCore` alive across `ScopeInstance` drop.
 pub(crate) struct SingleScopeResolver {
-    scope: Arc<ScopeCore>,
+    kid: ScopeKid,
+    scope: Weak<ScopeCore>,
 }
 
 impl SingleScopeResolver {
-    pub fn new(scope: Arc<ScopeCore>) -> Arc<Self> {
-        Arc::new(Self { scope })
+    pub fn new(scope: &Arc<ScopeCore>) -> Arc<Self> {
+        Arc::new(Self {
+            kid: scope.keypair.scope_kid(),
+            scope: Arc::downgrade(scope),
+        })
     }
 }
 
 impl ScopeResolver for SingleScopeResolver {
     fn resolve(&self, kid: ScopeKid) -> Option<Arc<ScopeCore>> {
-        if kid.ct_eq(&self.scope.keypair.scope_kid()) {
-            Some(Arc::clone(&self.scope))
+        if kid.ct_eq(&self.kid) {
+            self.scope.upgrade()
         } else {
             None
         }
     }
 
     fn record_unknown_scope(&self) {
-        self.scope
-            .metrics
-            .mac1_drops_total
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(scope) = self.scope.upgrade() {
+            scope
+                .metrics
+                .mac1_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn record_mac1_drop(&self, _matched_scope: Option<&ScopeCore>) {
-        self.scope
-            .metrics
-            .mac1_drops_total
-            .fetch_add(1, Ordering::Relaxed);
+    fn record_mac1_drop(&self, matched_scope: Option<&ScopeCore>) {
+        if let Some(scope) = matched_scope {
+            scope
+                .metrics
+                .mac1_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else if let Some(scope) = self.scope.upgrade() {
+            scope
+                .metrics
+                .mac1_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -694,25 +785,65 @@ async fn next_revocation(
 
 fn spawn_revocation_listener(
     core: &Arc<ScopeCore>,
-    streams: Vec<RevocationReceiver>,
+    initial_streams: Vec<RevocationReceiver>,
     mut alive_rx: WatchReceiver<()>,
 ) {
     let weak: Weak<ScopeCore> = Arc::downgrade(core);
+    let hub = Arc::clone(&core.rev_intake);
     let span = core.span.clone();
     core.runtime.spawner.spawn(Box::pin(async move {
         let mut pending = FuturesUnordered::new();
-        for rx in streams {
+        for rx in initial_streams {
             pending.push(next_revocation(rx));
         }
 
-        while !pending.is_empty() {
-            match race2(pending.next(), alive_rx.changed()).await {
-                Either::Right(_) => {
+        loop {
+            // Phase 1: Atomically drain queued streams into `pending`, or clear `running = false`
+            // and exit under the same mutex lock if no active or queued streams remain.
+            let should_exit = {
+                let mut intake = lock_unpoisoned(&hub.state);
+                while let Some(rx) = intake.queue.pop_front() {
+                    pending.push(next_revocation(rx));
+                }
+                if pending.is_empty() {
+                    intake.running = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_exit {
+                break;
+            }
+
+            // Phase 2: Register EventListener strictly BEFORE re-checking `intake.queue` so no
+            // concurrent `add_revocation_stream` notification can ever be lost.
+            let intake_listener = hub.event.listen();
+            let has_more = {
+                let intake = lock_unpoisoned(&hub.state);
+                !intake.queue.is_empty()
+            };
+            if has_more {
+                drop(intake_listener);
+                continue;
+            }
+
+            // Phase 3: Stack-pinned three-way race in priority order:
+            // (1) ScopeCore dropped, (2) new dynamic stream arrived, (3) active stream event.
+            match race3(alive_rx.changed(), intake_listener, pending.next()).await {
+                Either3::First(_) => {
                     // All strong references to ScopeCore dropped -> exit cleanly.
                     break;
                 }
-                Either::Left(None) => break,
-                Either::Left(Some((res, rx))) => {
+                Either3::Second(()) => {
+                    // New dynamic stream(s) arrived; loop to Phase 1 to absorb immediately.
+                    continue;
+                }
+                Either3::Third(None) => {
+                    // Last active stream closed; loop to Phase 1 for atomic empty-queue exit.
+                    continue;
+                }
+                Either3::Third(Some((res, rx))) => {
                     let Some(scope) = weak.upgrade() else {
                         break;
                     };
@@ -750,6 +881,7 @@ fn spawn_revocation_listener(
                             // Stream ended; stop polling this receiver.
                         }
                     }
+                    drop(scope);
                 }
             }
         }
@@ -780,6 +912,36 @@ where
         }
         if let Poll::Ready(val) = b.as_mut().poll(cx) {
             return Poll::Ready(Either::Right(val));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+enum Either3<A, B, C> {
+    First(A),
+    Second(B),
+    Third(C),
+}
+
+async fn race3<A, B, C, FA, FB, FC>(a: FA, b: FB, c: FC) -> Either3<A, B, C>
+where
+    FA: Future<Output = A>,
+    FB: Future<Output = B>,
+    FC: Future<Output = C>,
+{
+    let mut a = core::pin::pin!(a);
+    let mut b = core::pin::pin!(b);
+    let mut c = core::pin::pin!(c);
+    poll_fn(|cx| {
+        if let Poll::Ready(val) = a.as_mut().poll(cx) {
+            return Poll::Ready(Either3::First(val));
+        }
+        if let Poll::Ready(val) = b.as_mut().poll(cx) {
+            return Poll::Ready(Either3::Second(val));
+        }
+        if let Poll::Ready(val) = c.as_mut().poll(cx) {
+            return Poll::Ready(Either3::Third(val));
         }
         Poll::Pending
     })
@@ -911,4 +1073,113 @@ pub(crate) fn poll_optional<T>(
         }
     }
     Poll::Pending
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::constants::SETUP_TIMEOUT;
+    use crate::seam::auth::{DenyAllAuthorizer, EmptyCredentials};
+    use crate::seam::path::NoRoutes;
+    use crate::testing::TestRuntime;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn make_scope_core(tr: &TestRuntime, setup_timeout: Duration) -> Arc<ScopeCore> {
+        ScopeCore::new(
+            ScopeKeypair::generate(),
+            tr.runtime.clone(),
+            ScopeLimits::default(),
+            AuthLimits::default(),
+            Duration::from_secs(120),
+            setup_timeout,
+            Arc::new(DenyAllAuthorizer),
+            Arc::new(EmptyCredentials),
+            Arc::new(NoRoutes),
+        )
+    }
+
+    #[test]
+    fn record_cookie_retry_rejects_after_begin_shutdown_and_drops_state_immediately() {
+        let tr = TestRuntime::new();
+        let core = make_scope_core(&tr, SETUP_TIMEOUT);
+        let now = tr.clock.now();
+        let expires = now.saturating_add(SETUP_TIMEOUT);
+
+        let key1 = CookieRetryKey {
+            ingress_link_id: LinkId::allocate(),
+            upstream_cid: Cid::from_parts(1, 1).unwrap(),
+            peer: PublicKey::from_bytes([1u8; 32]),
+            plane: Plane::Datagram,
+            pub_id: PublicationId::next(),
+            target: "relay".to_owned(),
+        };
+        let key2 = CookieRetryKey {
+            upstream_cid: Cid::from_parts(2, 1).unwrap(),
+            ..key1.clone()
+        };
+
+        // Before shutdown: record succeeds and retains state until begin_shutdown().
+        let flag1 = Arc::new(AtomicBool::new(false));
+        let seq1 = core.record_cookie_retry(
+            key1.clone(),
+            Box::new(DropFlag(Arc::clone(&flag1))),
+            now,
+            expires,
+        );
+        assert!(seq1.is_some());
+        assert!(!flag1.load(Ordering::SeqCst));
+
+        // begin_shutdown() clears and drops pre-existing cached state immediately.
+        core.begin_shutdown();
+        assert!(flag1.load(Ordering::SeqCst));
+
+        // Post-shutdown TOCTOU fix: record_cookie_retry MUST return None, MUST NOT insert,
+        // and MUST drop `state` immediately (outside the cache mutex).
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let seq2 = core.record_cookie_retry(
+            key2.clone(),
+            Box::new(DropFlag(Arc::clone(&flag2))),
+            now,
+            expires,
+        );
+        assert_eq!(seq2, None);
+        assert!(
+            flag2.load(Ordering::SeqCst),
+            "rejected post-shutdown cookie-retry state must be dropped immediately"
+        );
+        assert!(core.take_cookie_retry(&key2, now).is_none());
+    }
+
+    #[test]
+    fn single_scope_resolver_holds_weak_ref_and_does_not_pin_scope_core() {
+        let tr = TestRuntime::new();
+        let core = make_scope_core(&tr, SETUP_TIMEOUT);
+        let kid = core.keypair.scope_kid();
+        let weak = Arc::downgrade(&core);
+        let resolver = SingleScopeResolver::new(&core);
+
+        assert!(resolver.resolve(kid).is_some());
+        assert!(resolver.resolve(ScopeKid::from_bytes([0u8; 8])).is_none());
+
+        drop(core);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "SingleScopeResolver must NOT keep ScopeCore alive via strong Arc"
+        );
+        assert!(resolver.resolve(kid).is_none());
+        // Post-drop metric hooks must remain safe no-ops.
+        resolver.record_unknown_scope();
+        resolver.record_mac1_drop(None);
+    }
 }

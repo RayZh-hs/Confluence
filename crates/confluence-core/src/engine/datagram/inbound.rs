@@ -8,12 +8,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::constants::{FWD_HEADER, SETUP_TIMEOUT};
+use crate::constants::FWD_HEADER;
 use crate::crypto::cookie::CookieDecision;
 use crate::crypto::noise::{HopKey, Responder};
 use crate::engine::admission::{admit_endpoint, admit_transit};
 use crate::engine::context::{
-    CookieRetryKey, Either, NodePendingPermit, PendingPermit, ScopeCore, race2, with_deadline_val,
+    CookieRetryKey, Either, NodePendingPermit, PendingPermit, ScopeCore, race2, wait_shutdown,
+    wait_signal, with_deadline_val,
 };
 use crate::engine::datagram::port::{
     Binding, DatagramPort, DatagramSetupHandler, SetupReplies, hold_for_cookie_retry,
@@ -24,6 +25,7 @@ use crate::error::CoreError;
 use crate::packet::PacketBuf;
 use crate::protocol::fragment::FragmentReceipt;
 use crate::protocol::setup::{HopOkRewriteParams, HopSetupRewrite, compute_tail_aad};
+use crate::runtime::sync::WatchReceiver;
 use crate::seam::channel::AdmissionAttempt;
 use crate::trust::registry::{EndpointHandlerKind, ResolvedTransitHandler};
 use crate::types::{Cid, Plane, Role};
@@ -80,6 +82,10 @@ async fn handle_datagram_setup(
     node_pending_permit: Option<NodePendingPermit>,
 ) {
     let clock = Arc::clone(&scope.runtime.clock);
+    let mut shutdown_rx = scope.subscribe_shutdown();
+    if scope.is_shutting_down() {
+        return;
+    }
     let Ok(hdr) = ForwardHeader::parse(&wire) else {
         return;
     };
@@ -113,13 +119,19 @@ async fn handle_datagram_setup(
                 .metrics
                 .mac2_challenges_total
                 .fetch_add(1, Ordering::Relaxed);
-            let frame = SetupCookieFrame {
-                distance: 0,
-                target_cid: hdr.upstream,
-                challenge,
+            if !scope.is_shutting_down() {
+                let frame = SetupCookieFrame {
+                    distance: 0,
+                    target_cid: hdr.upstream,
+                    challenge,
+                }
+                .encode();
+                let _ = race2(
+                    wait_shutdown(&mut shutdown_rx),
+                    port.send_best_effort(PacketBuf::from_payload(&frame)),
+                )
+                .await;
             }
-            .encode();
-            port.send_best_effort(PacketBuf::from_payload(&frame)).await;
             // Dropping `receipt` removes active slot without adding to completed or sending ACK!
             return;
         }
@@ -157,12 +169,22 @@ async fn handle_datagram_setup(
         }
     };
 
+    if scope.is_shutting_down() {
+        return;
+    }
+
     // Spec §5.6 Rule 6 & §6.2 Step 3: Acknowledge FragmentReceipt strictly AFTER Responder::authenticate!
     if let Some(rcpt) = receipt {
         if let Some(ack) = rcpt.acknowledge(clock.now()) {
-            port.send_best_effort(PacketBuf::from_payload(&ack.encode()))
-                .await;
+            let _ = race2(
+                wait_shutdown(&mut shutdown_rx),
+                port.send_best_effort(PacketBuf::from_payload(&ack.encode())),
+            )
+            .await;
         }
+    }
+    if scope.is_shutting_down() {
+        return;
     }
 
     let hop_key = responder.hop_key().clone();
@@ -184,7 +206,16 @@ async fn handle_datagram_setup(
         {
             Ok(a) => a,
             Err(err) => {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
         };
@@ -197,12 +228,27 @@ async fn handle_datagram_setup(
                 hdr.upstream,
                 &hop_key,
                 &CoreError::WrongPlane,
+                &mut shutdown_rx,
             )
             .await;
             return;
         };
 
-        let setup_deadline = clock.now().saturating_add(SETUP_TIMEOUT);
+        if scope.is_shutting_down() {
+            send_dg_setup_err(
+                &scope,
+                &port,
+                Role::Transit,
+                hdr.upstream,
+                &hop_key,
+                &CoreError::Closed,
+                &mut shutdown_rx,
+            )
+            .await;
+            return;
+        }
+
+        let setup_deadline = clock.now().saturating_add(scope.setup_timeout);
 
         let Some(registry) = port.owner_registry() else {
             send_dg_setup_err(
@@ -212,6 +258,7 @@ async fn handle_datagram_setup(
                 hdr.upstream,
                 &hop_key,
                 &CoreError::Closed,
+                &mut shutdown_rx,
             )
             .await;
             return;
@@ -237,56 +284,157 @@ async fn handle_datagram_setup(
 
         let right = if let Some(reused) = cached_right {
             if let Err(err) = admitted.lease.remaining() {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
             reused.drain_rx();
             reused
         } else {
             if let Err(err) = admitted.lease.remaining() {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
+                return;
+            }
+            if scope.is_shutting_down() {
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &CoreError::Closed,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
 
-            // Open outbound DatagramLink racing lease.cancelled() and SETUP_TIMEOUT.
+            // Open outbound DatagramLink racing wait_shutdown, lease.cancelled(), and setup_deadline.
             let out_link = match with_deadline_val(
                 &*clock,
                 setup_deadline,
                 race2(
-                    admitted.lease.cancelled(),
-                    handler.open(&admitted.subtarget, admitted.lease.session_auth()),
+                    wait_shutdown(&mut shutdown_rx),
+                    race2(
+                        admitted.lease.cancelled(),
+                        handler.open(&admitted.subtarget, admitted.lease.session_auth()),
+                    ),
                 ),
             )
             .await
             {
-                Ok(Either::Right(Ok(link))) => link,
-                Ok(Either::Right(Err(err))) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                Ok(Either::Left(())) => {
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &CoreError::Closed,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
-                Ok(Either::Left(err)) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                Ok(Either::Right(Either::Right(Ok(link)))) => link,
+                Ok(Either::Right(Either::Right(Err(err)))) => {
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(Either::Right(Either::Left(err))) => {
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
                 Err(err) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
             };
 
+            if scope.is_shutting_down() {
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &CoreError::Closed,
+                    &mut shutdown_rx,
+                )
+                .await;
+                return;
+            }
             if let Err(err) = admitted.lease.remaining() {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
 
             let (out_port, _out_hold) = match registry.attach_outbound(out_link) {
                 Ok(v) => v,
                 Err(err) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -294,8 +442,16 @@ async fn handle_datagram_setup(
             match out_port.bind(Some(Arc::clone(&scope.metrics))) {
                 Ok(b) => b,
                 Err(err) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
             }
@@ -304,7 +460,16 @@ async fn handle_datagram_setup(
         let left = match port.bind(Some(Arc::clone(&scope.metrics))) {
             Ok(b) => b,
             Err(err) => {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
         };
@@ -312,12 +477,35 @@ async fn handle_datagram_setup(
         let physical = left.mtu().min(right.mtu());
         if physical < admitted.floor {
             let err = CoreError::MtuTooSmall(physical);
-            send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+            send_dg_setup_err(
+                &scope,
+                &port,
+                Role::Transit,
+                hdr.upstream,
+                &hop_key,
+                &err,
+                &mut shutdown_rx,
+            )
+            .await;
             return;
         }
 
         // Transit admission + CID binding succeeded -> permanently Admitted (Spec §6.2).
         attempt.mark_admitted();
+
+        if scope.is_shutting_down() {
+            send_dg_setup_err(
+                &scope,
+                &port,
+                Role::Transit,
+                hdr.upstream,
+                &hop_key,
+                &CoreError::Closed,
+                &mut shutdown_rx,
+            )
+            .await;
+            return;
+        }
 
         let fwd = HopSetupRewrite::rewrite_forward(
             hdr.max_mtu,
@@ -327,29 +515,91 @@ async fn handle_datagram_setup(
             seg.tail,
         );
         let mut replies = match race2(
-            admitted.lease.cancelled(),
-            SetupReplies::send(&right, &fwd, &*clock, setup_deadline),
+            wait_shutdown(&mut shutdown_rx),
+            race2(
+                admitted.lease.cancelled(),
+                SetupReplies::send(&right, &fwd, &*clock, setup_deadline),
+            ),
         )
         .await
         {
-            Either::Right(Ok(r)) => r,
-            Either::Right(Err(err)) | Either::Left(err) => {
-                send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err).await;
+            Either::Left(()) => {
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &CoreError::Closed,
+                    &mut shutdown_rx,
+                )
+                .await;
+                return;
+            }
+            Either::Right(Either::Right(Ok(r))) => r,
+            Either::Right(Either::Right(Err(err))) | Either::Right(Either::Left(err)) => {
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &err,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return;
             }
         };
 
         loop {
+            if scope.is_shutting_down() {
+                send_dg_setup_err(
+                    &scope,
+                    &port,
+                    Role::Transit,
+                    hdr.upstream,
+                    &hop_key,
+                    &CoreError::Closed,
+                    &mut shutdown_rx,
+                )
+                .await;
+                return;
+            }
             let pkt = match race2(
-                admitted.lease.cancelled(),
-                replies.next_reply(setup_deadline),
+                wait_shutdown(&mut shutdown_rx),
+                race2(
+                    admitted.lease.cancelled(),
+                    replies.next_reply(setup_deadline),
+                ),
             )
             .await
             {
-                Either::Right(Ok(p)) => p,
-                Either::Right(Err(err)) | Either::Left(err) => {
-                    send_dg_setup_err(&scope, &port, Role::Transit, hdr.upstream, &hop_key, &err)
-                        .await;
+                Either::Left(()) => {
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &CoreError::Closed,
+                        &mut shutdown_rx,
+                    )
+                    .await;
+                    return;
+                }
+                Either::Right(Either::Right(Ok(p))) => p,
+                Either::Right(Either::Right(Err(err))) | Either::Right(Either::Left(err)) => {
+                    send_dg_setup_err(
+                        &scope,
+                        &port,
+                        Role::Transit,
+                        hdr.upstream,
+                        &hop_key,
+                        &err,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -375,6 +625,7 @@ async fn handle_datagram_setup(
                                 hdr.upstream,
                                 &hop_key,
                                 &err,
+                                &mut shutdown_rx,
                             )
                             .await;
                             return;
@@ -390,6 +641,7 @@ async fn handle_datagram_setup(
                             hdr.upstream,
                             &hop_key,
                             &err,
+                            &mut shutdown_rx,
                         )
                         .await;
                         return;
@@ -417,6 +669,7 @@ async fn handle_datagram_setup(
                                 hdr.upstream,
                                 &hop_key,
                                 &err,
+                                &mut shutdown_rx,
                             )
                             .await;
                             return;
@@ -434,20 +687,35 @@ async fn handle_datagram_setup(
                                     hdr.upstream,
                                     &hop_key,
                                     &err,
+                                    &mut shutdown_rx,
                                 )
                                 .await;
                                 return;
                             }
                         };
 
-                    if let Err(err) = left
-                        .send_reliable_until(
+                    if scope.is_shutting_down() {
+                        scope.metrics.record_setup_failure(
+                            Plane::Datagram,
+                            Role::Transit,
+                            CoreError::Closed.failure_class(),
+                        );
+                        return;
+                    }
+                    let send_ok = match race2(
+                        wait_shutdown(&mut shutdown_rx),
+                        left.send_reliable_until(
                             PacketBuf::from_payload(&ok_wire),
                             &*clock,
                             setup_deadline,
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
+                        Either::Left(()) => Err(CoreError::Closed),
+                        Either::Right(res) => res,
+                    };
+                    if let Err(err) = send_ok {
                         scope.metrics.record_setup_failure(
                             Plane::Datagram,
                             Role::Transit,
@@ -492,9 +760,15 @@ async fn handle_datagram_setup(
                     if err_frame.target_cid != right.cid() {
                         continue;
                     }
-                    if let Ok(rewritten) = HopSetupRewrite::rewrite_err(&err_frame, hdr.upstream) {
-                        left.send_best_effort(PacketBuf::from_payload(&rewritten))
+                    if !scope.is_shutting_down() {
+                        if let Ok(rewritten) = HopSetupRewrite::rewrite_err(&err_frame, hdr.upstream)
+                        {
+                            let _ = race2(
+                                wait_shutdown(&mut shutdown_rx),
+                                left.send_best_effort(PacketBuf::from_payload(&rewritten)),
+                            )
                             .await;
+                        }
                     }
                     return;
                 }
@@ -505,39 +779,63 @@ async fn handle_datagram_setup(
                     if cookie_frame.target_cid != right.cid() {
                         continue;
                     }
-                    // Spec §6.2 Step 4, DG-10 & R2-DG-04: retain Arc<DatagramPort> for 3 s AND
-                    // cache the exact outbound `Binding` keyed by `(ingress_link_id, upstream_cid,
-                    // peer, plane, pub_id, target)` so concurrent retries keep distinct outbound
-                    // links AND preserve `right.cid()` for downstream multi-hop correlation!
+                    // Subscribe shutdown receivers BEFORE checking `is_shutting_down()` so no
+                    // concurrent `begin_shutdown()` can race past `record_cookie_retry` /
+                    // `hold_for_cookie_retry`.
+                    let hold_shutdown_rx = scope.subscribe_shutdown();
+                    let mut expiry_shutdown_rx = scope.subscribe_shutdown();
+                    if scope.is_shutting_down() {
+                        return;
+                    }
+
+                    // Spec §6.2 Step 4, DG-10 & R2-DG-04: retain Arc<DatagramPort> for the
+                    // scope's configured `setup_timeout` (default 3 s) AND cache the exact
+                    // outbound `Binding` keyed by `(ingress_link_id, upstream_cid, peer, plane,
+                    // pub_id, target)` so concurrent retries keep distinct outbound links AND
+                    // preserve `right.cid()` for downstream multi-hop correlation!
                     let now = clock.now();
-                    let expires_at = now.saturating_add(SETUP_TIMEOUT);
+                    let expires_at = now.saturating_add(scope.setup_timeout);
                     drop(replies);
                     let out_port = right.port_arc();
-                    hold_for_cookie_retry(
-                        out_port,
-                        Arc::clone(&clock),
-                        &*scope.runtime.spawner,
-                    );
                     right.drain_rx();
-                    let seq = scope.record_cookie_retry(
+                    let Some(seq) = scope.record_cookie_retry(
                         cookie_retry_key.clone(),
                         Box::new(right),
                         now,
                         expires_at,
+                    ) else {
+                        // `begin_shutdown()` raced concurrently; `right` was dropped outside lock.
+                        return;
+                    };
+                    hold_for_cookie_retry(
+                        out_port,
+                        expires_at,
+                        hold_shutdown_rx,
+                        Arc::clone(&clock),
+                        &*scope.runtime.spawner,
                     );
                     let weak_scope = Arc::downgrade(&scope);
                     let clk = Arc::clone(&clock);
                     scope.runtime.spawner.spawn(Box::pin(async move {
-                        clk.sleep_until(expires_at).await;
+                        let _ = race2(
+                            wait_signal(&mut expiry_shutdown_rx),
+                            clk.sleep_until(expires_at),
+                        )
+                        .await;
                         if let Some(sc) = weak_scope.upgrade() {
                             sc.expire_cookie_retry(&cookie_retry_key, seq, clk.now());
                         }
                     }));
-                    if let Ok(rewritten) =
-                        HopSetupRewrite::rewrite_cookie(&cookie_frame, hdr.upstream)
-                    {
-                        left.send_best_effort(PacketBuf::from_payload(&rewritten))
+                    if !scope.is_shutting_down() {
+                        if let Ok(rewritten) =
+                            HopSetupRewrite::rewrite_cookie(&cookie_frame, hdr.upstream)
+                        {
+                            let _ = race2(
+                                wait_shutdown(&mut shutdown_rx),
+                                left.send_best_effort(PacketBuf::from_payload(&rewritten)),
+                            )
                             .await;
+                        }
                     }
                     return;
                 }
@@ -569,6 +867,7 @@ async fn handle_datagram_setup(
                     hdr.upstream,
                     &hop_key,
                     &err,
+                    &mut shutdown_rx,
                 )
                 .await;
                 return;
@@ -583,6 +882,7 @@ async fn handle_datagram_setup(
                 hdr.upstream,
                 &hop_key,
                 &CoreError::WrongPlane,
+                &mut shutdown_rx,
             )
             .await;
             return;
@@ -598,6 +898,7 @@ async fn handle_datagram_setup(
                     hdr.upstream,
                     &hop_key,
                     &err,
+                    &mut shutdown_rx,
                 )
                 .await;
                 return;
@@ -636,10 +937,17 @@ async fn send_dg_setup_err(
     target_cid: Cid,
     hop_key: &HopKey,
     err: &CoreError,
+    shutdown_rx: &mut WatchReceiver<bool>,
 ) {
     scope
         .metrics
         .record_setup_failure(Plane::Datagram, role, err.failure_class());
+    if *err == CoreError::Closed && scope.is_shutting_down() {
+        return;
+    }
+    if scope.is_shutting_down() {
+        return;
+    }
     let (code, arg) = encode_wire_error(err);
     let frame = SetupErrFrame {
         distance: 0,
@@ -647,5 +955,9 @@ async fn send_dg_setup_err(
         body: hop_key.seal_setup_error(code, arg),
     }
     .encode();
-    port.send_best_effort(PacketBuf::from_payload(&frame)).await;
+    let _ = race2(
+        wait_shutdown(shutdown_rx),
+        port.send_best_effort(PacketBuf::from_payload(&frame)),
+    )
+    .await;
 }

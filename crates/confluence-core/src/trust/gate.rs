@@ -282,7 +282,7 @@ mod tests {
     use crate::runtime::{BoxFuture, TaskSpawner};
     use crate::runtime::sync::Watch;
     use crate::testing::{TestSpawner, VirtualClock};
-    use crate::types::{Plane, TargetRef};
+    use crate::types::{Plane, PublicationId, SessionId, TargetRef};
 
     struct SlowAuth {
         clock: Arc<dyn Clock>,
@@ -336,15 +336,17 @@ mod tests {
         let g2 = Arc::clone(&gate);
         let (tx, rx) = Watch::new(None::<Result<Duration, CoreError>>);
         spawner.spawn(Box::pin(async move {
-            let req = AuthRequest {
+            let req = AuthRequest::new(
                 peer,
-                target: TargetRef::Endpoint {
+                TargetRef::Endpoint {
                     name: "ep",
                     plane: Plane::Datagram,
                 },
-                credential: &[],
-                is_renewal: false,
-            };
+                &[],
+                false,
+                SessionId::next(),
+                PublicationId::next(),
+            );
             tx.send(Some(g2.authorize(req).await.map(|l| l.ttl)));
         }));
         spawner.drive_until_idle();
@@ -356,15 +358,17 @@ mod tests {
         // Local hard veto rejects immediately before invoking Authorizer.
         registry.veto_peer(peer);
         assert!(matches!(gate.acquire_pending(peer), Err(CoreError::Revoked)));
-        let req = AuthRequest {
+        let req = AuthRequest::new(
             peer,
-            target: TargetRef::Endpoint {
+            TargetRef::Endpoint {
                 name: "ep",
                 plane: Plane::Datagram,
             },
-            credential: &[],
-            is_renewal: false,
-        };
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        );
         assert_eq!(
             spawner.try_block_on(gate.authorize(req)).map(|r| r.map(|l| l.ttl)),
             Some(Err(CoreError::Revoked))

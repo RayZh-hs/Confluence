@@ -23,13 +23,11 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::constants::{
-    CLOSE_SEND_TIMEOUT, DATAGRAM_MAILBOX_CAP, FWD_HEADER, MAX_SEGMENT, SETUP_TIMEOUT,
-};
+use crate::constants::{CLOSE_SEND_TIMEOUT, DATAGRAM_MAILBOX_CAP, FWD_HEADER, MAX_SEGMENT};
 use crate::crypto::cookie::CookieDecision;
 use crate::engine::context::{
     Either, NodePendingGate, NodePendingPermit, PendingPermit, ScopeCore, ScopeResolver, race2,
-    sleep_optional, with_deadline,
+    sleep_optional, wait_signal, with_deadline,
 };
 use crate::error::CoreError;
 use crate::packet::PacketBuf;
@@ -38,10 +36,11 @@ use crate::protocol::fragment::{
     PreparedFlight,
 };
 use crate::protocol::slab::{SlabHistory, SlabTable};
-use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch};
+use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch, WatchReceiver};
 use crate::runtime::{Clock, MonotonicTime, TaskSpawner};
 use crate::seam::channel::{
-    AdmissionAttempt, AdmissionTracker, DatagramIngress, DatagramLink, DatagramLinkExt, MtuWatch,
+    AdmissionAttempt, AdmissionTracker, DatagramIngress, DatagramLink, DatagramLinkExt,
+    IngressDetacher, MtuWatch, TrySendError,
 };
 use crate::stats::{NodeMetrics, ScopeMetrics, should_warn_pow2};
 use crate::types::{Cid, LinkId, Plane, ScopeKid};
@@ -62,8 +61,84 @@ fn write_unpoisoned<T>(rw: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type SpawnPump = (Arc<dyn TaskSpawner>, Arc<DatagramPort>);
+/// RAII guard moved into `DatagramPort::run_pump` ensuring `pump_alive` transitions to `false`
+/// (`Ordering::Release`) only after the pump exits `recv()`, completes teardown, and drops its
+/// `Arc<DatagramPort>` (or if an executor drops the unpolled task before its first poll).
+struct PumpAliveGuard(Arc<AtomicBool>);
+
+impl PumpAliveGuard {
+    fn new() -> (Arc<AtomicBool>, Self) {
+        let alive = Arc::new(AtomicBool::new(true));
+        let guard = Self(Arc::clone(&alive));
+        (alive, guard)
+    }
+}
+
+impl Drop for PumpAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+type SpawnPump = (Arc<dyn TaskSpawner>, Arc<DatagramPort>, PumpAliveGuard);
 type OutboundAttachment = (Arc<DatagramPort>, OutboundPortHold);
+
+/// Target owner for inbound detachment on a [`DatagramPort`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachTarget {
+    NodeWide,
+    Scope(ScopeKid),
+}
+
+struct PortIngressDetacher {
+    port: Weak<DatagramPort>,
+    target: DetachTarget,
+    expected_gen: u64,
+}
+
+impl IngressDetacher for PortIngressDetacher {
+    fn detach(&self) {
+        if let Some(port) = self.port.upgrade() {
+            let _ = port.detach_inbound(self.target, Some(self.expected_gen));
+        }
+    }
+}
+
+#[cfg(test)]
+struct NoopIngressDetacher;
+
+#[cfg(test)]
+impl IngressDetacher for NoopIngressDetacher {
+    fn detach(&self) {}
+}
+
+#[derive(Default)]
+struct DeferredDrops {
+    permits: Vec<PortPermit>,
+    scopes: Vec<Arc<ScopeCore>>,
+}
+
+#[derive(Default)]
+struct DeferredDetach {
+    permits: Vec<PortPermit>,
+    scopes: Vec<Arc<ScopeCore>>,
+    to_wake: Vec<Arc<DatagramPort>>,
+}
+
+impl DeferredDetach {
+    fn finish(self) {
+        let Self {
+            permits,
+            scopes,
+            to_wake,
+        } = self;
+        drop(permits);
+        drop(scopes);
+        for port in to_wake {
+            port.wake_pump();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Acyclic Setup Handoff Trait (implemented by `datagram::inbound`)
@@ -175,8 +250,9 @@ struct MailboxEntry {
 }
 
 struct PortState {
-    node_wide: bool,
-    scopes: HashMap<ScopeKid, Arc<ScopeCore>>,
+    node_wide_gen: Option<u64>,
+    scopes: HashMap<ScopeKid, (Arc<ScopeCore>, u64)>,
+    next_attach_gen: u64,
     resolver: Arc<dyn ScopeResolver>,
     setup_handler: Arc<dyn DatagramSetupHandler>,
     owner: Weak<PortRegistry>,
@@ -188,7 +264,35 @@ struct PortState {
 
 impl PortState {
     fn has_inbound_ownership(&self) -> bool {
-        self.node_wide || !self.scopes.is_empty()
+        self.node_wide_gen.is_some() || !self.scopes.is_empty()
+    }
+
+    fn alloc_attach_gen(&mut self) -> u64 {
+        let g = self.next_attach_gen;
+        let next = g.wrapping_add(1);
+        self.next_attach_gen = if next == 0 { 1 } else { next };
+        g
+    }
+
+    fn matches_detach_target(&self, target: DetachTarget, expected_gen: Option<u64>) -> bool {
+        match (target, expected_gen) {
+            (DetachTarget::NodeWide, None) => self.node_wide_gen.is_some(),
+            (DetachTarget::NodeWide, Some(g)) => self.node_wide_gen == Some(g),
+            (DetachTarget::Scope(kid), None) => self.scopes.contains_key(&kid),
+            (DetachTarget::Scope(kid), Some(g)) => {
+                self.scopes.get(&kid).is_some_and(|(_, cur)| *cur == g)
+            }
+        }
+    }
+
+    fn remove_detach_target(&mut self, target: DetachTarget) -> Option<Arc<ScopeCore>> {
+        match target {
+            DetachTarget::NodeWide => {
+                self.node_wide_gen = None;
+                None
+            }
+            DetachTarget::Scope(kid) => self.scopes.remove(&kid).map(|(sc, _)| sc),
+        }
     }
 }
 
@@ -205,6 +309,9 @@ pub(crate) struct DatagramPort {
     /// Lock-free SeqCst mirror of `state.has_inbound_ownership()`, paired with `outbound_refs`.
     has_inbound: AtomicBool,
     outbound_refs: AtomicUsize,
+    /// Single-pump liveness flag cleared (`Ordering::Release`) by `PumpAliveGuard` strictly after
+    /// `run_pump()` completes teardown and drops `Arc<DatagramPort>`.
+    pump_alive: Arc<AtomicBool>,
     /// Monotonic wakeup generation counter (pump never writes back -> zero lost wakeups).
     stop_tx: Watch<u64>,
     state: Mutex<PortState>,
@@ -246,9 +353,127 @@ impl DatagramPort {
         self.link.source_tag()
     }
 
-    /// Creates a [`DatagramIngress`] lifecycle handle observing this port's admission and closure.
-    pub fn ingress(&self) -> DatagramIngress {
-        DatagramIngress::new(Arc::clone(&self.admission), self.closed_tx.subscribe())
+    /// Creates a generation-scoped [`DatagramIngress`] lifecycle handle for `target`.
+    pub fn ingress_for(
+        self: &Arc<Self>,
+        target: DetachTarget,
+        expected_gen: u64,
+    ) -> DatagramIngress {
+        let detacher = Arc::new(PortIngressDetacher {
+            port: Arc::downgrade(self),
+            target,
+            expected_gen,
+        });
+        DatagramIngress::new(
+            Arc::clone(&self.admission),
+            self.closed_tx.subscribe(),
+            detacher,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn ingress_readonly(&self) -> DatagramIngress {
+        DatagramIngress::new(
+            Arc::clone(&self.admission),
+            self.closed_tx.subscribe(),
+            Arc::new(NoopIngressDetacher),
+        )
+    }
+
+    /// Detaches inbound ownership matching `(target, expected_gen)` on this port, retrying cleanly
+    /// across concurrent `adopt_from` owner-registry handoffs.
+    ///
+    /// Returns `false` without mutating `st.close_reason` if the port is already closing or if
+    /// `target` / `expected_gen` no longer matches.
+    pub(crate) fn detach_inbound(
+        self: &Arc<Self>,
+        target: DetachTarget,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let mut dropped_permit: Option<PortPermit> = None;
+        let mut dropped_scope: Option<Arc<ScopeCore>> = None;
+        let mut should_wake = false;
+
+        let detached = loop {
+            let owner_opt = {
+                let st = lock_unpoisoned(&self.state);
+                if st.closing || !st.matches_detach_target(target, expected_gen) {
+                    break false;
+                }
+                st.owner.upgrade()
+            };
+
+            let Some(reg) = owner_opt else {
+                let mut st = lock_unpoisoned(&self.state);
+                if st.closing || !st.matches_detach_target(target, expected_gen) {
+                    break false;
+                }
+                dropped_scope = st.remove_detach_target(target);
+                let has_inbound_now = st.has_inbound_ownership();
+                self.has_inbound.store(has_inbound_now, Ordering::SeqCst);
+                if !has_inbound_now && self.outbound_refs.load(Ordering::SeqCst) == 0 {
+                    let _ = lock_unpoisoned(&self.slab).drain_to_history(self.clock.now());
+                    st.closing = true;
+                    if st.close_reason.is_none() {
+                        st.close_reason = Some(CoreError::Closed);
+                    }
+                    dropped_permit = st.port_permit.take();
+                    should_wake = true;
+                }
+                break true;
+            };
+
+            // Strict lock order: Level 2 (`reg.inner`) -> Level 3 (`self.state`) -> Level 4 (`self.slab`).
+            let mut reg_inner = lock_unpoisoned(&reg.inner);
+            let mut st = lock_unpoisoned(&self.state);
+            if st.closing {
+                break false;
+            }
+            let still_owned = st
+                .owner
+                .upgrade()
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &reg));
+            if !still_owned {
+                drop(st);
+                drop(reg_inner);
+                continue;
+            }
+            if !st.matches_detach_target(target, expected_gen) {
+                break false;
+            }
+            dropped_scope = st.remove_detach_target(target);
+            let has_inbound_now = st.has_inbound_ownership();
+            self.has_inbound.store(has_inbound_now, Ordering::SeqCst);
+
+            if !has_inbound_now && self.outbound_refs.load(Ordering::SeqCst) == 0 {
+                let now = self.clock.now();
+                let history = lock_unpoisoned(&self.slab).drain_to_history(now);
+                if reg_inner
+                    .ports
+                    .get(&self.link_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, self))
+                {
+                    reg_inner.ports.remove(&self.link_id);
+                    reg_inner.retired_slabs.insert(self.link_id, history, now);
+                }
+                reg_inner.record_draining_pump(self.link_id, Arc::clone(&self.pump_alive));
+                st.closing = true;
+                if st.close_reason.is_none() {
+                    st.close_reason = Some(CoreError::Closed);
+                }
+                st.owner = Weak::new();
+                dropped_permit = st.port_permit.take();
+                should_wake = true;
+            }
+            break true;
+        };
+
+        drop(dropped_permit);
+        drop(dropped_scope);
+        if should_wake {
+            self.wake_pump();
+        }
+        detached
     }
 
     /// Returns the currently owning [`PortRegistry`], if still alive.
@@ -332,10 +557,10 @@ impl DatagramPort {
             if st.closing {
                 return None;
             }
-            if st.node_wide {
+            if st.node_wide_gen.is_some() {
                 Ok(Arc::clone(&st.resolver))
             } else {
-                Err(st.scopes.get(&kid).cloned())
+                Err(st.scopes.get(&kid).map(|(sc, _)| Arc::clone(sc)))
             }
         };
         match lookup {
@@ -355,7 +580,7 @@ impl DatagramPort {
     }
 
     /// Background receive pump driving O(1) CID dispatch, fragment reassembly, and setup handoff.
-    async fn run_pump(self: Arc<Self>) {
+    async fn run_pump(self: Arc<Self>, pump_guard: PumpAliveGuard) {
         let mut stop_rx = self.stop_tx.subscribe();
         let close_reason = loop {
             let _ = stop_rx.borrow_and_mark_seen();
@@ -376,12 +601,14 @@ impl DatagramPort {
             self.dispatch_inbound_packet(pkt);
         };
 
-        // Synchronized teardown (DG-04, DG-07, DG-16):
+        // Synchronized teardown (DG-04, DG-07, DG-16, PR-0004):
         // 1. Mark `closing = true` and record `close_reason` BEFORE closing circuit mailboxes so
         //    every `Binding::recv()` immediately sees the real carrier error.
         // 2. Synchronize registry removal with any concurrent `adopt_from` owner transfer.
-        // 3. Extract `SlabHistory` into the owning registry's quarantine cache.
-        // 4. Drop `PortPermit` and scope references outside locks BEFORE waking `DatagramIngress::closed()`.
+        // 3. Extract `SlabHistory` into the owning registry's quarantine cache and track `pump_alive`.
+        // 4. Drop `PortPermit` and scope references strictly outside locks.
+        // 5. Capture `final_reason` & `closed_tx` clone -> `drop(stop_rx); drop(self)` ->
+        //    `drop(pump_guard)` (`Ordering::Release`) -> `closed_tx.send(Some(final_reason))`.
         let mut dropped_permit: Option<PortPermit> = None;
         let mut dropped_scopes: Vec<Arc<ScopeCore>> = Vec::new();
         loop {
@@ -398,8 +625,8 @@ impl DatagramPort {
                 // Strict lock order: Level 3 (`self.state`) -> Level 4 (`self.slab`).
                 let mut st = lock_unpoisoned(&self.state);
                 let _ = lock_unpoisoned(&self.slab).drain_to_history(self.clock.now());
-                st.node_wide = false;
-                dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                st.node_wide_gen = None;
+                dropped_scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                 self.has_inbound.store(false, Ordering::SeqCst);
                 if dropped_permit.is_none() {
                     dropped_permit = st.port_permit.take();
@@ -428,9 +655,10 @@ impl DatagramPort {
                 reg_inner.ports.remove(&self.link_id);
                 reg_inner.retired_slabs.insert(self.link_id, history, now);
             }
+            reg_inner.record_draining_pump(self.link_id, Arc::clone(&self.pump_alive));
             st.owner = Weak::new();
-            st.node_wide = false;
-            dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+            st.node_wide_gen = None;
+            dropped_scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
             self.has_inbound.store(false, Ordering::SeqCst);
             if dropped_permit.is_none() {
                 dropped_permit = st.port_permit.take();
@@ -441,7 +669,11 @@ impl DatagramPort {
         drop(dropped_permit);
         drop(dropped_scopes);
         let final_reason = self.terminal_err();
-        self.closed_tx.send(Some(final_reason));
+        let closed_tx = self.closed_tx.clone();
+        drop(stop_rx);
+        drop(self);
+        drop(pump_guard);
+        closed_tx.send(Some(final_reason));
     }
 
     /// Atomically removes this port from its owner registry iff still idle
@@ -503,6 +735,7 @@ impl DatagramPort {
                 reg_inner.ports.remove(&self.link_id);
                 reg_inner.retired_slabs.insert(self.link_id, history, now);
             }
+            reg_inner.record_draining_pump(self.link_id, Arc::clone(&self.pump_alive));
             st.closing = true;
             if st.close_reason.is_none() {
                 st.close_reason = Some(CoreError::Closed);
@@ -725,14 +958,14 @@ impl Binding {
     }
 
     pub fn send_now(&self, packet: PacketBuf) -> Result<(), CoreError> {
-        self.port.link.try_send(packet)
+        self.port.link.try_send(packet).map_err(CoreError::from)
     }
 
     /// Waits for link send readiness and retries transient [`CoreError::WouldBlock`] until
     /// accepted, a fatal error occurs, or `deadline` expires (DG-09).
     pub async fn send_reliable_until(
         &self,
-        packet: PacketBuf,
+        mut packet: PacketBuf,
         clock: &dyn Clock,
         deadline: MonotonicTime,
     ) -> Result<(), CoreError> {
@@ -740,9 +973,13 @@ impl Binding {
             let mut consecutive_would_block = 0u32;
             loop {
                 self.port.link.send_ready().await?;
-                match self.port.link.try_send(packet.clone()) {
+                match self.port.link.try_send(packet) {
                     Ok(()) => return Ok(()),
-                    Err(CoreError::WouldBlock) => {
+                    Err(TrySendError {
+                        error: CoreError::WouldBlock,
+                        packet: returned,
+                    }) => {
+                        packet = returned;
                         consecutive_would_block = consecutive_would_block.saturating_add(1);
                         if consecutive_would_block < 4 {
                             yield_once().await;
@@ -750,7 +987,7 @@ impl Binding {
                             clock.sleep(Duration::from_millis(10)).await;
                         }
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(err.error),
                 }
             }
         })
@@ -787,10 +1024,14 @@ async fn yield_once() {
 // hold_for_cookie_retry (Spec §6.2 Datagram Step 4)
 // ---------------------------------------------------------------------------
 
-/// Retains an outbound [`DatagramPort`] alive for `SETUP_TIMEOUT` (`3 s`) after forwarding
-/// a `SETUP_COOKIE` upstream so the link's `source_tag` remains stable across Origin's retry.
+/// Retains an outbound [`DatagramPort`] alive until `expires_at` (matching the scope's
+/// configured `setup_timeout`, default `3 s`) after forwarding a `SETUP_COOKIE` upstream so
+/// the link's `source_tag` remains stable across Origin's retry, releasing immediately on scope
+/// shutdown OR `ScopeInstance` drop via [`wait_signal`].
 pub(crate) fn hold_for_cookie_retry(
     port: Arc<DatagramPort>,
+    expires_at: MonotonicTime,
+    mut shutdown_rx: WatchReceiver<bool>,
     clock: Arc<dyn Clock>,
     spawner: &dyn TaskSpawner,
 ) {
@@ -798,7 +1039,7 @@ pub(crate) fn hold_for_cookie_retry(
         return;
     };
     spawner.spawn(Box::pin(async move {
-        clock.sleep(SETUP_TIMEOUT).await;
+        let _ = race2(wait_signal(&mut shutdown_rx), clock.sleep_until(expires_at)).await;
         drop(hold);
     }));
 }
@@ -1073,19 +1314,71 @@ fn pick_newer_history(a: Option<SlabHistory>, b: Option<SlabHistory>) -> Option<
 // PortRegistry & PortSlot (Deduplication & Atomic Node Adoption, Spec §8.2)
 // ---------------------------------------------------------------------------
 
+const DRAINING_PRUNE_MIN: usize = 64;
+
 struct RegistryInner {
     ports: HashMap<LinkId, Arc<DatagramPort>>,
     retired_slabs: RetiredSlabCache,
     /// Weak references to ports still owned/kept alive by a prior Node across unmount or Node
     /// drop (R2-DG-02), ensuring one logical `LinkId` never runs two concurrent receive pumps.
     observed_live_ports: HashMap<LinkId, Weak<DatagramPort>>,
+    /// Single-pump guard tracking retired/closing ports whose woken `run_pump` tasks have not yet
+    /// finished exiting and dropping `Arc<dyn DatagramLink>` (PR-0004).
+    draining_pumps: HashMap<LinkId, Arc<AtomicBool>>,
+    draining_prune_at: usize,
     adopted_by: Option<Weak<PortRegistry>>,
     ingress_closed: bool,
 }
 
 impl RegistryInner {
-    /// Prunes any `closing` ports still sitting in `self.ports`, preserving their `SlabHistory`
-    /// and returning any `PortPermit`s so the caller can drop them immediately.
+    fn is_pump_draining(&mut self, link_id: LinkId) -> bool {
+        let Some(alive) = self.draining_pumps.get(&link_id) else {
+            return false;
+        };
+        if alive.load(Ordering::Acquire) {
+            true
+        } else {
+            self.draining_pumps.remove(&link_id);
+            false
+        }
+    }
+
+    fn record_draining_pump(&mut self, link_id: LinkId, pump_alive: Arc<AtomicBool>) {
+        if !pump_alive.load(Ordering::Acquire) {
+            if self
+                .draining_pumps
+                .get(&link_id)
+                .is_some_and(|existing| !existing.load(Ordering::Acquire))
+            {
+                self.draining_pumps.remove(&link_id);
+            }
+            return;
+        }
+        if self.draining_pumps.len() >= self.draining_prune_at {
+            self.draining_pumps
+                .retain(|_, alive| alive.load(Ordering::Acquire));
+            self.draining_prune_at = self
+                .draining_pumps
+                .len()
+                .saturating_mul(2)
+                .max(DRAINING_PRUNE_MIN);
+        }
+        self.draining_pumps.insert(link_id, pump_alive);
+    }
+
+    fn prune_dead_draining_pumps(&mut self) {
+        self.draining_pumps
+            .retain(|_, alive| alive.load(Ordering::Acquire));
+        self.draining_prune_at = self
+            .draining_pumps
+            .len()
+            .saturating_mul(2)
+            .max(DRAINING_PRUNE_MIN);
+    }
+
+    /// Prunes any `closing` ports still sitting in `self.ports`, preserving their `SlabHistory`,
+    /// recording their `pump_alive` flag in `draining_pumps`, and returning any `PortPermit`s so
+    /// the caller can drop them immediately outside locks.
     fn prune_closing_ports(
         &mut self,
         now: MonotonicTime,
@@ -1103,18 +1396,20 @@ impl RegistryInner {
                 let hist = lock_unpoisoned(&port.slab).drain_to_history(now);
                 self.retired_slabs.insert(id, hist, now);
                 st.owner = Weak::new();
-                st.node_wide = false;
-                dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                st.node_wide_gen = None;
+                dropped_scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                 port.has_inbound.store(false, Ordering::SeqCst);
                 if let Some(p) = st.port_permit.take() {
                     dropped_permits.push(p);
                 }
+                drop(st);
+                self.record_draining_pump(id, Arc::clone(&port.pump_alive));
             }
         }
     }
 
     /// Checks whether a port recorded across unmount is still live (`!closing`), lazily pruning
-    /// dead or already-closing entries (Lock Level 2 -> Level 3).
+    /// dead or already-closing entries (recording closing pumps in `draining_pumps`, Lock 2 -> 3).
     fn find_observed_live_port(&mut self, link_id: LinkId) -> Option<Arc<DatagramPort>> {
         let weak = self.observed_live_ports.get(&link_id)?;
         let Some(port) = weak.upgrade() else {
@@ -1123,6 +1418,7 @@ impl RegistryInner {
         };
         if lock_unpoisoned(&port.state).closing {
             self.observed_live_ports.remove(&link_id);
+            self.record_draining_pump(link_id, Arc::clone(&port.pump_alive));
             return None;
         }
         Some(port)
@@ -1137,11 +1433,18 @@ impl RegistryInner {
 pub(crate) struct DropHandoffSnapshot {
     live_ports: Vec<(LinkId, Weak<DatagramPort>)>,
     retired_slabs: Vec<(LinkId, SlabHistory)>,
+    draining_pumps: Vec<(LinkId, Arc<AtomicBool>)>,
+}
+
+struct UnmountHandoffSnapshot {
+    live_ports: Vec<(LinkId, Weak<DatagramPort>)>,
+    draining_pumps: Vec<(LinkId, Arc<AtomicBool>)>,
 }
 
 enum PriorLookup {
     None(Option<(Arc<PortRegistry>, SlabHistory)>),
     LivePort(Arc<DatagramPort>, Option<(Arc<PortRegistry>, SlabHistory)>),
+    DrainingPump(Option<(Arc<PortRegistry>, SlabHistory)>),
 }
 
 /// Registry deduplicating active [`DatagramPort`]s by [`LinkId`] (Lock Level 2).
@@ -1176,6 +1479,8 @@ impl PortRegistry {
                 ports: HashMap::new(),
                 retired_slabs: RetiredSlabCache::new(cap),
                 observed_live_ports: HashMap::new(),
+                draining_pumps: HashMap::new(),
+                draining_prune_at: DRAINING_PRUNE_MIN,
                 adopted_by: None,
                 ingress_closed: false,
             }),
@@ -1242,28 +1547,43 @@ impl PortRegistry {
         }
     }
 
+    fn merge_draining_pumps(&self, pumps: Vec<(LinkId, Arc<AtomicBool>)>) {
+        if pumps.is_empty() {
+            return;
+        }
+        let mut reg = lock_unpoisoned(&self.inner);
+        for (link_id, pump_alive) in pumps {
+            if pump_alive.load(Ordering::Acquire) && !reg.ports.contains_key(&link_id) {
+                reg.record_draining_pump(link_id, pump_alive);
+            }
+        }
+    }
+
     /// Inspects prior hosting registries ONE AT A TIME (never nesting Level 2 locks) to detect
-    /// a still-live port for `link_id` or inherit its unexpired retired `SlabHistory` (R2-DG-02).
+    /// a still-live port or live draining pump for `link_id`, or inherit its unexpired retired
+    /// `SlabHistory` (R2-DG-02, PR-0004).
     fn check_prior_registries(self: &Arc<Self>, link_id: LinkId, now: MonotonicTime) -> PriorLookup {
         let mut inherited: Option<(Arc<PortRegistry>, SlabHistory)> = None;
         for prior in self.live_prior_registries() {
             let mut dropped_permits = Vec::new();
             let mut dropped_scopes = Vec::new();
-            let live_port = {
+            let (live_port, draining) = {
                 let mut preg = lock_unpoisoned(&prior.inner);
-                if let Some(existing) = preg.ports.get(&link_id).cloned() {
+                let live_port = if let Some(existing) = preg.ports.get(&link_id).cloned() {
                     let mut st = lock_unpoisoned(&existing.state);
                     if st.closing {
                         let hist = lock_unpoisoned(&existing.slab).drain_to_history(now);
                         preg.ports.remove(&link_id);
                         preg.retired_slabs.insert(link_id, hist, now);
                         st.owner = Weak::new();
-                        st.node_wide = false;
-                        dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                        st.node_wide_gen = None;
+                        dropped_scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                         existing.has_inbound.store(false, Ordering::SeqCst);
                         if let Some(p) = st.port_permit.take() {
                             dropped_permits.push(p);
                         }
+                        drop(st);
+                        preg.record_draining_pump(link_id, Arc::clone(&existing.pump_alive));
                         None
                     } else {
                         drop(st);
@@ -1271,13 +1591,18 @@ impl PortRegistry {
                     }
                 } else {
                     None
-                }
+                };
+                let draining = live_port.is_none() && preg.is_pump_draining(link_id);
+                (live_port, draining)
             };
             drop(dropped_permits);
             drop(dropped_scopes);
 
             if let Some(port) = live_port {
                 return PriorLookup::LivePort(port, inherited);
+            }
+            if draining {
+                return PriorLookup::DrainingPump(inherited);
             }
 
             if inherited.is_none() {
@@ -1304,6 +1629,82 @@ impl PortRegistry {
         }
     }
 
+    /// Detaches inbound ownership matching `(target, expected_gen)` on `link_id`, deferring
+    /// permit/scope drops and pump wakeups into `deferred` so callers (such as `PortSlot`) can
+    /// release outer locks strictly before dropping or waking.
+    fn detach_inbound_prepared(
+        &self,
+        link_id: LinkId,
+        target: DetachTarget,
+        expected_gen: Option<u64>,
+        deferred: &mut DeferredDetach,
+    ) -> bool {
+        if let Some(target_reg) = {
+            let reg = lock_unpoisoned(&self.inner);
+            reg.adopted_by.as_ref().and_then(Weak::upgrade)
+        } {
+            return target_reg.detach_inbound_prepared(link_id, target, expected_gen, deferred);
+        }
+
+        let (detached, redirect) = {
+            let mut reg = lock_unpoisoned(&self.inner);
+            if let Some(target_reg) = reg.adopted_by.as_ref().and_then(Weak::upgrade) {
+                (false, Some(target_reg))
+            } else if let Some(port) = reg.ports.get(&link_id).cloned() {
+                let mut st = lock_unpoisoned(&port.state);
+                if st.closing || !st.matches_detach_target(target, expected_gen) {
+                    (false, None)
+                } else {
+                    if let Some(removed_scope) = st.remove_detach_target(target) {
+                        deferred.scopes.push(removed_scope);
+                    }
+                    let has_inbound_now = st.has_inbound_ownership();
+                    port.has_inbound.store(has_inbound_now, Ordering::SeqCst);
+
+                    if !has_inbound_now && port.outbound_refs.load(Ordering::SeqCst) == 0 {
+                        let now = self.clock.now();
+                        let history = lock_unpoisoned(&port.slab).drain_to_history(now);
+                        reg.ports.remove(&link_id);
+                        reg.retired_slabs.insert(link_id, history, now);
+                        reg.record_draining_pump(link_id, Arc::clone(&port.pump_alive));
+                        st.closing = true;
+                        if st.close_reason.is_none() {
+                            st.close_reason = Some(CoreError::Closed);
+                        }
+                        st.owner = Weak::new();
+                        if let Some(p) = st.port_permit.take() {
+                            deferred.permits.push(p);
+                        }
+                        drop(st);
+                        deferred.to_wake.push(port);
+                    }
+                    (true, None)
+                }
+            } else {
+                (false, None)
+            }
+        };
+
+        if let Some(target_reg) = redirect {
+            return target_reg.detach_inbound_prepared(link_id, target, expected_gen, deferred);
+        }
+        detached
+    }
+
+    /// Detaches inbound ownership for `target` on `link_id`, dropping deferred resources and
+    /// waking any retiring receive pump strictly after releasing all locks.
+    pub fn detach_inbound(
+        &self,
+        link_id: LinkId,
+        target: DetachTarget,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let mut deferred = DeferredDetach::default();
+        let detached = self.detach_inbound_prepared(link_id, target, expected_gen, &mut deferred);
+        deferred.finish();
+        detached
+    }
+
     /// Attaches an inbound `DatagramLink` (deduplicating by `LinkId` into one `DatagramPort`/`SlabTable`),
     /// spawning any new pump task strictly AFTER releasing all locks.
     pub fn attach_inbound(
@@ -1312,9 +1713,12 @@ impl PortRegistry {
         scope: Option<Arc<ScopeCore>>,
         node_wide: bool,
     ) -> Result<DatagramIngress, CoreError> {
-        let (ingress, to_spawn) = self.attach_inbound_prepared(link, scope, node_wide)?;
-        if let Some((spawner, port)) = to_spawn {
-            spawner.spawn(Box::pin(port.run_pump()));
+        let mut deferred = DeferredDrops::default();
+        let res = self.attach_inbound_prepared(link, scope, node_wide, &mut deferred);
+        drop(deferred);
+        let (ingress, to_spawn) = res?;
+        if let Some((spawner, port, pump_guard)) = to_spawn {
+            spawner.spawn(Box::pin(port.run_pump(pump_guard)));
         }
         Ok(ingress)
     }
@@ -1324,6 +1728,7 @@ impl PortRegistry {
         link: Arc<dyn DatagramLink>,
         scope: Option<Arc<ScopeCore>>,
         node_wide: bool,
+        deferred: &mut DeferredDrops,
     ) -> Result<(DatagramIngress, Option<SpawnPump>), CoreError> {
         let link_id = link.link_id();
         let now = self.clock.now();
@@ -1333,20 +1738,19 @@ impl PortRegistry {
             let reg = lock_unpoisoned(&self.inner);
             reg.adopted_by.as_ref().and_then(Weak::upgrade)
         } {
-            return target.attach_inbound_prepared(link, scope, node_wide);
+            return target.attach_inbound_prepared(link, scope, node_wide, deferred);
         }
 
-        // Coordinate live `LinkId` ownership across unmount transitions (R2-DG-02):
-        // never spawn a second receive pump while a prior Node registry still holds a live port.
+        // Coordinate live `LinkId` ownership across unmount transitions (R2-DG-02, PR-0004):
+        // never spawn a second receive pump while a prior Node registry still holds a live or
+        // draining port.
         let mut inherited = match self.check_prior_registries(link_id, now) {
-            PriorLookup::LivePort(_, inh) => {
+            PriorLookup::LivePort(_, inh) | PriorLookup::DrainingPump(inh) => {
                 Self::restore_inherited_history(inh, link_id, now);
                 return Err(CoreError::Busy);
             }
             PriorLookup::None(inh) => inh,
         };
-
-        let mut stale_scopes: Vec<Arc<ScopeCore>> = Vec::new();
 
         enum InboundStep {
             Done(Result<(DatagramIngress, Option<SpawnPump>), CoreError>),
@@ -1368,23 +1772,48 @@ impl PortRegistry {
                         reg.ports.remove(&link_id);
                         reg.retired_slabs.insert(link_id, hist, now);
                         st.owner = Weak::new();
-                        st.node_wide = false;
-                        stale_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                        st.node_wide_gen = None;
+                        deferred.scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                         existing.has_inbound.store(false, Ordering::SeqCst);
                         if let Some(p) = st.port_permit.take() {
-                            drop(p);
+                            deferred.permits.push(p);
                         }
+                        drop(st);
+                        reg.record_draining_pump(link_id, Arc::clone(&existing.pump_alive));
                     } else {
+                        let mut target_and_gen: Option<(DetachTarget, u64)> = None;
                         if node_wide {
-                            st.node_wide = true;
+                            let g = match st.node_wide_gen {
+                                Some(existing_g) => existing_g,
+                                None => {
+                                    let new_g = st.alloc_attach_gen();
+                                    st.node_wide_gen = Some(new_g);
+                                    new_g
+                                }
+                            };
+                            target_and_gen = Some((DetachTarget::NodeWide, g));
                         }
                         if let Some(sc) = scope.as_ref() {
-                            st.scopes.insert(sc.keypair.scope_kid(), Arc::clone(sc));
+                            let kid = sc.keypair.scope_kid();
+                            let g = match st.scopes.get(&kid) {
+                                Some((_, existing_g)) => *existing_g,
+                                None => {
+                                    let new_g = st.alloc_attach_gen();
+                                    st.scopes.insert(kid, (Arc::clone(sc), new_g));
+                                    new_g
+                                }
+                            };
+                            if target_and_gen.is_none() {
+                                target_and_gen = Some((DetachTarget::Scope(kid), g));
+                            }
                         }
                         existing
                             .has_inbound
                             .store(st.has_inbound_ownership(), Ordering::SeqCst);
-                        existing_res = Some(Ok((existing.ingress(), None)));
+                        drop(st);
+                        let (target, expected_gen) =
+                            target_and_gen.unwrap_or((DetachTarget::NodeWide, 0));
+                        existing_res = Some(Ok((existing.ingress_for(target, expected_gen), None)));
                     }
                 }
 
@@ -1392,6 +1821,9 @@ impl PortRegistry {
                     InboundStep::Done(res)
                 } else if reg.find_observed_live_port(link_id).is_some() {
                     // Live port from an unmounted/dropped Node is still running its receive pump!
+                    InboundStep::Done(Err(CoreError::Busy))
+                } else if reg.is_pump_draining(link_id) {
+                    // Woken receive pump for this exact LinkId has not finished exiting yet (PR-0004).
                     InboundStep::Done(Err(CoreError::Busy))
                 } else if reg.retired_slabs.is_saturated_for(link_id, now) {
                     // Quarantine history budget saturated: apply Busy backpressure instead of
@@ -1402,11 +1834,31 @@ impl PortRegistry {
                     match PortPermit::acquire(&self.port_sem, &self.metric_owner) {
                         Err(err) => InboundStep::Done(Err(err)),
                         Ok(permit) => {
+                            let mut next_attach_gen = 1u64;
+                            let mut alloc_gen = || {
+                                let g = next_attach_gen;
+                                let next = g.wrapping_add(1);
+                                next_attach_gen = if next == 0 { 1 } else { next };
+                                g
+                            };
+                            let mut target_and_gen: Option<(DetachTarget, u64)> = None;
+                            let node_wide_gen = if node_wide {
+                                let g = alloc_gen();
+                                target_and_gen = Some((DetachTarget::NodeWide, g));
+                                Some(g)
+                            } else {
+                                None
+                            };
                             let mut scopes = HashMap::new();
                             if let Some(sc) = scope.as_ref() {
-                                scopes.insert(sc.keypair.scope_kid(), Arc::clone(sc));
+                                let kid = sc.keypair.scope_kid();
+                                let g = alloc_gen();
+                                scopes.insert(kid, (Arc::clone(sc), g));
+                                if target_and_gen.is_none() {
+                                    target_and_gen = Some((DetachTarget::Scope(kid), g));
+                                }
                             }
-                            let has_inbound_now = node_wide || !scopes.is_empty();
+                            let has_inbound_now = node_wide_gen.is_some() || !scopes.is_empty();
                             let local_hist = reg.retired_slabs.take(link_id, now);
                             let prior_hist = inherited.take().map(|(_, h)| h);
                             let slab = match pick_newer_history(local_hist, prior_hist) {
@@ -1416,6 +1868,7 @@ impl PortRegistry {
 
                             let (closed_tx, _) = Watch::new(None::<CoreError>);
                             let (stop_tx, _) = Watch::new(0u64);
+                            let (pump_alive, pump_guard) = PumpAliveGuard::new();
                             let port = Arc::new(DatagramPort {
                                 link: Arc::clone(&link),
                                 link_id,
@@ -1426,10 +1879,12 @@ impl PortRegistry {
                                 closed_tx,
                                 has_inbound: AtomicBool::new(has_inbound_now),
                                 outbound_refs: AtomicUsize::new(0),
+                                pump_alive,
                                 stop_tx,
                                 state: Mutex::new(PortState {
-                                    node_wide,
+                                    node_wide_gen,
                                     scopes,
+                                    next_attach_gen,
                                     resolver: Arc::clone(&self.resolver),
                                     setup_handler: Arc::clone(&self.setup_handler),
                                     owner: Arc::downgrade(self),
@@ -1439,12 +1894,14 @@ impl PortRegistry {
                                     port_permit: Some(permit),
                                 }),
                             });
-                            let ingress = port.ingress();
+                            let (target, expected_gen) =
+                                target_and_gen.unwrap_or((DetachTarget::NodeWide, 0));
+                            let ingress = port.ingress_for(target, expected_gen);
                             reg.observed_live_ports.remove(&link_id);
                             reg.ports.insert(link_id, Arc::clone(&port));
                             InboundStep::Done(Ok((
                                 ingress,
-                                Some((Arc::clone(&self.spawner), port)),
+                                Some((Arc::clone(&self.spawner), port, pump_guard)),
                             )))
                         }
                     }
@@ -1452,12 +1909,13 @@ impl PortRegistry {
             }
         };
 
-        drop(stale_scopes);
         Self::restore_inherited_history(inherited, link_id, now);
 
         match step {
             InboundStep::Done(res) => res,
-            InboundStep::Redirect(target) => target.attach_inbound_prepared(link, scope, node_wide),
+            InboundStep::Redirect(target) => {
+                target.attach_inbound_prepared(link, scope, node_wide, deferred)
+            }
         }
     }
 
@@ -1467,9 +1925,12 @@ impl PortRegistry {
         self: &Arc<Self>,
         link: Arc<dyn DatagramLink>,
     ) -> Result<(Arc<DatagramPort>, OutboundPortHold), CoreError> {
-        let (res, to_spawn) = self.attach_outbound_prepared(link)?;
-        if let Some((spawner, port)) = to_spawn {
-            spawner.spawn(Box::pin(port.run_pump()));
+        let mut deferred = DeferredDrops::default();
+        let res = self.attach_outbound_prepared(link, &mut deferred);
+        drop(deferred);
+        let (res, to_spawn) = res?;
+        if let Some((spawner, port, pump_guard)) = to_spawn {
+            spawner.spawn(Box::pin(port.run_pump(pump_guard)));
         }
         Ok(res)
     }
@@ -1477,6 +1938,7 @@ impl PortRegistry {
     fn attach_outbound_prepared(
         self: &Arc<Self>,
         link: Arc<dyn DatagramLink>,
+        deferred: &mut DeferredDrops,
     ) -> Result<(OutboundAttachment, Option<SpawnPump>), CoreError> {
         let link_id = link.link_id();
         let now = self.clock.now();
@@ -1485,24 +1947,28 @@ impl PortRegistry {
             let reg = lock_unpoisoned(&self.inner);
             reg.adopted_by.as_ref().and_then(Weak::upgrade)
         } {
-            return target.attach_outbound_prepared(link);
+            return target.attach_outbound_prepared(link, deferred);
         }
 
-        // Coordinate live `LinkId` ownership across unmount transitions (R2-DG-02):
-        // reuse any still-live port owned by a prior Node registry instead of spawning a duplicate pump!
+        // Coordinate live `LinkId` ownership across unmount transitions (R2-DG-02, PR-0004):
+        // reuse any still-live port owned by a prior Node registry instead of spawning a duplicate
+        // pump, and fail with `Busy` if a prior registry still has a draining pump for `link_id`.
         let mut inherited = match self.check_prior_registries(link_id, now) {
             PriorLookup::LivePort(live_port, inh) => {
                 Self::restore_inherited_history(inh, link_id, now);
                 if let Ok(hold) = live_port.try_acquire_outbound_hold() {
                     return Ok(((live_port, hold), None));
                 }
-                // `live_port` entered closing concurrently; re-run once so its retired history is preserved.
-                return self.attach_outbound_prepared(link);
+                // `live_port` entered closing concurrently; re-run once so its retired history and
+                // draining pump guard are observed cleanly.
+                return self.attach_outbound_prepared(link, deferred);
+            }
+            PriorLookup::DrainingPump(inh) => {
+                Self::restore_inherited_history(inh, link_id, now);
+                return Err(CoreError::Busy);
             }
             PriorLookup::None(inh) => inh,
         };
-
-        let mut stale_scopes: Vec<Arc<ScopeCore>> = Vec::new();
 
         enum OutboundStep {
             Done(Result<(OutboundAttachment, Option<SpawnPump>), CoreError>),
@@ -1524,12 +1990,14 @@ impl PortRegistry {
                         reg.ports.remove(&link_id);
                         reg.retired_slabs.insert(link_id, hist, now);
                         st.owner = Weak::new();
-                        st.node_wide = false;
-                        stale_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                        st.node_wide_gen = None;
+                        deferred.scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                         existing.has_inbound.store(false, Ordering::SeqCst);
                         if let Some(p) = st.port_permit.take() {
-                            drop(p);
+                            deferred.permits.push(p);
                         }
+                        drop(st);
+                        reg.record_draining_pump(link_id, Arc::clone(&existing.pump_alive));
                     } else {
                         existing.outbound_refs.fetch_add(1, Ordering::SeqCst);
                         let hold = OutboundPortHold {
@@ -1548,8 +2016,12 @@ impl PortRegistry {
                         OutboundStep::Done(Ok(((observed, hold), None)))
                     } else {
                         reg.observed_live_ports.remove(&link_id);
+                        reg.record_draining_pump(link_id, Arc::clone(&observed.pump_alive));
                         OutboundStep::Done(Err(CoreError::Busy))
                     }
+                } else if reg.is_pump_draining(link_id) {
+                    // Woken receive pump for this exact LinkId has not finished exiting yet (PR-0004).
+                    OutboundStep::Done(Err(CoreError::Busy))
                 } else if reg.retired_slabs.is_saturated_for(link_id, now) {
                     // Quarantine history budget saturated (R2-DG-03).
                     self.metric_owner.record_capacity_drop();
@@ -1566,6 +2038,7 @@ impl PortRegistry {
                             };
                             let (closed_tx, _) = Watch::new(None::<CoreError>);
                             let (stop_tx, _) = Watch::new(0u64);
+                            let (pump_alive, pump_guard) = PumpAliveGuard::new();
                             let port = Arc::new(DatagramPort {
                                 link: Arc::clone(&link),
                                 link_id,
@@ -1576,10 +2049,12 @@ impl PortRegistry {
                                 closed_tx,
                                 has_inbound: AtomicBool::new(false),
                                 outbound_refs: AtomicUsize::new(1),
+                                pump_alive,
                                 stop_tx,
                                 state: Mutex::new(PortState {
-                                    node_wide: false,
+                                    node_wide_gen: None,
                                     scopes: HashMap::new(),
+                                    next_attach_gen: 1,
                                     resolver: Arc::clone(&self.resolver),
                                     setup_handler: Arc::clone(&self.setup_handler),
                                     owner: Arc::downgrade(self),
@@ -1596,7 +2071,7 @@ impl PortRegistry {
                             reg.ports.insert(link_id, Arc::clone(&port));
                             OutboundStep::Done(Ok((
                                 (Arc::clone(&port), hold),
-                                Some((Arc::clone(&self.spawner), port)),
+                                Some((Arc::clone(&self.spawner), port, pump_guard)),
                             )))
                         }
                     }
@@ -1604,21 +2079,20 @@ impl PortRegistry {
             }
         };
 
-        drop(stale_scopes);
         Self::restore_inherited_history(inherited, link_id, now);
 
         match step {
             OutboundStep::Done(res) => res,
-            OutboundStep::Redirect(target) => target.attach_outbound_prepared(link),
+            OutboundStep::Redirect(target) => target.attach_outbound_prepared(link, deferred),
         }
     }
 
     /// Atomically adopts all live ports from a standalone scope's `PortRegistry` into `self`
-    /// (`Node`'s `PortRegistry`, Spec §8.2 Rule 4, DG-04, DG-07, R2-DG-02).
+    /// (`Node`'s `PortRegistry`, Spec §8.2 Rule 4, DG-04, DG-07, R2-DG-02, PR-0004).
     ///
-    /// Prunes closing ports, validates non-conflicting `LinkId`s (`AlreadyPublished`) and
-    /// `max_datagram_ports` capacity (`Busy`) BEFORE mutating either registry, ensuring zero
-    /// partial mutation on error.
+    /// Prunes closing ports, validates non-conflicting `LinkId`s (`AlreadyPublished`), live
+    /// draining pumps (`Busy`), and `max_datagram_ports` capacity (`Busy`) BEFORE mutating either
+    /// registry, ensuring zero partial mutation on error.
     pub fn adopt_from(self: &Arc<Self>, source: &Arc<PortRegistry>) -> Result<(), CoreError> {
         let now = self.clock.now();
         let mut dropped_permits: Vec<PortPermit> = Vec::new();
@@ -1630,76 +2104,117 @@ impl PortRegistry {
             let mut src = lock_unpoisoned(&source.inner);
 
             if dst.ingress_closed {
-                return Err(CoreError::Closed);
-            }
+                Err(CoreError::Closed)
+            } else {
+                // Prune any closing ports from both registries before conflict/capacity checks (DG-04).
+                dst.prune_closing_ports(now, &mut dropped_permits, &mut dropped_scopes);
+                src.prune_closing_ports(now, &mut dropped_permits, &mut dropped_scopes);
+                // Release pruned permits immediately so semaphore capacity is up to date!
+                dropped_permits.clear();
 
-            // Prune any closing ports from both registries before conflict/capacity checks (DG-04).
-            dst.prune_closing_ports(now, &mut dropped_permits, &mut dropped_scopes);
-            src.prune_closing_ports(now, &mut dropped_permits, &mut dropped_scopes);
-            // Release pruned permits immediately so semaphore capacity is up to date!
-            dropped_permits.clear();
-
-            // Step 1: Check for conflicting live LinkIds (Spec §8.2 Rule 4 -> AlreadyPublished).
-            for link_id in src.ports.keys() {
-                if dst.ports.contains_key(link_id) {
-                    return Err(CoreError::AlreadyPublished);
+                // Step 1: Validate conflicting live LinkIds (`AlreadyPublished`) and live draining
+                // pumps (`Busy`) symmetrically across both registries before mutating either.
+                let mut validation_err = None;
+                for &link_id in src.ports.keys() {
+                    if dst.ports.contains_key(&link_id) {
+                        validation_err = Some(CoreError::AlreadyPublished);
+                        break;
+                    }
+                    if dst.is_pump_draining(link_id) {
+                        validation_err = Some(CoreError::Busy);
+                        break;
+                    }
                 }
-            }
+                if validation_err.is_none() {
+                    for &link_id in dst.ports.keys() {
+                        if src.is_pump_draining(link_id) {
+                            validation_err = Some(CoreError::Busy);
+                            break;
+                        }
+                    }
+                }
 
-            // Step 2: Atomically acquire all required node port permits BEFORE moving any port.
-            let mut new_permits = Vec::with_capacity(src.ports.len());
-            for _ in 0..src.ports.len() {
-                match PortPermit::acquire(&self.port_sem, &self.metric_owner) {
-                    Ok(p) => new_permits.push(p),
-                    Err(err) => {
+                if let Some(err) = validation_err {
+                    Err(err)
+                } else {
+                    // Step 2: Atomically acquire all required node port permits BEFORE moving any port.
+                    let mut new_permits = Vec::with_capacity(src.ports.len());
+                    let mut permit_err = None;
+                    for _ in 0..src.ports.len() {
+                        match PortPermit::acquire(&self.port_sem, &self.metric_owner) {
+                            Ok(p) => new_permits.push(p),
+                            Err(err) => {
+                                permit_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = permit_err {
                         drop(new_permits);
-                        return Err(err);
+                        Err(err)
+                    } else {
+                        // Step 3: Commit adoption (rejecting any port whose pump entered closing concurrently).
+                        for ((link_id, port), new_permit) in src.ports.drain().zip(new_permits) {
+                            let mut st = lock_unpoisoned(&port.state);
+                            if st.closing {
+                                let hist = lock_unpoisoned(&port.slab).drain_to_history(now);
+                                dst.retired_slabs.insert(link_id, hist, now);
+                                st.owner = Weak::new();
+                                st.node_wide_gen = None;
+                                dropped_scopes.extend(st.scopes.drain().map(|(_, (sc, _))| sc));
+                                port.has_inbound.store(false, Ordering::SeqCst);
+                                if let Some(old) = st.port_permit.take() {
+                                    dropped_permits.push(old);
+                                }
+                                dropped_permits.push(new_permit);
+                                drop(st);
+                                dst.record_draining_pump(link_id, Arc::clone(&port.pump_alive));
+                                continue;
+                            }
+                            // Adopted ports clear `node_wide_gen` while preserving explicit `scopes`
+                            // and their exact per-attachment generations intact (PR-0004)!
+                            st.node_wide_gen = None;
+                            port.has_inbound
+                                .store(st.has_inbound_ownership(), Ordering::SeqCst);
+                            st.resolver = Arc::clone(&self.resolver);
+                            st.setup_handler = Arc::clone(&self.setup_handler);
+                            st.owner = Arc::downgrade(self);
+                            st.node_pending = self.node_pending.clone();
+                            if let Some(old_permit) = st.port_permit.replace(new_permit) {
+                                dropped_permits.push(old_permit);
+                            }
+                            drop(st);
+                            dst.observed_live_ports.remove(&link_id);
+                            dst.ports.insert(link_id, port);
+                        }
+
+                        // Preserve recent retired-CID histories, unmount-observed live ports, and
+                        // live draining pump guards (DG-07, R2-DG-02, PR-0004).
+                        let dst_inner = &mut *dst;
+                        src.retired_slabs.drain_into(
+                            &mut dst_inner.retired_slabs,
+                            &dst_inner.ports,
+                            now,
+                        );
+                        dst_inner.prune_dead_observed_ports();
+                        for (link_id, weak) in src.observed_live_ports.drain() {
+                            if weak.strong_count() > 0 && !dst_inner.ports.contains_key(&link_id) {
+                                dst_inner.observed_live_ports.insert(link_id, weak);
+                            }
+                        }
+                        // Live-preserving merge of `draining_pumps`: never overwrite a live entry
+                        // in `dst` with a dead entry from `src`.
+                        for (link_id, pump_alive) in src.draining_pumps.drain() {
+                            if pump_alive.load(Ordering::Acquire) {
+                                dst_inner.record_draining_pump(link_id, pump_alive);
+                            }
+                        }
+                        src.adopted_by = Some(Arc::downgrade(self));
+                        Ok(())
                     }
                 }
             }
-
-            // Step 3: Commit adoption (rejecting any port whose pump entered closing concurrently).
-            for ((link_id, port), new_permit) in src.ports.drain().zip(new_permits) {
-                let mut st = lock_unpoisoned(&port.state);
-                if st.closing {
-                    let hist = lock_unpoisoned(&port.slab).drain_to_history(now);
-                    dst.retired_slabs.insert(link_id, hist, now);
-                    st.owner = Weak::new();
-                    st.node_wide = false;
-                    dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
-                    port.has_inbound.store(false, Ordering::SeqCst);
-                    if let Some(old) = st.port_permit.take() {
-                        dropped_permits.push(old);
-                    }
-                    dropped_permits.push(new_permit);
-                    continue;
-                }
-                // Adopted ports keep `node_wide = false` and their explicit scope list!
-                st.node_wide = false;
-                st.resolver = Arc::clone(&self.resolver);
-                st.setup_handler = Arc::clone(&self.setup_handler);
-                st.owner = Arc::downgrade(self);
-                st.node_pending = self.node_pending.clone();
-                if let Some(old_permit) = st.port_permit.replace(new_permit) {
-                    dropped_permits.push(old_permit);
-                }
-                drop(st);
-                dst.observed_live_ports.remove(&link_id);
-                dst.ports.insert(link_id, port);
-            }
-
-            // Preserve any recent retired-CID histories and unmount-observed live ports (DG-07, R2-DG-02).
-            let dst_inner = &mut *dst;
-            src.retired_slabs
-                .drain_into(&mut dst_inner.retired_slabs, &dst_inner.ports, now);
-            dst_inner.prune_dead_observed_ports();
-            for (link_id, weak) in src.observed_live_ports.drain() {
-                if weak.strong_count() > 0 && !dst_inner.ports.contains_key(&link_id) {
-                    dst_inner.observed_live_ports.insert(link_id, weak);
-                }
-            }
-            src.adopted_by = Some(Arc::downgrade(self));
-            Ok(())
         };
 
         drop(dropped_permits);
@@ -1720,15 +2235,18 @@ impl PortRegistry {
     }
 
     /// Removes `kid` from every port's explicit scope list (called by `Node::remove_scope`,
-    /// Spec §8.2), immediately retires any unowned idle port (DG-06), and returns weak references
-    /// to every port that remains live so the unmounted scope coordinates `LinkId` ownership
-    /// without ever spawning a duplicate receive pump (R2-DG-02).
-    pub fn detach_scope_and_snapshot(&self, kid: ScopeKid) -> Vec<(LinkId, Weak<DatagramPort>)> {
+    /// Spec §8.2), immediately retires any unowned idle port (DG-06), records all newly retired/
+    /// pruned pumps in `draining_pumps`, and snapshots both remaining live ports and all live
+    /// draining pumps so the unmounted scope upholds the single-pump invariant even if the `Node`
+    /// drops immediately afterwards (R2-DG-02, PR-0004).
+    fn detach_scope_and_snapshot_prepared(
+        &self,
+        kid: ScopeKid,
+        deferred: &mut DeferredDetach,
+    ) -> UnmountHandoffSnapshot {
         let now = self.clock.now();
-        let mut dropped_permits: Vec<PortPermit> = Vec::new();
-        let mut dropped_scopes: Vec<Arc<ScopeCore>> = Vec::new();
-        let mut to_wake: Vec<Arc<DatagramPort>> = Vec::new();
         let mut remaining_live: Vec<(LinkId, Weak<DatagramPort>)> = Vec::new();
+        let draining_pumps: Vec<(LinkId, Arc<AtomicBool>)>;
 
         {
             let mut reg = lock_unpoisoned(&self.inner);
@@ -1736,8 +2254,8 @@ impl PortRegistry {
 
             for (&link_id, port) in &reg.ports {
                 let mut st = lock_unpoisoned(&port.state);
-                if let Some(removed) = st.scopes.remove(&kid) {
-                    dropped_scopes.push(removed);
+                if let Some((removed, _)) = st.scopes.remove(&kid) {
+                    deferred.scopes.push(removed);
                 }
                 let has_inbound_now = st.has_inbound_ownership();
                 port.has_inbound.store(has_inbound_now, Ordering::SeqCst);
@@ -1746,7 +2264,7 @@ impl PortRegistry {
                     to_remove.push(link_id);
                     st.owner = Weak::new();
                     if let Some(p) = st.port_permit.take() {
-                        dropped_permits.push(p);
+                        deferred.permits.push(p);
                     }
                     continue;
                 }
@@ -1758,10 +2276,10 @@ impl PortRegistry {
                     }
                     st.owner = Weak::new();
                     if let Some(p) = st.port_permit.take() {
-                        dropped_permits.push(p);
+                        deferred.permits.push(p);
                     }
                     to_remove.push(link_id);
-                    to_wake.push(Arc::clone(port));
+                    deferred.to_wake.push(Arc::clone(port));
                 } else {
                     remaining_live.push((link_id, Arc::downgrade(port)));
                 }
@@ -1771,21 +2289,28 @@ impl PortRegistry {
                 if let Some(port) = reg.ports.remove(&link_id) {
                     let hist = lock_unpoisoned(&port.slab).drain_to_history(now);
                     reg.retired_slabs.insert(link_id, hist, now);
+                    reg.record_draining_pump(link_id, Arc::clone(&port.pump_alive));
                 }
             }
+
+            reg.prune_dead_draining_pumps();
+            draining_pumps = reg
+                .draining_pumps
+                .iter()
+                .map(|(&id, alive)| (id, Arc::clone(alive)))
+                .collect();
         }
 
-        drop(dropped_permits);
-        drop(dropped_scopes);
-        for port in to_wake {
-            port.wake_pump();
+        UnmountHandoffSnapshot {
+            live_ports: remaining_live,
+            draining_pumps,
         }
-        remaining_live
     }
 
-    /// Snapshots all currently live non-closing ports plus unexpired retired CID histories
-    /// (used during `Node::drop` after `shutdown_ingress()` to hand off active `outbound_refs > 0`
-    /// ports and quarantine state to unmounted scopes, R2-DG-02 / R2-DG-03).
+    /// Snapshots all currently live non-closing ports, unexpired retired CID histories, and live
+    /// draining pumps (used during `Node::drop` after `shutdown_ingress()` to hand off active
+    /// `outbound_refs > 0` ports, quarantine state, and single-pump guards to unmounted scopes,
+    /// R2-DG-02 / R2-DG-03 / PR-0004).
     pub fn snapshot_live_and_retired(&self) -> DropHandoffSnapshot {
         let now = self.clock.now();
         let mut reg = lock_unpoisoned(&self.inner);
@@ -1796,9 +2321,16 @@ impl PortRegistry {
             .map(|(&id, port)| (id, Arc::downgrade(port)))
             .collect();
         let retired_slabs = reg.retired_slabs.snapshot_unexpired(now);
+        reg.prune_dead_draining_pumps();
+        let draining_pumps = reg
+            .draining_pumps
+            .iter()
+            .map(|(&id, alive)| (id, Arc::clone(alive)))
+            .collect();
         DropHandoffSnapshot {
             live_ports,
             retired_slabs,
+            draining_pumps,
         }
     }
 
@@ -1808,9 +2340,7 @@ impl PortRegistry {
     /// pumps never leak indefinitely in `link.recv()` (DG-05).
     pub fn shutdown_ingress(&self) {
         let now = self.clock.now();
-        let mut dropped_permits: Vec<PortPermit> = Vec::new();
-        let mut dropped_scopes: Vec<Arc<ScopeCore>> = Vec::new();
-        let mut to_wake: Vec<Arc<DatagramPort>> = Vec::new();
+        let mut deferred = DeferredDetach::default();
 
         {
             let mut reg = lock_unpoisoned(&self.inner);
@@ -1820,8 +2350,10 @@ impl PortRegistry {
             let mut to_remove: Vec<LinkId> = Vec::new();
             for (&link_id, port) in &reg.ports {
                 let mut st = lock_unpoisoned(&port.state);
-                st.node_wide = false;
-                dropped_scopes.extend(st.scopes.drain().map(|(_, sc)| sc));
+                st.node_wide_gen = None;
+                deferred
+                    .scopes
+                    .extend(st.scopes.drain().map(|(_, (sc, _))| sc));
                 port.has_inbound.store(false, Ordering::SeqCst);
 
                 if st.closing || port.outbound_refs.load(Ordering::SeqCst) == 0 {
@@ -1831,10 +2363,10 @@ impl PortRegistry {
                     }
                     st.owner = Weak::new();
                     if let Some(p) = st.port_permit.take() {
-                        dropped_permits.push(p);
+                        deferred.permits.push(p);
                     }
                     to_remove.push(link_id);
-                    to_wake.push(Arc::clone(port));
+                    deferred.to_wake.push(Arc::clone(port));
                 }
             }
 
@@ -1842,15 +2374,12 @@ impl PortRegistry {
                 if let Some(port) = reg.ports.remove(&link_id) {
                     let hist = lock_unpoisoned(&port.slab).drain_to_history(now);
                     reg.retired_slabs.insert(link_id, hist, now);
+                    reg.record_draining_pump(link_id, Arc::clone(&port.pump_alive));
                 }
             }
         }
 
-        drop(dropped_permits);
-        drop(dropped_scopes);
-        for port in to_wake {
-            port.wake_pump();
-        }
+        deferred.finish();
     }
 }
 
@@ -1862,9 +2391,9 @@ struct PortSlotState {
 /// Synchronized indirection slot pointing to a scope's currently active [`PortRegistry`]
 /// (its own standalone registry when unmounted, or its hosting `Node`'s registry when mounted).
 ///
-/// Lock Level 1.5: read-locked during `attach_inbound`/`attach_outbound`, write-locked during
-/// `mount_onto`/`unmount_from` so concurrent attachments can never land in the wrong registry
-/// or reinsert an unmounted `ScopeKid` (DG-03).
+/// Lock Level 1.5: read-locked during `attach_inbound`/`attach_outbound`/`detach_inbound`,
+/// write-locked during `mount_onto`/`unmount_from` so concurrent attachments can never land in
+/// the wrong registry or reinsert an unmounted `ScopeKid` (DG-03).
 pub(crate) struct PortSlot {
     standalone: Arc<PortRegistry>,
     state: RwLock<PortSlotState>,
@@ -1886,38 +2415,63 @@ impl PortSlot {
     }
 
     /// Serializes inbound attachment against concurrent mount/unmount transitions (DG-03),
-    /// spawning any newly created receive pump strictly AFTER releasing all locks.
+    /// releasing Lock Level 1.5 strictly before dropping deferred resources or spawning pumps.
     pub fn attach_inbound(
         &self,
         link: Arc<dyn DatagramLink>,
         scope: Arc<ScopeCore>,
     ) -> Result<DatagramIngress, CoreError> {
-        let (ingress, to_spawn) = {
+        let mut deferred = DeferredDrops::default();
+        let res = {
             let st = read_unpoisoned(&self.state);
             if scope.pending.is_closed() {
-                return Err(CoreError::Closed);
+                Err(CoreError::Closed)
+            } else {
+                st.registry
+                    .attach_inbound_prepared(link, Some(scope), false, &mut deferred)
             }
-            st.registry
-                .attach_inbound_prepared(link, Some(scope), false)?
         };
-        if let Some((spawner, port)) = to_spawn {
-            spawner.spawn(Box::pin(port.run_pump()));
+        drop(deferred);
+        let (ingress, to_spawn) = res?;
+        if let Some((spawner, port, pump_guard)) = to_spawn {
+            spawner.spawn(Box::pin(port.run_pump(pump_guard)));
         }
         Ok(ingress)
     }
 
+    /// Detaches `kid`'s current inbound attachment on `link_id`, releasing Lock Level 1.5
+    /// (`PortSlot::state` read lock) strictly BEFORE dropping deferred `PortPermit`/`Arc<ScopeCore>`
+    /// and waking any retiring receive pump (PR-0004).
+    pub fn detach_inbound(&self, link_id: LinkId, kid: ScopeKid) -> bool {
+        let mut deferred = DeferredDetach::default();
+        let detached = {
+            let st = read_unpoisoned(&self.state);
+            st.registry.detach_inbound_prepared(
+                link_id,
+                DetachTarget::Scope(kid),
+                None,
+                &mut deferred,
+            )
+        };
+        deferred.finish();
+        detached
+    }
+
     /// Serializes outbound attachment against concurrent mount/unmount transitions (DG-03),
-    /// spawning any newly created receive pump strictly AFTER releasing all locks.
+    /// releasing Lock Level 1.5 strictly before dropping deferred resources or spawning pumps.
     pub fn attach_outbound(
         &self,
         link: Arc<dyn DatagramLink>,
     ) -> Result<(Arc<DatagramPort>, OutboundPortHold), CoreError> {
-        let (res, to_spawn) = {
+        let mut deferred = DeferredDrops::default();
+        let res = {
             let st = read_unpoisoned(&self.state);
-            st.registry.attach_outbound_prepared(link)?
+            st.registry.attach_outbound_prepared(link, &mut deferred)
         };
-        if let Some((spawner, port)) = to_spawn {
-            spawner.spawn(Box::pin(port.run_pump()));
+        drop(deferred);
+        let (res, to_spawn) = res?;
+        if let Some((spawner, port, pump_guard)) = to_spawn {
+            spawner.spawn(Box::pin(port.run_pump(pump_guard)));
         }
         Ok(res)
     }
@@ -1942,23 +2496,31 @@ impl PortSlot {
     }
 
     /// Atomically detaches `kid` from `node_ports`, records weak ownership handoff for any
-    /// still-live `Node` ports (R2-DG-02), clears the standalone adoption redirect, and restores
-    /// standalone routing under the exclusive write lock (DG-03/05/06).
+    /// still-live `Node` ports and live draining pumps (R2-DG-02, PR-0004), clears the standalone
+    /// adoption redirect, and restores standalone routing under the exclusive write lock (DG-03/05/06).
     pub fn unmount_from(&self, node_id: u64, kid: ScopeKid, node_ports: &Arc<PortRegistry>) {
-        let mut st = write_unpoisoned(&self.state);
-        if st.owner_node != Some(node_id) {
-            return;
+        let mut deferred = DeferredDetach::default();
+        {
+            let mut st = write_unpoisoned(&self.state);
+            if st.owner_node != Some(node_id) {
+                return;
+            }
+            let snapshot = node_ports.detach_scope_and_snapshot_prepared(kid, &mut deferred);
+            self.standalone.record_prior_registry(node_ports);
+            self.standalone
+                .record_observed_live_ports(snapshot.live_ports);
+            self.standalone
+                .merge_draining_pumps(snapshot.draining_pumps);
+            self.standalone.clear_adopted_by();
+            st.owner_node = None;
+            st.registry = Arc::clone(&self.standalone);
         }
-        let live_ports = node_ports.detach_scope_and_snapshot(kid);
-        self.standalone.record_prior_registry(node_ports);
-        self.standalone.record_observed_live_ports(live_ports);
-        self.standalone.clear_adopted_by();
-        st.owner_node = None;
-        st.registry = Arc::clone(&self.standalone);
+        deferred.finish();
     }
 
     /// Restores standalone routing during `Node::drop` (after `node_ports.shutdown_ingress()`),
-    /// preserving live `outbound_refs > 0` port coordination and unexpired CID quarantine histories.
+    /// preserving live `outbound_refs > 0` port coordination, live draining pumps, and unexpired
+    /// CID quarantine histories.
     pub fn unmount_from_dropped_node(&self, node_id: u64, node_ports: &Arc<PortRegistry>) {
         let mut st = write_unpoisoned(&self.state);
         if st.owner_node != Some(node_id) {
@@ -1966,8 +2528,12 @@ impl PortSlot {
         }
         let snapshot = node_ports.snapshot_live_and_retired();
         let now = self.standalone.clock.now();
-        self.standalone.record_observed_live_ports(snapshot.live_ports);
-        self.standalone.merge_retired_slabs(snapshot.retired_slabs, now);
+        self.standalone
+            .record_observed_live_ports(snapshot.live_ports);
+        self.standalone
+            .merge_retired_slabs(snapshot.retired_slabs, now);
+        self.standalone
+            .merge_draining_pumps(snapshot.draining_pumps);
         self.standalone.clear_adopted_by();
         st.owner_node = None;
         st.registry = Arc::clone(&self.standalone);
@@ -2076,7 +2642,7 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn try_send(&self, _packet: PacketBuf) -> Result<(), CoreError> {
+        fn try_send(&self, _packet: PacketBuf) -> Result<(), TrySendError> {
             Ok(())
         }
 
@@ -2113,7 +2679,7 @@ mod tests {
         for iter in 0..150 {
             let link = TriggerFailLink::new();
             let (port, hold) = reg.attach_outbound(Arc::clone(&link) as Arc<dyn DatagramLink>).unwrap();
-            let ing = port.ingress();
+            let ing = port.ingress_readonly();
             let barrier = Arc::new(Barrier::new(2));
 
             let b1 = Arc::clone(&barrier);
@@ -2241,5 +2807,346 @@ mod tests {
             .expect("R2-DG-03: unrelated LinkId MUST succeed once prior quarantine histories expire");
         drop(hold64);
         tr.drive_until_idle();
+    }
+
+    /// PR-0004: Cycling 1,200 distinct ephemeral `LinkId`s through attach -> detach -> drive pump
+    /// exit keeps `reg.inner.draining_pumps.len()` strictly bounded (`<= 64`, O(1) steady-state).
+    #[test]
+    fn pr0004_draining_pumps_stays_strictly_bounded_across_ephemeral_churn() {
+        let tr = TestRuntime::new();
+        let metrics = Arc::new(ScopeMetrics::new());
+        let reg = PortRegistry::new(
+            64,
+            PortMetricOwner::Scope(Arc::clone(&metrics)),
+            Arc::clone(&tr.runtime.clock),
+            Arc::clone(&tr.runtime.spawner),
+            Arc::new(NoopResolver),
+            Arc::new(NoopSetupHandler),
+            None,
+        );
+
+        for _ in 0..1_200 {
+            let link = MemoryDatagramPair::pair(1_500).a;
+            let ing = reg
+                .attach_inbound(Arc::clone(&link) as Arc<dyn DatagramLink>, None, true)
+                .unwrap();
+            assert_eq!(metrics.snapshot().active_datagram_ports, 1);
+            ing.detach();
+            assert_eq!(metrics.snapshot().active_datagram_ports, 0);
+            let len_mid = lock_unpoisoned(&reg.inner).draining_pumps.len();
+            assert!(
+                len_mid <= DRAINING_PRUNE_MIN,
+                "draining_pumps exceeded bound during churn: {len_mid}"
+            );
+            assert_eq!(tr.spawner.try_block_on(ing.closed()), Some(CoreError::Closed));
+            assert_eq!(
+                Arc::strong_count(&link),
+                1,
+                "pump must have dropped Arc<dyn DatagramLink> strictly before closed() resolved"
+            );
+        }
+
+        let final_len = lock_unpoisoned(&reg.inner).draining_pumps.len();
+        assert!(
+            final_len <= DRAINING_PRUNE_MIN,
+            "final draining_pumps.len() must stay <= 64, got {final_len}"
+        );
+    }
+
+    /// PR-0004: Same-tick inbound AND outbound re-attach on a detached `LinkId` both return
+    /// `CoreError::Busy` until the woken pump exits; after `closed().await`, both succeed and
+    /// preserve the 60-second CID wrap quarantine history. Also verifies `adopt_from` Step 1
+    /// symmetric `Busy` rejection when either side has a live draining pump for a live LinkId.
+    #[test]
+    fn pr0004_same_tick_inbound_outbound_and_adopt_from_busy_with_quarantine_continuity() {
+        let tr = TestRuntime::new();
+        let metrics_a = Arc::new(ScopeMetrics::new());
+        let reg_a = PortRegistry::new(
+            1,
+            PortMetricOwner::Scope(Arc::clone(&metrics_a)),
+            Arc::clone(&tr.runtime.clock),
+            Arc::clone(&tr.runtime.spawner),
+            Arc::new(NoopResolver),
+            Arc::new(NoopSetupHandler),
+            None,
+        );
+
+        // 1. Wrap slot 0 through all 255 generations on `link_0`, then detach.
+        let link_0 = MemoryDatagramPair::pair(1_500).a;
+        let ing_0 = reg_a
+            .attach_inbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>, None, true)
+            .unwrap();
+        tr.drive_until_idle();
+        {
+            let (port0, hold0) = reg_a
+                .attach_outbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>)
+                .unwrap();
+            for generation in 1..=255u8 {
+                let b = port0.bind(None).unwrap();
+                assert_eq!((b.cid().slot(), b.cid().generation()), (0, generation));
+                drop(b);
+            }
+            drop(hold0);
+        }
+        // Detach without driving the woken pump yet!
+        ing_0.detach();
+        // Permit is freed synchronously for unrelated LinkIds!
+        assert_eq!(metrics_a.snapshot().active_datagram_ports, 0);
+
+        // Same-tick inbound AND outbound re-attach of `link_0` MUST return `Busy`!
+        assert_eq!(
+            reg_a
+                .attach_inbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>, None, true)
+                .err(),
+            Some(CoreError::Busy),
+            "same-tick inbound re-attach while pump draining must return Busy"
+        );
+        assert_eq!(
+            reg_a
+                .attach_outbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>)
+                .err(),
+            Some(CoreError::Busy),
+            "same-tick outbound re-attach while pump draining must return Busy"
+        );
+
+        // Unrelated `link_other` CAN immediately reuse the freed permit on the exact same tick!
+        let link_other = MemoryDatagramPair::pair(1_500).a;
+        let ing_other = reg_a
+            .attach_inbound(Arc::clone(&link_other) as Arc<dyn DatagramLink>, None, true)
+            .expect("unrelated LinkId must immediately reuse freed PortPermit");
+        ing_other.detach();
+
+        // Drive woken pumps to exit.
+        assert_eq!(
+            tr.spawner.try_block_on(ing_0.closed()),
+            Some(CoreError::Closed)
+        );
+        assert_eq!(
+            tr.spawner.try_block_on(ing_other.closed()),
+            Some(CoreError::Closed)
+        );
+        assert_eq!(Arc::strong_count(&link_0), 1);
+
+        // Re-attach `link_0` inbound within 60 s -> succeeds and inherits quarantined slot 0!
+        let ing_re = reg_a
+            .attach_inbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>, None, true)
+            .expect("re-attach after closed().await must succeed immediately");
+        {
+            let (port_re, hold_re) = reg_a
+                .attach_outbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>)
+                .unwrap();
+            let b = port_re.bind(None).unwrap();
+            assert_eq!(
+                (b.cid().slot(), b.cid().generation()),
+                (1, 1),
+                "quarantined slot 0 must stay quarantined after detach + re-attach"
+            );
+            drop(b);
+            drop(hold_re);
+        }
+        ing_re.detach();
+        assert_eq!(
+            tr.spawner.try_block_on(ing_re.closed()),
+            Some(CoreError::Closed)
+        );
+
+        // Also verify outbound-only re-attach after pump exit succeeds and inherits quarantine!
+        {
+            let (port_out, hold_out) = reg_a
+                .attach_outbound(Arc::clone(&link_0) as Arc<dyn DatagramLink>)
+                .unwrap();
+            let b = port_out.bind(None).unwrap();
+            assert_eq!((b.cid().slot(), b.cid().generation()), (1, 2));
+            drop(b);
+            drop(hold_out);
+        }
+        tr.drive_until_idle();
+
+        // 2. Symmetric `adopt_from` Step 1 `Busy` checks:
+        //    (a) `dst` has a live draining pump for `link_x`, `src` has `link_x` active -> Busy.
+        //    (b) `src` has a live draining pump for `link_y`, `dst` has `link_y` active -> Busy.
+        let dst = PortRegistry::new(
+            8,
+            PortMetricOwner::Scope(Arc::new(ScopeMetrics::new())),
+            Arc::clone(&tr.runtime.clock),
+            Arc::clone(&tr.runtime.spawner),
+            Arc::new(NoopResolver),
+            Arc::new(NoopSetupHandler),
+            None,
+        );
+        let src = PortRegistry::new(
+            8,
+            PortMetricOwner::Scope(Arc::new(ScopeMetrics::new())),
+            Arc::clone(&tr.runtime.clock),
+            Arc::clone(&tr.runtime.spawner),
+            Arc::new(NoopResolver),
+            Arc::new(NoopSetupHandler),
+            None,
+        );
+        let link_x = MemoryDatagramPair::pair(1_500).a;
+        let ing_dst_x = dst
+            .attach_inbound(Arc::clone(&link_x) as Arc<dyn DatagramLink>, None, true)
+            .unwrap();
+        tr.drive_until_idle();
+        ing_dst_x.detach(); // `dst` now has live draining pump for `link_x` (pump not yet driven!).
+
+        // Attach a separate mock link with the same LinkId? No, use same `link_x` on `src` before
+        // driving `dst`'s pump to simulate independent registries racing adoption.
+        let ing_src_x = src
+            .attach_inbound(Arc::clone(&link_x) as Arc<dyn DatagramLink>, None, true)
+            .unwrap();
+        assert_eq!(
+            dst.adopt_from(&src),
+            Err(CoreError::Busy),
+            "adopt_from must return Busy when dst has a live draining pump for src's LinkId"
+        );
+        // Clean up (a)
+        ing_src_x.detach();
+        assert_eq!(tr.spawner.try_block_on(ing_dst_x.closed()), Some(CoreError::Closed));
+        assert_eq!(tr.spawner.try_block_on(ing_src_x.closed()), Some(CoreError::Closed));
+
+        // (b) Symmetric: `src` has live draining pump for `link_y`, `dst` has `link_y` active.
+        let link_y = MemoryDatagramPair::pair(1_500).a;
+        let ing_src_y = src
+            .attach_inbound(Arc::clone(&link_y) as Arc<dyn DatagramLink>, None, true)
+            .unwrap();
+        tr.drive_until_idle();
+        ing_src_y.detach(); // `src` has live draining pump for `link_y`.
+        let ing_dst_y = dst
+            .attach_inbound(Arc::clone(&link_y) as Arc<dyn DatagramLink>, None, true)
+            .unwrap();
+        assert_eq!(
+            dst.adopt_from(&src),
+            Err(CoreError::Busy),
+            "adopt_from must return Busy when src has a live draining pump for dst's LinkId"
+        );
+        ing_dst_y.detach();
+        assert_eq!(tr.spawner.try_block_on(ing_src_y.closed()), Some(CoreError::Closed));
+        assert_eq!(tr.spawner.try_block_on(ing_dst_y.closed()), Some(CoreError::Closed));
+    }
+
+    /// PR-0004: Multi-threaded race stress test verifying:
+    /// 1. When `st.closing == true` (or `outbound_refs > 0`), `detach` / `detach_inbound`
+    ///    deterministically preserves `CoreError::Carrier` and returns `false` once closing.
+    /// 2. On an idle port, racing `detach` against a fatal `poll_recv` error linearizes cleanly to
+    ///    either `CoreError::Closed` or `CoreError::Carrier`, with zero deadlocks/panics/leaks.
+    #[test]
+    fn pr0004_multithreaded_detach_race_linearization_and_carrier_preservation() {
+        let tr = TestRuntime::new();
+        let metrics = Arc::new(ScopeMetrics::new());
+        let reg = PortRegistry::new(
+            64,
+            PortMetricOwner::Scope(Arc::clone(&metrics)),
+            Arc::clone(&tr.runtime.clock),
+            Arc::new(ThreadSpawner),
+            Arc::new(NoopResolver),
+            Arc::new(NoopSetupHandler),
+            None,
+        );
+
+        // Part A: Deterministic `Carrier` preservation when `outbound_refs > 0` during detach,
+        // and `detach_inbound` returning `false` without mutating `close_reason` once `st.closing`.
+        for iter in 0..80 {
+            let link = TriggerFailLink::new();
+            let link_id = link.link_id();
+            let ing = reg
+                .attach_inbound(Arc::clone(&link) as Arc<dyn DatagramLink>, None, true)
+                .unwrap();
+            let (port, hold) = reg
+                .attach_outbound(Arc::clone(&link) as Arc<dyn DatagramLink>)
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(3));
+
+            let b1 = Arc::clone(&barrier);
+            let p1 = Arc::clone(&port);
+            let t_bind = thread::spawn(move || {
+                b1.wait();
+                for _ in 0..64 {
+                    match p1.bind(None) {
+                        Ok(binding) => drop(binding),
+                        Err(err) => {
+                            assert_eq!(err, CoreError::Carrier("pr0004-carrier".into()));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let ing2 = ing.clone();
+            let reg2 = Arc::clone(&reg);
+            let t_detach = thread::spawn(move || {
+                b2.wait();
+                if iter % 2 == 0 {
+                    ing2.detach();
+                } else {
+                    let _ = reg2.detach_inbound(link_id, DetachTarget::NodeWide, None);
+                }
+            });
+
+            let b3 = Arc::clone(&barrier);
+            let l3 = Arc::clone(&link);
+            let t_fail = thread::spawn(move || {
+                b3.wait();
+                l3.trigger_fail(CoreError::Carrier("pr0004-carrier".into()));
+            });
+
+            t_fail.join().unwrap();
+            t_detach.join().unwrap();
+            t_bind.join().unwrap();
+            let close_err = thread_block_on(ing.closed());
+            drop(hold);
+            assert_eq!(
+                close_err,
+                CoreError::Carrier("pr0004-carrier".into()),
+                "with outbound_refs > 0, Carrier error must NEVER be overwritten by Closed"
+            );
+            assert_eq!(port.terminal_err(), CoreError::Carrier("pr0004-carrier".into()));
+            // Once closing, detach_inbound MUST return false without mutating close_reason.
+            assert!(!port.detach_inbound(DetachTarget::NodeWide, None));
+            assert!(!reg.detach_inbound(link_id, DetachTarget::NodeWide, None));
+            assert_eq!(port.terminal_err(), CoreError::Carrier("pr0004-carrier".into()));
+        }
+        assert_eq!(metrics.snapshot().active_datagram_ports, 0);
+
+        // Part B: Idle-port race linearization (`detach` vs fatal `poll_recv` error) ->
+        // must legitimately linearize to either `Closed` or `Carrier` with zero leaked permits.
+        for iter in 0..100 {
+            let link = TriggerFailLink::new();
+            let link_id = link.link_id();
+            let ing = reg
+                .attach_inbound(Arc::clone(&link) as Arc<dyn DatagramLink>, None, true)
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&barrier);
+            let ing1 = ing.clone();
+            let reg1 = Arc::clone(&reg);
+            let t_detach = thread::spawn(move || {
+                b1.wait();
+                if iter % 2 == 0 {
+                    ing1.detach();
+                } else {
+                    let _ = reg1.detach_inbound(link_id, DetachTarget::NodeWide, None);
+                }
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let l2 = Arc::clone(&link);
+            let t_fail = thread::spawn(move || {
+                b2.wait();
+                l2.trigger_fail(CoreError::Carrier("pr0004-idle-race".into()));
+            });
+
+            t_detach.join().unwrap();
+            t_fail.join().unwrap();
+            let close_err = thread_block_on(ing.closed());
+            assert!(
+                close_err == CoreError::Closed
+                    || close_err == CoreError::Carrier("pr0004-idle-race".into()),
+                "unexpected idle-port race result: {close_err:?}"
+            );
+        }
+        assert_eq!(metrics.snapshot().active_datagram_ports, 0);
     }
 }

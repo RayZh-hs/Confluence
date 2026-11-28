@@ -1,0 +1,67 @@
+[package]
+name = "confluence-std-host"
+description = "Strictly optional open trait-based host assembly, two-phase prepare/start rollback, 0600 Unix AdminSocket, and keygen CLI for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+net = ["dep:confluence-std-net", "confluence-std-net/full"]
+transport = ["dep:confluence-std-transport", "confluence-std-transport/full"]
+policy = ["dep:confluence-std-policy", "confluence-std-policy/full"]
+routing = ["dep:confluence-std-routing", "confluence-std-routing/full"]
+relay = ["dep:confluence-std-relay", "confluence-std-relay/stream", "confluence-std-relay/datagram"]
+edge = ["dep:confluence-std-edge", "confluence-std-edge/full"]
+tokio = ["dep:confluence-std-tokio"]
+admin-local = ["dep:tokio"]
+cli = []
+keygen = ["cli"]
+serde = ["dep:serde", "dep:serde_json", "confluence-core/serde"]
+full = [
+    "net",
+    "transport",
+    "policy",
+    "routing",
+    "relay",
+    "edge",
+    "tokio",
+    "admin-local",
+    "cli",
+    "serde",
+]
+
+[[bin]]
+name = "confluence-keygen"
+path = "src/bin/confluence_keygen.rs"
+
+[dependencies]
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-edge = { path = "../confluence-std-edge", default-features = false, optional = true }
+confluence-std-net = { path = "../confluence-std-net", default-features = false, optional = true }
+confluence-std-policy = { path = "../confluence-std-policy", default-features = false, optional = true }
+confluence-std-relay = { path = "../confluence-std-relay", default-features = false, optional = true }
+confluence-std-routing = { path = "../confluence-std-routing", default-features = false, optional = true }
+confluence-std-tokio = { path = "../confluence-std-tokio", default-features = false, optional = true }
+confluence-std-transport = { path = "../confluence-std-transport", default-features = false, optional = true }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+parking_lot = "0.12"
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+tokio = { version = "1", optional = true, default-features = false, features = ["io-util", "net", "sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }
+confluence-std-edge = { path = "../confluence-std-edge", default-features = false, features = ["full"] }
+confluence-std-net = { path = "../confluence-std-net", default-features = false, features = ["full"] }
+confluence-std-policy = { path = "../confluence-std-policy", default-features = false, features = ["full"] }
+confluence-std-routing = { path = "../confluence-std-routing", default-features = false, features = ["full"] }
+confluence-std-tokio = { path = "../confluence-std-tokio", default-features = false }
+confluence-std-transport = { path = "../confluence-std-transport", default-features = false, features = ["full"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

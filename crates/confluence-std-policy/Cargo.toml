@@ -1,0 +1,36 @@
+[package]
+name = "confluence-std-policy"
+description = "Runtime-agnostic Seam 3 policy, CA capability tokens, static/ACL credentials, and QoS shapers for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ca = ["dep:blake3", "dep:ed25519-dalek", "dep:rand_core"]
+static-auth = []
+qos = []
+toml = ["static-auth", "dep:toml", "serde"]
+serde = ["dep:serde", "confluence-core/serde"]
+full = ["ca", "static-auth", "qos", "toml", "serde"]
+
+[dependencies]
+blake3 = { version = "1", default-features = false, features = ["std"], optional = true }
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "std", "zeroize"], optional = true }
+parking_lot = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+subtle = "2"
+thiserror = "2"
+toml = { version = "0.8", optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }

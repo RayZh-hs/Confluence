@@ -1,0 +1,32 @@
+[package]
+name = "confluence-std-net"
+description = "Native OS TCP/UDP Seam 1 carriers, shared-socket byte-0 demuxers, and literal SocketAddr locators for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tcp = ["dep:tokio", "dep:socket2", "dep:libc"]
+udp = ["dep:tokio", "dep:socket2", "dep:libc"]
+dns = ["dep:tokio"]
+full = ["tcp", "udp", "dns"]
+
+[dependencies]
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+socket2 = { version = "0.6", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["net", "io-util"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }
+confluence-std-tokio = { path = "../confluence-std-tokio", default-features = false }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

@@ -214,14 +214,14 @@ Every crate compiles cleanly with `--no-default-features` and gates heavyweight 
     * On RX: recycles `PacketBuf` from `PacketPool`, reads directly into `pkt.spare_payload()`, calls `pkt.advance_payload(n)` (preserving 64 B headroom + 64 B tailroom with zero copies), and swallows transient per-datagram ICMP errors (`ECONNREFUSED` on unconnected UDP) rather than killing the entire socket mux.
   * **Cleanly Separated Pattern B vs. Pattern A Composition Modes:**
     1. **Raw-Core Shared-Socket Mode (Pattern B):**
-       * Supports stateless `NonCoreDatagramHandler`s claiming disjoint byte-0 predicates verified `!wire::outer::is_core(b)` at registration (e.g., STUN `0x00..=0x03`, passive-relay control `0x50..=0x5F`, NAT keepalive `0x60`).
-       * Supports **byte-0-scoped virtual `(DatagramCarrier, DatagramListener)` sub-multiplexers** sharing the same physical UDP socket! Each virtual sub-mux claims a disjoint non-Core byte-0 set (e.g., `NoiseLink` `0x40..=0x43`, `Pmtu` `0x4C..=0x4E`, `StreamOverDgram` `0x48..=0x4B`) with its own peer table and opening predicate, coexisting seamlessly alongside `CoreUdpDemux` (`wire::outer::is_datagram(b0)` with unknown-source creation gated by `(b0 == SETUP_FWD || b0 == SETUP_FRAG) && precheck(&pkt)`).
+       * Supports stateless `NonCoreDatagramHandler`s claiming disjoint raw byte-0 predicates verified `!wire::outer::is_core(b) && b != 0xFF` at registration (e.g., STUN `0x00..=0x03`, custom `0x40..=0xFE`) as well as collision-free `0xFF` extension handlers (e.g., `"confluence-std-relay-v1"`, `"confluence-std-net-keepalive-v1"`).
+       * Supports **byte-0- and `0xFF`-extension-scoped virtual `(DatagramCarrier, DatagramListener)` sub-multiplexers** sharing the same physical UDP socket! Each virtual sub-mux claims either a disjoint raw non-Core byte-0 set or a unique `0xFF` `ExtensionId` (e.g., `"confluence-std-noise-v1"`, `"confluence-std-pmtu-v1"`, `"confluence-std-stream-over-dgram-v1"`) with its own peer table and opening predicate, coexisting seamlessly alongside `CoreUdpDemux` (`wire::outer::is_datagram(b0)` with unknown-source creation gated by `(b0 == SETUP_FWD || b0 == SETUP_FRAG) && precheck(&pkt)`).
        * Unmatched or failed-precheck packets are dropped immediately with **zero heap allocation**.
     2. **Opaque Wrapped Listener Mode (Pattern A):**
        * Accepts unknown peers on a dedicated or virtual-muxed `UdpSocketMux` using a pluggable stack-only `opening_predicate: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>` (`&wire -> bool`, zero allocation), so encapsulating Seam 1 listeners compose cleanly without inspecting Core headers:
-         * `NoiseLinkListener<UdpSocketMux>` supplies a stack-only `NOISE_LINK_HS_INIT (0x40)` length + pre-DH `mac1` predicate;
+         * `NoiseLinkListener<UdpSocketMux>` supplies a stack-only `NOISE_LINK_HS_INIT (0x01)` length + pre-DH `mac1` predicate;
          * `PmtuListener<UdpSocketMux>` supplies `|wire| strip_pmtu_data(wire).is_some_and(|inner| precheck_datagram_setup(inner))` (dropping unsolicited `PMTU_PROBE` from unknown peers);
-         * `StreamOverDgramListener<UdpSocketMux>` supplies a `ST_OVER_DG_SYN (0x48)` header validation predicate.
+         * `StreamOverDgramListener<UdpSocketMux>` supplies a `ST_OVER_DG_SYN (0x01)` header validation predicate.
   * **Concrete `UdpIngressLimits` & Accept-and-Track Janitor Attachment Driver:**
     * Default ingress bounds: `UdpIngressLimits { max_peers: 4096, max_provisional_peers: 512, per_peer_queue_cap: 64, provisional_ttl: Duration::from_secs(10), idle_ttl: Duration::from_secs(120) }`.
     * **Mandatory `DatagramIngress` Tracking Driver:** Because `Node::serve_datagram_listener` and `ScopeInstance::serve_datagram_listener` discard the returned `DatagramIngress` handle, `confluence-std-net` provides explicit accept-and-track drivers **`UdpSocketMux::serve_on_node(Arc<Node>)`** and **`UdpSocketMux::serve_on_scope(Arc<ScopeInstance>)`** (and `confluence-std-host`'s `IngressDemuxRegistry` likewise drives `accept_link()` + `attach_datagram(link)` directly). Each accepted link's `DatagramIngress` handle is registered immediately with the `Clock`-driven janitor.
@@ -229,22 +229,22 @@ Every crate compiles cleanly with `--no-default-features` and gates heavyweight 
 * **`SharedStreamDemuxListener` (Open Stream Byte-0 Demux + Encapsulating Listener Feeds):**
   * Peeks 1 byte on accepted TCP streams using a non-destructive 1-byte replay prefix wrapper (`PeekedStream`) so the first byte is delivered **unread** to whichever handler or encapsulating Seam 1 listener claims the stream.
   * **Mandatory TLS `0x16` Ordering ([docs/outer-crate-dev-guide.md](outer-crate-dev-guide.md) §5.2):** Guards non-Core stream route registration against `wire::outer::is_stream(b) || wire::outer::is_reserved(b)` — rejecting Core Stream opcodes (`0x11..=0x14`, `0x30`, `0x33..=0x35`) and reserved opcodes (`0x21`, `0x22`, `0x31`, `0x32`) while **explicitly permitting TLS ClientHello (`0x16`)** (`is_stream(0x16) == false && is_reserved(0x16) == false`).
-  * **Pattern A Feeder Support:** Non-Core byte-0 stream routes (`0x16` TLS, `0x40` `NoiseLink`, `0x46` `MuxStream`, `0x44`/`0x45` `DgramOverStream`, `0x56` `RELAY_STREAM_CLAIM`) can feed bounded sub-`StreamListener` channels consumed by encapsulating Seam 1 listeners (`TlsStreamListener`, `NoiseLinkListener`, `MuxStreamListener`, `DgramOverStreamListener`), whose unwrapped inner streams or datagram links attach cleanly into `Node::accept_stream` / `Node::attach_datagram`. Raw `b0 == wire::outer::SETUP_FWD` (`0x11`) routes directly to Core's `StreamListener`. Never interleaves out-of-band bytes once Core owns the stream.
+  * **Pattern A Feeder Support:** Non-Core raw byte-0 routes (`0x16` TLS, open `0x40..=0xFE`) and `0xFF` extension stream routes (`"confluence-std-noise-v1"`, `"confluence-std-mux-v1"`, `"confluence-std-dgram-over-stream-v1"`, `"confluence-std-relay-v1"`) can feed bounded sub-`StreamListener` channels consumed by encapsulating Seam 1 listeners (`TlsStreamListener`, `NoiseLinkListener`, `MuxStreamListener`, `DgramOverStreamListener`), whose unwrapped inner streams or datagram links attach cleanly into `Node::accept_stream` / `Node::attach_datagram`. Raw `b0 == wire::outer::SETUP_FWD` (`0x11`) routes directly to Core's `StreamListener`. Never interleaves out-of-band bytes once Core owns the stream.
 
 #### 3.3.3 `confluence-std-transport` — Runtime-Agnostic Transport Wrappers, Cross-Plane Adapters & DPLPMTUD
 
-Every component in `confluence-std-transport` is **100% runtime-agnostic (`#![forbid(unsafe_code)]`, zero `tokio`, zero OS sockets under every feature)** and strictly obeys Seam 1 Pattern A (opaque layering, [docs/outer-crate-dev-guide.md](outer-crate-dev-guide.md) §5.2 & §6.1).
+Every component in `confluence-std-transport` is **100% runtime-agnostic (`#![forbid(unsafe_code)]`, zero `tokio`, zero OS sockets under every feature)** and strictly obeys Seam 1 Pattern A (opaque layering, [docs/outer-crate-dev-guide.md](outer-crate-dev-guide.md) §5.2 & §6.1). Each module owns its own local opcode space (`0x01..`) and exports a `*_EXTENSION` name for collision-free `0xFF` multiplexing.
 
-1. **`NoiseLinkCarrier` / `NoiseLinkListener` (`noise` feature — `0x40..=0x43`):**
+1. **`NoiseLinkCarrier` / `NoiseLinkListener` (`noise` feature — `"confluence-std-noise-v1"`, local `0x01..=0x04`):**
    * **Protocol & Handshake:** Full `Noise_IK` (`X25519 + BLAKE3 + ChaCha20-Poly1305`) with distinct protocol domain `"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-link-v1"` (disjoint from Core v1 and `std-relay`).
-   * **Pre-DH `mac1` on `0x40` (`NOISE_LINK_HS_INIT`):** Carries a 16-byte `mac1` keyed by `BLAKE3_derive_key("confluence-link-v1-mac1", responder_pk)` so `UdpSocketMux` Pattern A opening predicates filter invalid or unaddressed handshakes stack-only before allocating peer state or computing X25519 DH. `0x41` (`NOISE_LINK_HS_RESP`) carries the Noise Message 2 reply establishing directional transport keys and a 32-bit `sid`.
-   * **Datagram Plane Framing (`0x42`, `0x43` — Datagram-only):**
-     * `0x42` (`NOISE_LINK_DATA`): `[0x42 | sid:4B | seq:8B | ct | tag:16B]` = `13 B` header + `16 B` Poly1305 tag = **`29 B`** overhead (`inner.caps().with_overhead(29)`).
-     * `0x43` (`NOISE_LINK_REKEY`): encrypted keepalive / `sid:4B` rekey rotation trigger (old `sid` retained briefly in a bounded grace window for in-flight datagrams).
+   * **Pre-DH `mac1` on `0x01` (`NOISE_LINK_HS_INIT`):** Carries a 16-byte `mac1` keyed by `BLAKE3_derive_key("confluence-link-v1-mac1", responder_pk)` so `UdpSocketMux` Pattern A opening predicates filter invalid or unaddressed handshakes stack-only before allocating peer state or computing X25519 DH. `0x02` (`NOISE_LINK_HS_RESP`) carries the Noise Message 2 reply establishing directional transport keys and a 32-bit `sid`.
+   * **Datagram Plane Framing (`0x03`, `0x04` — Datagram-only):**
+     * `0x03` (`NOISE_LINK_DATA`): `[0x03 | sid:4B | seq:8B | ct | tag:16B]` = `13 B` header + `16 B` Poly1305 tag = **`29 B`** overhead (`inner.caps().with_overhead(29)`).
+     * `0x04` (`NOISE_LINK_REKEY`): encrypted keepalive / `sid:4B` rekey rotation trigger (old `sid` retained briefly in a bounded grace window for in-flight datagrams).
      * Enforces a 64-packet sliding anti-replay window per `sid`, delegates `inner.link_id()` unchanged, and transforms inner `MtuTooSmall(m)` to `MtuTooSmall(m.saturating_sub(29))`.
      * **Nonce-Safe `TrySendError` Rollback:** Consumes the monotonic `seq` counter on every attempt (never reusing a ChaCha20 nonce for distinct plaintext), decrypts payload in place on `inner.try_send` failure, and strips `13 B` header + `16 B` tag to restore exact `payload()`, `headroom()`, and `tailroom()`.
    * **Stream Plane Framing (post-handshake records):**
-     * Uses `0x40`/`0x41` for the initial Noise_IK handshake, then switches to AEAD length-prefixed records `[len:u16 BE | ct | tag:16B]` = **`18 B`** overhead (`inner.caps().with_overhead(18)`), with `len == 0` serving as an authenticated keepalive record (`0x42`/`0x43` are strictly Datagram-only).
+     * Uses `0x01`/`0x02` for the initial Noise_IK handshake, then switches to AEAD length-prefixed records `[len:u16 BE | ct | tag:16B]` = **`18 B`** overhead (`inner.caps().with_overhead(18)`), with `len == 0` serving as an authenticated keepalive record (`0x03`/`0x04` are strictly Datagram-only).
    * **Sensitive Buffer Hygiene:** Ephemeral/transport keys live strictly inside `Zeroizing<...>` structs. **Never** calls `PacketBuf::mark_payload_sensitive()` on outbound wire handshake `PacketBuf`s handed to `inner.try_send` (since unsealed sensitive `PacketBuf`s cause inner carriers calling `into_vec()` to fail closed with `CoreError::InvalidParameter`); `mark_payload_sensitive()` is restricted strictly to local decrypted-plaintext RX buffers that never traverse lower wire carriers.
 
 2. **`TlsStreamCarrier` / `TlsStreamListener` (`tls` feature — `Stream -> Stream`):**
@@ -252,35 +252,35 @@ Every component in `confluence-std-transport` is **100% runtime-agnostic (`#![fo
    * **Shared-Writer Waker Coordination:** Coordinates `StreamRead` and `StreamWrite` access to the underlying `StreamWrite` via an internal dual-waker `BiLock` state machine so when `poll_read` must flush TLS 1.3 post-handshake messages (`KeyUpdate`, `NewSessionTicket`, or fatal alerts), it wakes any parked `StreamWrite` waker rather than clobbering it — guaranteeing independent read/write progress with zero lost-wakeup deadlocks.
    * Exports `inner.caps().with_cap(STREAM_CHUNK as u16)`, preserving `inner.reliable_underlay()`.
 
-3. **`MuxStreamCarrier` / `MuxStreamListener` (`mux` feature — `1 IntoStreamHalves -> N StreamCarrier/StreamListener`):**
-   * `12 B` frame header (`[0x46 | flags:1B | stream_id:4B | len:2B | credit:4B]`) plus keepalive ping/pong (`0x47`, `MUX_ST_PING`) driven by injected `Clock` + `TaskSpawner`.
+3. **`MuxStreamCarrier` / `MuxStreamListener` (`mux` feature — `"confluence-std-mux-v1"`, `1 IntoStreamHalves -> N StreamCarrier/StreamListener`):**
+   * `1 B` `MUX_ST_FRAME` (`0x01`) connection preamble followed by `yamux` `12 B` framing + keepalive driven by injected `Clock` + `TaskSpawner`.
    * Credit-based per-substream flow control prevents one stalled Core `E2eStream` from stalling sibling substreams; enforces clean per-substream `FIN`/`RST`; exports `inner.caps().with_overhead(12)`.
 
-4. **`PmtuCarrier` / `PmtuListener` (`pmtu` feature — RFC 8899 DPLPMTUD, `0x4C..=0x4E`):**
+4. **`PmtuCarrier` / `PmtuListener` (`pmtu` feature — RFC 8899 DPLPMTUD, `"confluence-std-pmtu-v1"`, local `0x01..=0x03`):**
    * **Exact 3-Frame Wire Layout:**
-     * `PMTU_DATA (0x4C)`: `[0x4C | opaque_inner_payload]` (`1 B` prefix; exposes `strip_pmtu_data(wire: &[u8]) -> Option<&[u8]>` so `UdpSocketMux` Pattern A opening predicates validate Core setups stack-only).
-     * `PMTU_PROBE (0x4D)`: `[0x4D | token:8B | probe_wire_len:u16 BE | zero_padding...]` padded to exact `probe_wire_len`.
-     * `PMTU_ACK (0x4E)`: `[0x4E | token:8B | echoed_wire_len:u16 BE]` = exact **`11 B`** minimal unpadded anti-spoof receipt echoing the 64-bit random probe `token` and `probe_wire_len`.
-     * *(Zero-overhead `0 B` data mode is also supported when `0x4D`/`0x4E` are wired directly as a Pattern B `UdpSocketMux` byte-0 companion.)*
+     * `PMTU_DATA (0x01)`: `[0x01 | opaque_inner_payload]` (`1 B` prefix; exposes `strip_pmtu_data(wire: &[u8]) -> Option<&[u8]>` so `UdpSocketMux` Pattern A opening predicates validate Core setups stack-only).
+     * `PMTU_PROBE (0x02)`: `[0x02 | token:8B | probe_wire_len:u16 BE | zero_padding...]` padded to exact `probe_wire_len`.
+     * `PMTU_ACK (0x03)`: `[0x03 | token:8B | echoed_wire_len:u16 BE]` = exact **`11 B`** minimal unpadded anti-spoof receipt echoing the 64-bit random probe `token` and `probe_wire_len`.
+     * *(Zero-overhead `0 B` data mode is also supported when `0x02`/`0x03` are wired directly as a Pattern B `UdpSocketMux` extension companion.)*
    * **RFC 8899 Algorithm & Defaults:** `BASE -> SEARCHING -> SEARCH_COMPLETE -> ERROR` state machine driven by injected `Clock` + `TaskSpawner`; step/binary search across `[DATAGRAM_MTU (1232), inner.caps().mtu().saturating_sub(1)]` with **`16 B` granularity**; `max_probes = 3`, `probe_timeout = 500 ms`, `reprobe_interval = 30 s`, `blackhole_threshold = 3` consecutive probe/validation losses dropping cleanly back to `DATAGRAM_MTU` (`1232 B`).
    * **Composable Both Below AND Above `NoiseLink` (Zero Core PR):** Publishes verified PLPMTU via its own fresh `(MtuSender, MtuWatch)` initialized conservatively at `DATAGRAM_MTU` (`1232 B`) -> `ChannelCaps::dynamic(DATAGRAM_MTU, false, pmtu_watch)`. When stacked above `NoiseLink<UdpCarrier>` with `UdpMtuMode::InterfaceCeiling` (`1472 B` IPv4), `inner.caps().mtu()` automatically evaluates to `1472 - 29 = 1443 B`, letting `PmtuCarrier` probe encrypted frames up to `1442 B` cleanly with zero Core PR and zero byte-peeking! Delegates `inner.link_id()` unchanged and adjusts inner `MtuTooSmall(m)` to `m.saturating_sub(1)` in inline mode.
 
-5. **`DgramOverStreamCarrier` / `DgramOverStreamListener` (`dgram-over-stream` feature — Explicit Cross-Plane `Stream -> Datagram`, `0x44..=0x45` + `0x4F`):**
+5. **`DgramOverStreamCarrier` / `DgramOverStreamListener` (`dgram-over-stream` feature — Explicit Cross-Plane `Stream -> Datagram`, `"confluence-std-dgram-over-stream-v1"`, local `0x01..=0x03`):**
    * **Decoupled `ChannelCaps` Export:** Exports **`ChannelCaps::fixed(max_dgram, !dropping_enabled)`** (decoupled from inner Stream chunk MTU, which may be `< 1155 B`, because the stream underlay frames arbitrary-length discrete datagrams up to `max_dgram >= DATAGRAM_MIN_MTU`). Sets `reliable_underlay = false` whenever TTL shedding, drop-tail queueing, or lane replacement is active, and `true` only in strict non-dropping mode. Assigns one stable `LinkId::allocate()` per peer lane pool.
    * **Multi-Lane Striping & Anti-HoL Protocol:**
      * Opens $K \in 2..=6$ parallel underlying streams (default **`4`**, staggered ramp-up from 1 -> $K$ as traffic requires; optional `K = 1` single-lane mode). Safe under Core's `REPLAY_WINDOW_PACKETS = 64` reordering window.
-     * `STRIPE_BIND (0x45)`: `[0x45 | pool_id:16B | lane_id:1B | generation:4B]` (`22 B` lane association preamble sent once per opened lane).
-     * `DG_OVER_ST_FRAME (0x44)`: `[0x44 | len:u16 BE | tx_ts_ms:u16 BE | opaque_datagram]` (`5 B` per-frame header carrying wrapping `u16` sender millisecond timestamp).
-     * `DG_OVER_ST_PING_PONG (0x4F)`: `[0x4F | is_pong:1B | nonce:8B]` (`10 B`) lane liveness probe driven by injected `Clock`.
+     * `STRIPE_BIND (0x02)`: `[0x02 | pool_id:16B | lane_id:1B | generation:4B]` (`22 B` lane association preamble sent once per opened lane).
+     * `DG_OVER_ST_FRAME (0x01)`: `[0x01 | len:u16 BE | tx_ts_ms:u16 BE | opaque_datagram]` (`5 B` per-frame header carrying wrapping `u16` sender millisecond timestamp).
+     * `DG_OVER_ST_PING_PONG (0x03)`: `[0x03 | is_pong:1B | nonce:8B]` (`10 B`) lane liveness probe driven by injected `Clock`.
      * **Sender Pacing & Freshness:** Bounded **`64`-packet** per-peer TX queue (returning `TrySendError::WouldBlock` on full), **`150 ms`** pre-write freshness TTL dropping stale queued packets before lane transmission, and EWMA / least-loaded lane selection.
      * **Clock-Sync-Free Receiver Relative-Delay Shedding & Lane Replacement:** Tracks rolling minimum `(rx_mono_ms - tx_ts_ms)` baseline per pool (requiring zero cross-node clock sync) to shed excessively delayed datagrams from stalled lanes cleanly, and replaces any lane stalled past **`4 s`** with an incremented `generation: u32` in `STRIPE_BIND`. Never parses Core headers.
 
-6. **`StreamOverDgramCarrier` / `StreamOverDgramListener` (`stream-over-dgram` feature — Explicit Cross-Plane `Datagram -> Stream`, `0x48..=0x4B`):**
-   * **Concrete 5-Frame Wire Spec:**
-     * `SYN` / `SYN_ACK (0x48)`: `[0x48 | flags:1B (bit0=ACK) | conn_id:4B | isn:4B | win:4B | mss:2B]` (`16 B`) — 3-way handshake (`SYN -> SYN_ACK -> ACK`) with `5 s` connect timeout on injected `Clock`.
-     * `DATA (0x49)`: `[0x49 | flags:1B (bit0=FIN) | conn_id:4B | byte_seq:4B | len:2B | payload...]` (`12 B` header; `FIN` bit signals half-close at `byte_seq + len`).
-     * `ACK (0x4A)`: `[0x4A | sack_count:1B | conn_id:4B | cum_ack:4B | rcv_win:4B | (sack_start:4B, sack_end:4B)*]` (`14 B + 8*N` bytes, up to `4` SACK blocks).
-     * `RST (0x4B)`: `[0x4B | reason:1B | conn_id:4B | byte_seq:4B]` (`10 B`) — immediate connection abort.
+6. **`StreamOverDgramCarrier` / `StreamOverDgramListener` (`stream-over-dgram` feature — Explicit Cross-Plane `Datagram -> Stream`, `"confluence-std-stream-over-dgram-v1"`, local `0x01..=0x04`):**
+   * **Concrete 4-Opcode Wire Spec:**
+     * `SYN` / `SYN_ACK (0x01)`: `[0x01 | flags:1B (bit0=ACK) | conn_id:4B | isn:4B | win:4B | mss:2B]` (`16 B`) — 3-way handshake (`SYN -> SYN_ACK -> ACK`) with `5 s` connect timeout on injected `Clock`.
+     * `DATA (0x02)`: `[0x02 | flags:1B (bit0=FIN) | conn_id:4B | byte_seq:4B | len:2B | payload...]` (`12 B` header; `FIN` bit signals half-close at `byte_seq + len`).
+     * `ACK (0x03)`: `[0x03 | sack_count:1B | conn_id:4B | cum_ack:4B | rcv_win:4B | (sack_start:4B, sack_end:4B)*]` (`14 B + 8*N` bytes, up to `4` SACK blocks).
+     * `RST (0x04)`: `[0x04 | reason:1B | conn_id:4B | byte_seq:4B]` (`10 B`) — immediate connection abort.
    * **32-Bit Byte-Offset Sequence Numbers & Live-PMTU Re-Segmentation:** Unacked outbound bytes live in a contiguous byte ring indexed by wrapping 32-bit `byte_seq` offsets rather than frozen packet buffers. Whenever `inner.caps().mtu_watch().changed()` drops mid-stream, retransmissions and new segments dynamically **re-segment** to `live_mtu.saturating_sub(12)` — completely eliminating PMTU-shrink deadlocks!
    * **Loss Recovery, Congestion Control & Lifecycle:** Jacobson/Karels SRTT/RTTVAR RTO (`min = 50 ms`, `max = 5 s`, `init = 200 ms`), 3-SACK fast retransmit, AIMD congestion window, delayed ACK (`10 ms` or every `2` full segments), `15 s` idle timeout with keepalives, clean `FIN`-ACK completion in `StreamWrite::poll_shutdown`, driven strictly by injected `Clock` + `TaskSpawner`, exporting `ChannelCaps::fixed(STREAM_CHUNK as u16, true)`.
 
@@ -373,26 +373,26 @@ Strictly separates **Passive Relay** from **Active Transit** per Core Invariant 
 
 * **Architectural Decoupling (Runtime-Agnostic Core + Optional Socket Adapter):**
   * Default `confluence-std-relay` is **100% runtime-agnostic (`#![forbid(unsafe_code)]`, zero `tokio`, zero OS sockets)**. All presence tables, Noise_IK registration, cookie challenges, replay caches, standby stream pools, datagram bindings, and Seam 4 `StreamTransitHandler` / `DatagramTransitHandler` implementations depend only on `confluence-core` (`Runtime`, Seam 1, Seam 4, `PublicKey::scope_kid()`, `Authorizer`, `TransitRevoker`) and `confluence-std-util`.
-  * The optional `net` feature registers the relay's byte-0 handlers (`0x50..=0x59`) onto `confluence-std-net`'s `UdpSocketMux` and `SharedStreamDemuxListener`.
+  * The optional `net` feature registers the relay's `0xFF` `"confluence-std-relay-v1"` extension handlers (local opcodes `0x01..=0x0B`) onto `confluence-std-net`'s `UdpSocketMux` and `SharedStreamDemuxListener`.
 * **Structurally Zero Outbound Dialing:**
   * `RelayServer` holds **no** `StreamCarrier` and **no** `DatagramCarrier` capable of dialing arbitrary peer addresses — it can only accept inbound connections/packets from NAT-traversing passive clients and match them to inbound Core transit opens.
 * **Mandatory Separate Registration `Authorizer` & Stateless Flood Defense:**
   * `RelayServer` requires a dedicated **registration `Authorizer`** (distinct from the Core Scope's transit `Authorizer`!) evaluating whether a passive client is permitted to claim a presence slot — preventing open relay registration DoS and memory/FD exhaustion.
   * **Explicit Distinct Domain Separation Strings** (disjoint from Core v1 and `NoiseLink`):
     * `"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-relay-v1"` — registration `Noise_IK` handshake;
-    * `"confluence-relay-v1-mac1"` — pre-DH `mac1` on `RELAY_HELLO (0x50)` / `RELAY_REGISTER (0x52)`;
+    * `"confluence-relay-v1-mac1"` — pre-DH `mac1` on `RELAY_HELLO (0x01)` / `RELAY_REGISTER (0x03)`;
     * `"confluence-relay-v1-wake"` — authenticated stream activation MAC derivation;
     * `"confluence-relay-v1-unreg"` — authenticated presence withdrawal MAC derivation.
-  * **Stateless Cookie Challenge & Replay Protection:** Under registration load, `RELAY_CHALLENGE (0x51)` emits a stateless **XChaCha20-Poly1305** encrypted cookie bound to the client's canonical source tag (rotating server cookie secret on injected `Clock`). Registration enforces `SetupReplay`-equivalent ephemeral deduplication + `±30 s` wall-clock timestamp freshness via injected `WallClock` / `Clock`.
-  * **Single Forward-Secret Noise Msg 2 Reply & Ownership Isolation:** `RELAY_REGISTER_OK (0x53)` returns the single forward-secret `Noise_IK` Message 2 reply establishing per-presence session keys for keepalives, activation MACs, NAT rebinds, and deregistration. Presence slots are bound strictly to the registering client's `PublicKey` (default target suffix: `PublicKey::scope_kid()` lowercase hex); no distinct or unauthenticated keypair can overwrite, hijack, or deregister an active presence.
+  * **Stateless Cookie Challenge & Replay Protection:** Under registration load, `RELAY_CHALLENGE (0x02)` emits a stateless **XChaCha20-Poly1305** encrypted cookie bound to the client's canonical source tag (rotating server cookie secret on injected `Clock`). Registration enforces `SetupReplay`-equivalent ephemeral deduplication + `±30 s` wall-clock timestamp freshness via injected `WallClock` / `Clock`.
+  * **Single Forward-Secret Noise Msg 2 Reply & Ownership Isolation:** `RELAY_REGISTER_OK (0x04)` returns the single forward-secret `Noise_IK` Message 2 reply establishing per-presence session keys for keepalives, activation MACs, NAT rebinds, and deregistration. Presence slots are bound strictly to the registering client's `PublicKey` (default target suffix: `PublicKey::scope_kid()` lowercase hex); no distinct or unauthenticated keypair can overwrite, hijack, or deregister an active presence.
 * **Named Transit Exposure & Instant Circuit Revocation via `TransitRevoker`:**
   * Exposes Stream and Datagram presence pools strictly as Seam 4 `StreamTransitHandler` (`PassiveStreamTransit`) and `DatagramTransitHandler` (`PassiveDatagramTransit`), published via `scope.publish_stream_transit_prefix("relay/", ...)` and `scope.publish_datagram_transit_prefix("relay/", ...)`.
-  * Passing `guard.revoker()` (`Option<TransitRevoker>`) into the relay registry ensures that whenever a passive client sends authenticated `RELAY_DEREGISTER (0x55)` (`"confluence-relay-v1-unreg"`), drops its control link, or expires its keepalive TTL on the injected `Clock`, the relay **immediately invokes `revoker.revoke_target(suffix)`** — terminating only active Core circuits targeting that exact withdrawn presence without disturbing any sibling presences!
+  * Passing `guard.revoker()` (`Option<TransitRevoker>`) into the relay registry ensures that whenever a passive client sends authenticated `RELAY_DEREGISTER (0x06)` (`"confluence-relay-v1-unreg"`), drops its control link, or expires its keepalive TTL on the injected `Clock`, the relay **immediately invokes `revoker.revoke_target(suffix)`** — terminating only active Core circuits targeting that exact withdrawn presence without disturbing any sibling presences!
 * **Blind Forwarding, Authenticated Activation, NAT Rebind & Pool Bounds:**
-  * **Stream Plane:** Passive clients maintain a bounded standby pool (**`target_standby = 4`**, **`max_standby_per_target = 16`**, plus periodic `Clock`-driven idle sweep) checked in with `RELAY_STREAM_CLAIM (0x56)`. On `PassiveStreamTransit::open(target, auth)`, the relay pops one idle stream, writes the **authenticated 17-byte `RELAY_STREAM_ACTIVATE (0x57)`** (`[0x57 | mac:16B]` derived under `"confluence-relay-v1-wake"` + stream claim nonce), and hands the raw stream immediately to Core as `BoxedStream`. Core writes raw `SETUP_FWD (0x11)` afterward; the passive client verifies and consumes the 17-byte activation header and feeds the untouched stream directly into `Node::accept_stream`!
-  * **Datagram Plane:** Passive clients establish and refresh NAT pinholes via `RELAY_DG_BIND (0x58)` and `RELAY_KEEPALIVE (0x54)`.
-    * **NAT-Rebind Handling:** An authenticated `RELAY_DG_BIND (0x58)` carrying a valid control MAC and higher monotonic sequence atomically updates the presence's remote `SocketAddr` without tearing down active Core circuits.
-    * **Multiplexed Envelope & Exact `TrySendError` Rollback:** `RELAY_DG_FORWARD (0x59)` frames packets as `[0x59 | binding_id:4B | opaque_dgram]` (`5 B` overhead, subtracted via `ChannelCaps::with_overhead(5)`). On inner `try_send` failure, the relay strips the `5 B` header restoring exact `payload()`, `headroom()`, and `tailroom()`, and transforms inner `MtuTooSmall(m)` to **`MtuTooSmall(m.saturating_sub(5))`**.
+  * **Stream Plane:** Passive clients maintain a bounded standby pool (**`target_standby = 4`**, **`max_standby_per_target = 16`**, plus periodic `Clock`-driven idle sweep) checked in with `RELAY_STREAM_CLAIM (0x07)`. On `PassiveStreamTransit::open(target, auth)`, the relay pops one idle stream, writes the **authenticated 17-byte `RELAY_STREAM_ACTIVATE (0x08)`** (`[0x08 | mac:16B]` derived under `"confluence-relay-v1-wake"` + stream claim nonce), and hands the raw stream immediately to Core as `BoxedStream`. Core writes raw `SETUP_FWD (0x11)` afterward; the passive client verifies and consumes the 17-byte activation header and feeds the untouched stream directly into `Node::accept_stream`!
+  * **Datagram Plane:** Passive clients establish and refresh NAT pinholes via `RELAY_DG_BIND (0x09)` and `RELAY_KEEPALIVE (0x05)`.
+    * **NAT-Rebind Handling:** An authenticated `RELAY_DG_BIND (0x09)` carrying a valid control MAC and higher monotonic sequence atomically updates the presence's remote `SocketAddr` without tearing down active Core circuits.
+    * **Multiplexed Envelope & Exact `TrySendError` Rollback:** `RELAY_DG_FORWARD (0x0A)` frames packets as `[0x0A | binding_id:4B | opaque_dgram]` (`5 B` overhead, subtracted via `ChannelCaps::with_overhead(5)`). On inner `try_send` failure, the relay strips the `5 B` header restoring exact `payload()`, `headroom()`, and `tailroom()`, and transforms inner `MtuTooSmall(m)` to **`MtuTooSmall(m.saturating_sub(5))`**.
     * **Optional 0-Byte Direct-Link Mode:** When a presence owns a dedicated unshared UDP link/socket, forwards opaque Core `PacketBuf`s directly with `0 B` overhead.
 * **Client-Side Passive Connector (`PassivePresenceClient`, `client` feature):**
   * Runtime-agnostic background task (`Runtime` clock + spawner) managing registration, **`RelayStartup::{Degraded (default), Strict}`** (`probe_only` flag, `10 s` initial registration timeout), exponential reconnect backoff, standby stream replenishment, NAT keepalives, NAT-rebind updates, direct handoff of activated streams/links into `Node::accept_stream` / `Node::attach_datagram`, and lock-free **`RelayLinkStats`** telemetry.
@@ -562,98 +562,36 @@ flowchart LR
 
 ---
 
-## 5. Reference Wire & Byte-0 Opcode Allocation Registry
+## 5. Reference Wire Demux & `0xFF` Extension Envelope
 
-### 5.1 Complete Byte-0 Space Map
+### 5.1 Byte-0 Space Map & `0xFF` Extension Multiplexing
 
-All non-Core protocols demonstrated in `std` occupy strictly non-overlapping byte-0 opcodes in `0x40..=0x7F`, leaving `0x00..=0x03` free for STUN/ICE, `0x10..=0x3F` conservatively reserved for Confluence Core v1 (plus the special TLS `0x16` Stream-plane rule), and `0x80..=0xFF` completely unallocated for third-party outer crates.
+`std` protocols do **not** reserve a dedicated global byte-0 opcode range. Instead, `confluence-std-net` provides a universal `0xFF` extension demuxer (`EXTENSION_ESCAPE = 0xFF`) that all `std` and third-party extensions share collision-free:
+
+```text
+[ 0xFF | ext_id: 8 B | inner_payload... ]
+```
+
+where `ext_id = BLAKE3_derive_key("confluence-ext-v1", ext_name.as_bytes())[0..8]` and `inner_payload[0]` is the extension's own local opcode (`0x00..=0xFF`). On shared ports, `UdpSocketMux` and `SharedStreamDemuxListener` prepend/strip the 9-byte `[0xFF | ext_id]` envelope transparently so each `std` and third-party protocol stays completely self-contained.
 
 | Byte-0 Range | Owner / Protocol | `wire::outer::is_core(b)` | Plane / Coexistence Notes |
 | --- | --- | --- | --- |
-| `0x00..=0x03` | **STUN / ICE** (RFC 5389/8489) | `false` | Left completely free for NAT traversal / ICE coexistence on shared UDP sockets. |
-| `0x04..=0x0F` | *(unassigned external space)* | `false` | Unused by Core and `std`. |
-| `0x10` | *(reserved Core v1 block)* | `false` | Conservatively avoided by `std` (`0x10..=0x3F` left exclusively for Core v1). |
-| `0x11..=0x16` | **Confluence Core v1 Setup** (`0x11` `SETUP_FWD`, `0x15` `SETUP_FRAG`, etc.) | **`true`** | **TLS `0x16` Stream Rule:** On Datagram, `0x16` is Core `SETUP_FRAG_ACK` (`is_datagram(0x16) == true`). On Stream, `is_stream(0x16) == false && is_reserved(0x16) == false`; shared Stream listeners guard non-Core routes with `!is_stream(b) && !is_reserved(b)` and match TLS ClientHello (`0x16`) before fallback rules. |
-| `0x17..=0x1F` | *(reserved Core v1 block)* | `false` | Conservatively avoided by `std`. |
+| `0x00..=0x03` | **STUN / ICE** (RFC 5389/8489) | `false` | Raw non-Core byte-0 handler space for NAT traversal / ICE coexistence on shared UDP sockets. |
+| `0x11..=0x16` | **Confluence Core v1 Setup** (`0x11` `SETUP_FWD`, `0x15` `SETUP_FRAG`, etc.) | **`true`** | **TLS `0x16` Stream Rule:** On Datagram, `0x16` is Core `SETUP_FRAG_ACK` (`is_datagram(0x16) == true`). On Stream, `is_stream(0x16) == false && is_reserved(0x16) == false`; shared Stream listeners guard non-Core raw routes with `!is_stream(b) && !is_reserved(b) && b != 0xFF` and match TLS ClientHello (`0x16`). |
 | `0x20..=0x27` | **Confluence Core v1 Datagram** (`0x20`, `0x23..=0x27`; `0x21..=0x22` `is_reserved`) | **`true`** | Owned exclusively by Core (`is_core == true`). |
-| `0x28..=0x2F` | *(reserved Core v1 block)* | `false` | Conservatively avoided by `std`. |
 | `0x30..=0x35` | **Confluence Core v1 Stream** (`0x30`, `0x33..=0x35`; `0x31..=0x32` `is_reserved`) | **`true`** | Owned exclusively by Core (`is_core == true`). |
-| `0x36..=0x3F` | *(reserved Core v1 block)* | `false` | Conservatively avoided by `std`. |
-| **`0x40`** | `std-transport`: `NOISE_LINK_HS_INIT` | `false` | Link-layer `Noise_IK` handshake Message 1 + pre-DH `mac1` (Stream & Datagram). |
-| **`0x41`** | `std-transport`: `NOISE_LINK_HS_RESP` | `false` | Link-layer `Noise_IK` handshake Message 2 reply (Stream & Datagram). |
-| **`0x42`** | `std-transport`: `NOISE_LINK_DATA` | `false` | Datagram-only AEAD-sealed opaque payload (`13 B` header + `16 B` tag = `29 B`). *(Stream uses `[len:u16 \| ct \| tag]` = `18 B` post-handshake.)* |
-| **`0x43`** | `std-transport`: `NOISE_LINK_REKEY` | `false` | Datagram-only encrypted keepalive / `sid:4B` rekey rotation trigger. |
-| **`0x44`** | `std-transport`: `DG_OVER_ST_FRAME` | `false` | `DgramOverStream` framed opaque datagram (`[0x44 \| len:u16 BE \| tx_ts_ms:u16 BE \| body]`). |
-| **`0x45`** | `std-transport`: `STRIPE_BIND` | `false` | `DgramOverStream` multi-lane association preamble (`[0x45 \| pool_id:16B \| lane_id:1B \| gen:4B]`). |
-| **`0x46`** | `std-transport`: `MUX_ST_FRAME` | `false` | `MuxStreamCarrier` substream open/data/window/fin/rst frame (`12 B` header). |
-| **`0x47`** | `std-transport`: `MUX_ST_PING` | `false` | `MuxStreamCarrier` keepalive ping/pong frame. |
-| **`0x48`** | `std-transport`: `ST_OVER_DG_SYN` | `false` | `StreamOverDgram` ARQ `SYN` / `SYN_ACK` 3-way handshake frame (`16 B`). |
-| **`0x49`** | `std-transport`: `ST_OVER_DG_DATA` | `false` | `StreamOverDgram` ARQ 32-bit byte-offset data segment + `FIN` flag (`12 B` header). |
-| **`0x4A`** | `std-transport`: `ST_OVER_DG_ACK` | `false` | `StreamOverDgram` cumulative ACK + SACK blocks + receive window (`14 B + 8*N`). |
-| **`0x4B`** | `std-transport`: `ST_OVER_DG_RST` | `false` | `StreamOverDgram` immediate connection reset (`10 B`). |
-| **`0x4C`** | `std-transport`: `PMTU_DATA` | `false` | `PmtuCarrier` inline pass-through data tag (`1 B` overhead). |
-| **`0x4D`** | `std-transport`: `PMTU_PROBE` | `false` | `PmtuCarrier` RFC 8899 padded probe (`[0x4D \| token:8B \| probe_wire_len:2B \| padding]`). |
-| **`0x4E`** | `std-transport`: `PMTU_ACK` | `false` | `PmtuCarrier` anti-spoof probe receipt (`[0x4E \| token:8B \| echoed_wire_len:2B]` = `11 B`). |
-| **`0x4F`** | `std-transport`: `DG_OVER_ST_PING_PONG` | `false` | `DgramOverStream` per-lane liveness `PING`/`PONG` (`[0x4F \| is_pong:1B \| nonce:8B]` = `10 B`). |
-| **`0x50`** | `std-relay`: `RELAY_HELLO` | `false` | Passive relay client initial `Noise_IK` hello + pre-DH `mac1`. |
-| **`0x51`** | `std-relay`: `RELAY_CHALLENGE` | `false` | Passive relay stateless XChaCha20-Poly1305 anti-spoof cookie challenge. |
-| **`0x52`** | `std-relay`: `RELAY_REGISTER` | `false` | Passive relay authenticated `Noise_IK` presence registration (with optional cookie + timestamp). |
-| **`0x53`** | `std-relay`: `RELAY_REGISTER_OK` | `false` | Passive relay single forward-secret `Noise_IK` Msg 2 reply + presence TTL. |
-| **`0x54`** | `std-relay`: `RELAY_KEEPALIVE` | `false` | Passive relay authenticated NAT pinhole / lease heartbeat. |
-| **`0x55`** | `std-relay`: `RELAY_DEREGISTER` | `false` | Passive relay authenticated withdrawal (`"confluence-relay-v1-unreg"`, triggers `TransitRevoker::revoke_target`). |
-| **`0x56`** | `std-relay`: `RELAY_STREAM_CLAIM` | `false` | Passive relay standby stream pool check-in (Stream plane). |
-| **`0x57`** | `std-relay`: `RELAY_STREAM_ACTIVATE` | `false` | Passive relay authenticated 17-byte activation marker (`[0x57 \| mac:16B]`, `"confluence-relay-v1-wake"`) preceding raw Core `SETUP_FWD`. |
-| **`0x58`** | `std-relay`: `RELAY_DG_BIND` | `false` | Passive relay authenticated datagram binding / atomic NAT-rebind update. |
-| **`0x59`** | `std-relay`: `RELAY_DG_FORWARD` | `false` | Passive relay multiplexed datagram envelope (`[0x59 \| binding_id:4B \| opaque_dgram]`, `5 B` overhead). |
-| **`0x5A..=0x5F`** | `std-relay`: *(reserved)* | `false` | Reserved for future `confluence-std-relay` control extensions. |
-| **`0x60`** | `std-net`: `NET_NAT_KEEPALIVE` | `false` | Minimal 1-byte UDP NAT pinhole keepalive consumed by `UdpSocketMux`. |
-| **`0x61..=0x6F`** | `std-net`: *(reserved)* | `false` | Reserved for `confluence-std-net` transport diagnostics. |
-| `0x70..=0x7F` | *(reserved `std` expansion)* | `false` | Reserved for future `std` reference protocols. |
-| **`0x80..=0xFF`** | **Open Third-Party Outer Space** | `false` | Guaranteed 128-value collision-free space for third-party & custom application outer protocols. |
+| `0x40..=0xFE` | *(open raw non-Core byte-0 space)* | `false` | Available for raw unencapsulated coexisting external protocols via `register_byte_route` / `register_non_core_handler`. |
+| **`0xFF`** | **Universal Extension Escape (`EXTENSION_ESCAPE`)** | `false` | Collision-free `0xFF | ext_id:8B` demux envelope shared equally by `std-transport` (`"confluence-std-noise-v1"`, `"confluence-std-dgram-over-stream-v1"`, `"confluence-std-mux-v1"`, `"confluence-std-stream-over-dgram-v1"`, `"confluence-std-pmtu-v1"`), `std-relay` (`"confluence-std-relay-v1"`), `std-net` (`"confluence-std-net-keepalive-v1"`), and arbitrary third-party extensions. |
 
-### 5.2 Compile-Time Disjointness Proof & Opaque-Layering Rules
+### 5.2 Compile-Time Disjointness & Opaque-Layering Rules
 
-Every `std` crate defining outer wire opcodes includes a `const` verification block evaluated at compile time against `confluence_core::wire::outer`:
-
-```rust
-use confluence_core::wire::outer::{is_core, is_datagram, is_reserved, is_stream};
-
-const STD_OPCODES: &[u8] = &[
-    // confluence-std-transport
-    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
-    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
-    // confluence-std-relay
-    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
-    // confluence-std-net
-    0x60,
-];
-
-const _: () = {
-    let mut i = 0;
-    while i < STD_OPCODES.len() {
-        let op = STD_OPCODES[i];
-        // Disjoint from Core v1, conservative 0x10..=0x3F block, STUN 0x00..=0x03, and TLS 0x16.
-        assert!(!is_core(op));
-        assert!(!is_datagram(op));
-        assert!(!is_stream(op));
-        assert!(!is_reserved(op));
-        assert!(op >= 0x40 && op <= 0x7F);
-        // Pairwise uniqueness across the entire std suite.
-        let mut j = i + 1;
-        while j < STD_OPCODES.len() {
-            assert!(op != STD_OPCODES[j]);
-            j += 1;
-        }
-        i += 1;
-    }
-};
-```
+`confluence-std-util::opcodes` verifies at compile time that `EXTENSION_ESCAPE` (`0xFF`) and STUN (`0x00..=0x03`) are disjoint from `confluence_core::wire::outer` and TLS (`0x16`). Protocols that can multiplex raw Core frames alongside control frames on a dedicated link (such as `confluence-std-relay`'s `DirectZeroOverhead` mode) additionally prove at compile time that their local opcodes (`0x01..=0x0F`) are disjoint from `wire::outer::is_core` and `EXTENSION_ESCAPE`.
 
 **Opaque-Layering Guarantees (Zero Peeking Across Layers):**
 
 1. **Encapsulating Wrappers Never Inspect Inner Bytes:** `NoiseLink`, `TlsStream`, `MuxStream`, `DgramOverStream`, `StreamOverDgram`, and `PmtuCarrier` treat every inner payload byte as opaque binary data — they never read byte 0 of Core frames, never parse CIDs, and never decode `SETUP_FWD`.
 2. **Shared-Socket Demuxers Read Strictly Byte 0 (+ Core's `precheck_datagram_setup` / Pattern A Predicates):** `UdpSocketMux` and `SharedStreamDemuxListener` classify exclusively on byte 0 using `wire::outer::*` and call Core's public `precheck_datagram_setup(&pkt)` (or a Pattern A listener's stack-only `opening_predicate(&wire)`) for unknown UDP sources; they never parse post-opening Core frames or steady-state CIDs.
-3. **Passive Relay Never Inspects Core Payloads:** Once the 17-byte `RELAY_STREAM_ACTIVATE (0x57)` header is verified and consumed on a pooled passive stream or `RELAY_DG_FORWARD (0x59)`'s 5-byte envelope is stripped, the relay never inspects the forwarded Core bytes; Core performs direct end-to-end and per-hop `Noise_IK` auth independently.
+3. **Passive Relay Never Inspects Core Payloads:** Once the 17-byte `RELAY_STREAM_ACTIVATE (0x08)` header is verified and consumed on a pooled passive stream or `RELAY_DG_FORWARD (0x0A)`'s 5-byte envelope is stripped, the relay never inspects the forwarded Core bytes; Core performs direct end-to-end and per-hop `Noise_IK` auth independently.
 
 ---
 
@@ -708,7 +646,7 @@ Every reference example compiles against the exact same public `confluence-core`
 | **`00-pure-core-minimal`** | **`confluence-core` ONLY** *(zero `std` crates!)* | Proves `confluence-core` is 100% self-sufficient with ~50 lines of inline `Clock`/`TaskSpawner`, in-process carrier, `Authorizer`, and `StreamEndpointHandler`. |
 | **`01-direct-no-host`** | `confluence-core`, `std-tokio`, `std-net`, `std-policy`, `std-edge` *(NO `std-host`!)* | Proves `confluence-std-host` is strictly optional; embeds `Node`, `ScopeInstance`, TCP/UDP carriers (`serve_on_node`), ACL+QoS, and TCP/UDP forwarders directly. |
 | **`02-multihop-stacked-transport`** | `std-tokio`, `std-net`, `std-transport` (`noise`, `pmtu`, `dgram-over-stream`, `stream-over-dgram`, `mux`), `std-routing` (`failover`, `racer`) | Exercises A -> H0 -> B over stacked `PmtuCarrier<NoiseLink<UdpSocketMux>>`, cross-plane adapters, `EMSGSIZE` live clamping, `PathRacer` Happy Eyeballs with zero destination side effects on losing paths, and `HopRejected` hop-specific cooldowns. |
-| **`03-passive-relay-nat`** | `std-tokio`, `std-net`, `std-relay` (`server`, `client`, `net`), `std-policy` | Exercises blind passive relay behind a shared UDP+TCP port (`0x50..=0x59` demuxed alongside Core `0x11`/`0x15`), separate registration `Authorizer`, zero outbound dialing, `PublicKey::scope_kid()` targeting, NAT rebind, and instant revocation via `TransitRevoker::revoke_target`. |
+| **`03-passive-relay-nat`** | `std-tokio`, `std-net`, `std-relay` (`stream`, `datagram`, `net`), `std-policy` | Exercises blind passive relay behind a shared UDP+TCP port (`0xFF` `"confluence-std-relay-v1"` extension demuxed alongside Core `0x11`/`0x15`), separate registration `Authorizer`, zero outbound dialing, `PublicKey::scope_kid()` targeting, NAT rebind, and instant revocation via `TransitRevoker::revoke_target`. |
 | **`04-open-host-multiscope`** | `std-host` + opt-in bundles + **inline custom 3rd-party plugins** | Exercises `prepare()` (`--check`) + transactional `start()`, mounts 2 unlinkable Trust Scopes on one `Node`, registers custom third-party byte-0 ingress handlers (TLS `0x16` + custom `0x80` probe) in `IngressDemuxRegistry`, demonstrates `StaticTransit<SharedStreamCarrier>`, `Lease::guards` + `Lease::lease_guards` + `add_revocation_stream` + live `SessionAuth` RBAC downgrade on renewal, `0600` Unix `AdminSocket`, and clean UDP-alive `begin_shutdown_all()` -> `is_drained()`. |
 | **`05-nested-overlay`** | `confluence-core`, `std-edge` (`nested`), `std-tokio` | Mounts an inner `ScopeInstance` directly over outer `E2eDatagram::into_link()` and `NestedE2eStream` (plus server-side Seam 4 bridge), proving zero-cost Core-over-Core plane symmetry, re-copy margin safety, and per-peer `source_tag()` flood-cookie isolation. |
 
@@ -740,7 +678,7 @@ All deterministic tests run under `confluence_core::testing` in `[dev-dependenci
 | **`ADV-04`** | `std-transport` | **`StreamOverDgram` Live-PMTU Shrink Re-Segmentation:** Drops live inner `MtuWatch` mid-transfer (`1440 B -> 1200 B`) with unacked bytes in flight -> 32-bit byte-offset retransmission re-segments cleanly to the narrower MSS with zero deadlock, completing ordered delivery and `FIN`-ACK `poll_shutdown`. |
 | **`ADV-05`** | `std-transport` | **`DgramOverStream` Multi-Lane HoL Mitigation & `NoiseLink` Rollback:** Stalls 1 of 4 lanes past `4 s` -> sender drops expired `> 150 ms` frames, sibling lanes continue uninterrupted, stalled lane replaces cleanly with incremented `generation`; separately verifies `NoiseLink` `TrySendError` restores exact `payload()`/`headroom()`/`tailroom()`, never reuses ChaCha20 nonces across retries, and never marks outbound wire packets sensitive. |
 | **`ADV-06`** | `std-policy` | **125-Byte Capability Token & Atomic Dual-Bucket QoS:** Verifies `verify_strict` signature check, implicit `(verifier_scope_kid, subject_pk)` transcript binding (cross-scope/cross-peer replay fails), contradictory flag rejection (`wildcard && prefix`, 0 plane/kind bits), per-peer serial watermark CRL, atomic byte+packet bucket check (no partial token burn), `CoreError::Busy` (never `Revoked`) on stream delay `> 2 s`, and `ConcurrencyLimiter` zero-count entry cleanup on `Drop`. |
-| **`ADV-07`** | `std-relay` | **Relay Registration DoS Defense, Activation MAC & NAT Rebind:** Unapproved client rejected by separate registration `Authorizer`; load triggers stateless XChaCha20-Poly1305 cookie challenge; forged `0x57` stream activation MAC rejected before `Node::accept_stream`; authenticated `0x58` NAT rebind migrates client `SocketAddr` without dropping active Core circuits; `0x55` deregister immediately triggers `TransitRevoker::revoke_target`. |
+| **`ADV-07`** | `std-relay` | **Relay Registration DoS Defense, Activation MAC & NAT Rebind:** Unapproved client rejected by separate registration `Authorizer`; load triggers stateless XChaCha20-Poly1305 cookie challenge; forged `0x08` stream activation MAC rejected before `Node::accept_stream`; authenticated `0x09` NAT rebind migrates client `SocketAddr` without dropping active Core circuits; `0x06` deregister immediately triggers `TransitRevoker::revoke_target`. |
 | **`ADV-08`** | `std-edge`, `std-routing` | **Nested Overlay Margin Fallback, `E2eStreamIo` & Happy Eyeballs:** Deeply stacked nested packet with insufficient headroom re-buffers safely without closing outer `E2eDatagram`; `NestedE2eStream` isolates inner flood cookies per outer peer; `E2eStreamIo` preserves `CoreError` via `Error::source()`; `FailoverPathSource` probes earliest-expiry candidate when all routes are in cooldown; `PathRacer` launches immediately on early `PathFailure` and halts immediately on `DestinationPolicy`. |
 | **`ADV-09`** | `std-host` | **Transactional Startup Rollback & UDP-Alive Graceful Drain:** `prepare()` (`--check`) performs zero OS binds; `start()` failing on listener #3 rolls back listeners #1–2, drops all `PublishGuard`s, and leaks zero tasks/FDs; `HostRuntime::shutdown()` keeps UDP mux pumps alive during `is_drained()` so peer receives authenticated `DG_CLOSE`/`ST_FIN` frames cleanly. |
 | **`ADV-10`** | `std-host` | **`AdminSocket` `0600` & Peer-UID Enforcement:** Verifies Unix admin socket is created with mode `0600`, rejects oversized `> 1024 B` lines and `> 2 s` stalled writers, and enforces `peer_cred().uid() == socket_metadata.uid()`. |
@@ -754,12 +692,24 @@ The workspace CI pipeline **MUST** fail any pull request that violates the Zero-
 set -euo pipefail
 
 # 1. Zero `test-support` in production `[dependencies]` of any outer crate
-#    (Checked under `--all-features` so no opt-in feature can sneak `test-support` in!)
-if cargo tree --workspace --all-features --edges normal -i confluence-core -f "{p} [{f}]" \
-    | grep -q "test-support"; then
-  echo "FAIL: confluence-core/test-support found in normal [dependencies]" >&2
-  exit 1
-fi
+#    (Checked per outer crate under `--all-features` so no opt-in feature can sneak `test-support` in!)
+for crate in \
+  confluence-std-util \
+  confluence-std-tokio \
+  confluence-std-net \
+  confluence-std-transport \
+  confluence-std-policy \
+  confluence-std-routing \
+  confluence-std-relay \
+  confluence-std-edge \
+  confluence-std-host \
+  confluence-examples; do
+  if cargo tree -p "$crate" --all-features --edges normal -i confluence-core -f "{p} [{f}]" \
+      | grep -q "test-support"; then
+    echo "FAIL: confluence-core/test-support found in normal [dependencies] of $crate" >&2
+    exit 1
+  fi
+done
 
 # 2. Zero `__conformance` imports anywhere in outer crates or examples (including tests!)
 if rg -n "(__conformance|confluence_core::__)" crates/confluence-std-* examples/; then

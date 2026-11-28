@@ -1,0 +1,37 @@
+[package]
+name = "confluence-std-edge"
+description = "Seam 4 application edge adapters (TCP/UDP forwarders, SOCKS5, TUN L3, and Core-over-Core nested overlay) for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tcp-forward = ["dep:tokio", "dep:socket2"]
+udp-forward = ["dep:tokio"]
+socks5 = ["dep:tokio", "dep:socket2"]
+tun-l3 = []
+nested-overlay = []
+full = ["tcp-forward", "udp-forward", "socks5", "tun-l3", "nested-overlay"]
+
+[dependencies]
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+futures-io = "0.3"
+parking_lot = "0.12"
+socket2 = { version = "0.6", optional = true }
+thiserror = "2"
+tokio = { version = "1", optional = true, default-features = false, features = ["io-util", "net", "sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }
+confluence-std-net = { path = "../confluence-std-net", default-features = false, features = ["full"] }
+confluence-std-policy = { path = "../confluence-std-policy", default-features = false, features = ["full"] }
+confluence-std-routing = { path = "../confluence-std-routing", default-features = false }
+confluence-std-tokio = { path = "../confluence-std-tokio", default-features = false }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

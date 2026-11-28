@@ -1,0 +1,57 @@
+[package]
+name = "confluence-std-transport"
+description = "Runtime-agnostic Seam 1 transport wrappers, cross-plane adapters, and RFC 8899 DPLPMTUD for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+noise = [
+    "dep:blake3",
+    "dep:chacha20poly1305",
+    "dep:rand_core",
+    "dep:subtle",
+    "dep:x25519-dalek",
+    "dep:zeroize",
+]
+tls = ["dep:rustls", "dep:rustls-pki-types"]
+mux = ["dep:futures-io", "dep:yamux"]
+dgram-over-stream = ["dep:rand_core"]
+stream-over-dgram = ["dep:rand_core"]
+pmtu = ["dep:rand_core"]
+full = [
+    "noise",
+    "tls",
+    "mux",
+    "dgram-over-stream",
+    "stream-over-dgram",
+    "pmtu",
+]
+
+[dependencies]
+blake3 = { version = "1", default-features = false, features = ["std"], optional = true }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"], optional = true }
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+futures-io = { version = "0.3", optional = true }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+subtle = { version = "2", optional = true }
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
+yamux = { version = "0.14", optional = true }
+zeroize = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }
+confluence-std-net = { path = "../confluence-std-net", default-features = false, features = ["full"] }
+confluence-std-tokio = { path = "../confluence-std-tokio", default-features = false }
+rcgen = "0.13"
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

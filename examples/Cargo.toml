@@ -1,0 +1,54 @@
+[package]
+name = "confluence-examples"
+description = "Reference examples (00-pure-core-minimal .. 05-nested-overlay) and SWAP-01..09 replaceability proof suite"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+confluence-core = { path = "../crates/confluence-core", default-features = false }
+confluence-std-edge = { path = "../crates/confluence-std-edge", default-features = false, features = ["full"] }
+confluence-std-host = { path = "../crates/confluence-std-host", default-features = false, features = ["full"] }
+confluence-std-net = { path = "../crates/confluence-std-net", default-features = false, features = ["full"] }
+confluence-std-policy = { path = "../crates/confluence-std-policy", default-features = false, features = ["full"] }
+confluence-std-relay = { path = "../crates/confluence-std-relay", default-features = false, features = ["full"] }
+confluence-std-routing = { path = "../crates/confluence-std-routing", default-features = false, features = ["full"] }
+confluence-std-tokio = { path = "../crates/confluence-std-tokio", default-features = false }
+confluence-std-transport = { path = "../crates/confluence-std-transport", default-features = false, features = ["full"] }
+confluence-std-util = { path = "../crates/confluence-std-util", default-features = false }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+confluence-core = { path = "../crates/confluence-core", default-features = false, features = ["test-support"] }
+
+[[example]]
+name = "00-pure-core-minimal"
+path = "examples/00_pure_core_minimal.rs"
+
+[[example]]
+name = "01-direct-no-host"
+path = "examples/01_direct_no_host.rs"
+
+[[example]]
+name = "02-multihop-stacked-transport"
+path = "examples/02_multihop_stacked_transport.rs"
+
+[[example]]
+name = "03-passive-relay-nat"
+path = "examples/03_passive_relay_nat.rs"
+
+[[example]]
+name = "04-policy-qos-routing"
+path = "examples/04_policy_qos_routing.rs"
+
+[[example]]
+name = "05-nested-overlay"
+path = "examples/05_nested_overlay.rs"

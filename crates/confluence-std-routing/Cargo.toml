@@ -1,0 +1,27 @@
+[package]
+name = "confluence-std-routing"
+description = "Runtime-agnostic Seam 2 path selection, MTU-aware failover, Happy Eyeballs racing, and DNS path resolution for Confluence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "confluence-core/serde"]
+full = ["serde"]
+
+[dependencies]
+confluence-core = { path = "../confluence-core", default-features = false }
+confluence-std-util = { path = "../confluence-std-util", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+parking_lot = "0.12"
+serde = { version = "1", optional = true, features = ["derive"] }
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }

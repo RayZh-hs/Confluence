@@ -1,0 +1,20 @@
+[package]
+name = "confluence-std-tokio"
+description = "Leaf Tokio runtime adapter implementing Confluence Core Clock and TaskSpawner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+confluence-core = { path = "../confluence-core", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }

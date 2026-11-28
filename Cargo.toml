@@ -1,6 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/confluence-core"]
+members = [
+    "crates/confluence-core",
+    "crates/confluence-std-util",
+    "crates/confluence-std-tokio",
+    "crates/confluence-std-net",
+    "crates/confluence-std-transport",
+    "crates/confluence-std-policy",
+    "crates/confluence-std-routing",
+    "crates/confluence-std-relay",
+    "crates/confluence-std-edge",
+    "crates/confluence-std-host",
+    "examples",
+]
 
 [workspace.package]
 version = "0.1.0"

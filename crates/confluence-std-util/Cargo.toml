@@ -1,0 +1,20 @@
+[package]
+name = "confluence-std-util"
+description = "Runtime-agnostic shared async, pooling, rate-limiting, tagging, and opcode utilities for Confluence std crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+blake3 = { version = "1", default-features = false, features = ["std"] }
+confluence-core = { path = "../confluence-core", default-features = false }
+
+[dev-dependencies]
+confluence-core = { path = "../confluence-core", default-features = false, features = ["test-support"] }

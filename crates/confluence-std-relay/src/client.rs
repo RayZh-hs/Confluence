@@ -8,8 +8,10 @@
 
 use core::fmt;
 #[cfg(feature = "datagram")]
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
+#[cfg(feature = "datagram")]
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -48,14 +50,13 @@ use confluence_std_util::queue::BoundedPacketQueue;
 use confluence_std_util::time::{ExponentialBackoff, JitterMode};
 use parking_lot::Mutex;
 use rand_core::{OsRng, RngCore};
-#[cfg(feature = "datagram")]
 use zeroize::Zeroizing;
 
 #[cfg(feature = "stream")]
 use crate::config::DEFAULT_TARGET_STANDBY;
 use crate::config::{
     DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_REG_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
-    RelayLinkStats, RelayStartup,
+    DEFAULT_TRANSIT_PREFIX, RelayLinkStats, RelayStartup,
 };
 #[cfg(feature = "datagram")]
 use crate::config::{DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MUX_QUEUE_CAP, RelayDgMode};
@@ -63,11 +64,14 @@ use crate::config::{DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MUX_QUEUE_CAP, RelayDgMo
 use crate::crypto::RelaySessionKeys;
 #[cfg(feature = "stream")]
 use crate::crypto::verify_stream_activate_mac;
-use crate::crypto::{RelayKeypair, RelayNoiseInitiator, compute_mac1, is_canonical_public_key};
+use crate::crypto::{
+    RelayKeypair, RelayNoiseInitiator, compute_deregister_mac, compute_mac1,
+    is_canonical_public_key,
+};
 #[cfg(feature = "datagram")]
 use crate::crypto::{
-    compute_deregister_mac, compute_dg_bind_mac, compute_keepalive_mac, compute_mac2,
-    unseal_cookie_challenge, verify_dg_bind_mac, verify_keepalive_mac,
+    compute_dg_bind_mac, compute_keepalive_mac, compute_mac2, unseal_cookie_challenge,
+    verify_dg_bind_mac, verify_keepalive_mac,
 };
 use crate::error::RelayError;
 #[cfg(feature = "stream")]
@@ -84,16 +88,17 @@ use crate::sync::{OneShotSender, oneshot, race2};
 use crate::wire::{
     RELAY_CHALLENGE, RELAY_DG_BIND, RELAY_DG_FLAG_HAS_MAC2, RELAY_DG_FORWARD,
     RELAY_DG_FORWARD_HEADER_LEN, RELAY_ERR, RELAY_FLAG_DIRECT_DG, RELAY_HELLO, RELAY_KEEPALIVE,
-    RELAY_REGISTER, RELAY_REGISTER_OK, encode_deregister, encode_dg_bind, encode_keepalive,
-    parse_challenge, parse_dg_bind, parse_keepalive, prepend_dg_forward_header,
-    strip_dg_forward_header,
+    RELAY_REGISTER, RELAY_REGISTER_OK, encode_dg_bind, encode_keepalive, parse_challenge,
+    parse_dg_bind, parse_keepalive, prepend_dg_forward_header, strip_dg_forward_header,
 };
 #[cfg(feature = "stream")]
 use crate::wire::{
-    RELAY_ERR_LEN, RELAY_FLAG_REPLACE, RELAY_REGISTER_OK_LEN, RELAY_STREAM_ACTIVATE,
-    RELAY_STREAM_ACTIVATE_LEN, RELAY_STREAM_CLAIM,
+    RELAY_FLAG_REPLACE, RELAY_STREAM_ACTIVATE, RELAY_STREAM_ACTIVATE_LEN, RELAY_STREAM_CLAIM,
 };
-use crate::wire::{RELAY_FLAG_PROBE_ONLY, encode_reg_plaintext};
+use crate::wire::{
+    RELAY_ERR_LEN, RELAY_FLAG_PROBE_ONLY, RELAY_REGISTER_OK_LEN, encode_deregister,
+    encode_reg_plaintext,
+};
 
 #[cfg(feature = "stream")]
 const ACCEPT_QUEUE_CAP: usize = 64;
@@ -160,7 +165,12 @@ impl StartupCoordinator {
     fn record_error(&self, err: &RelayError) {
         {
             let mut st = self.state.lock();
-            if !st.ready {
+            if !st.ready
+                && !st
+                    .last_error
+                    .as_ref()
+                    .is_some_and(RelayError::is_terminal_policy)
+            {
                 st.last_error = Some(err.clone());
             }
         }
@@ -283,6 +293,8 @@ pub struct PassiveStreamPoolConfig {
     pub relay_public_key: PublicKey,
     /// Local client identity keypair proving PoP for `target`.
     pub local_keypair: RelayKeypair,
+    /// Named transit prefix used when requesting registration credentials (default: `"relay/"`).
+    pub transit_prefix: String,
     /// Registered target suffix (default: `local_keypair.scope_kid().to_string()`).
     pub target: String,
     /// Seam 3A credential provider supplying relay registration credentials.
@@ -325,6 +337,7 @@ impl PassiveStreamPoolConfig {
             relay_locator: relay_locator.into(),
             relay_public_key,
             local_keypair,
+            transit_prefix: DEFAULT_TRANSIT_PREFIX.to_owned(),
             target,
             credentials,
             runtime,
@@ -337,6 +350,13 @@ impl PassiveStreamPoolConfig {
             max_backoff: DEFAULT_MAX_BACKOFF,
             pad_policy: None,
         }
+    }
+
+    /// Sets [`Self::transit_prefix`].
+    #[must_use]
+    pub fn with_transit_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.transit_prefix = prefix.into();
+        self
     }
 
     /// Sets [`Self::target`].
@@ -406,6 +426,11 @@ impl PassiveStreamPoolConfig {
                 "relay_public_key is not canonical",
             ));
         }
+        if self.transit_prefix.is_empty() || self.transit_prefix.len() > 128 {
+            return Err(RelayError::InvalidConfig(
+                "transit_prefix must be 1..=128 bytes",
+            ));
+        }
         ValidatedName::validate_str(&self.target)
             .map_err(|_| RelayError::InvalidConfig("target must be 1..=255 UTF-8 bytes"))?;
         if !self.probe_only && self.target_standby == 0 {
@@ -421,6 +446,7 @@ impl fmt::Debug for PassiveStreamPoolConfig {
         f.debug_struct("PassiveStreamPoolConfig")
             .field("relay_public_key", &self.relay_public_key)
             .field("local_kid", &self.local_keypair.scope_kid())
+            .field("transit_prefix", &self.transit_prefix)
             .field("target", &self.target)
             .field("startup", &self.startup)
             .field("probe_only", &self.probe_only)
@@ -435,6 +461,7 @@ struct StreamPoolInner {
     config: PassiveStreamPoolConfig,
     ext_pad: Option<Arc<ExtPadPolicy>>,
     accept_queue: BoundedItemQueue<BoxedStream>,
+    last_unreg: Mutex<Option<(u64, Zeroizing<[u8; 32]>)>>,
     metrics: ClientMetrics,
     startup: StartupCoordinator,
     shutdown: NotifyFlag,
@@ -477,6 +504,7 @@ impl PassiveStreamPool {
             config,
             ext_pad,
             accept_queue: BoundedItemQueue::new(ACCEPT_QUEUE_CAP),
+            last_unreg: Mutex::new(None),
             metrics: ClientMetrics::default(),
             startup: StartupCoordinator::new(),
             shutdown: NotifyFlag::new(),
@@ -518,6 +546,47 @@ impl PassiveStreamPool {
     /// Serves accepted passive streams directly into `scope.accept_stream` until shutdown.
     pub async fn serve_on_scope(&self, scope: Arc<ScopeInstance>) -> CoreError {
         scope.serve_stream_listener(self.clone()).await
+    }
+
+    /// Sends an authenticated `RELAY_DEREGISTER (0x06)` (`"confluence-relay-v1-unreg"`)
+    /// notification (best-effort) and shuts down the standby pool cleanly.
+    pub async fn deregister(&self) -> Result<(), RelayError> {
+        let unreg = self.inner.last_unreg.lock().take();
+        if let Some((token, unreg_key)) = unreg {
+            if !self.inner.shutdown.is_triggered() {
+                let clock = self.inner.config.runtime.clock.as_ref();
+                let deadline = clock.now().saturating_add(self.inner.config.reg_timeout);
+                if let Ok(Ok(stream)) = with_deadline_or_shutdown(
+                    clock,
+                    deadline,
+                    &self.inner.shutdown,
+                    self.inner.dialer.dial(&self.inner.config.relay_locator),
+                )
+                .await
+                {
+                    let (_read, mut write) = stream.into_halves();
+                    let mac = compute_deregister_mac(&unreg_key, token);
+                    let frame = encode_deregister(token, &mac);
+                    let _ = write_all_flush_deadline_or_shutdown(
+                        &mut *write,
+                        &frame,
+                        clock,
+                        deadline,
+                        &self.inner.shutdown,
+                    )
+                    .await;
+                    let _ = with_deadline_or_shutdown(
+                        clock,
+                        deadline,
+                        &self.inner.shutdown,
+                        write.shutdown(),
+                    )
+                    .await;
+                }
+            }
+        }
+        self.shutdown();
+        Ok(())
     }
 
     /// Shuts down the standby pool and closes the [`StreamListener`] queue.
@@ -609,181 +678,226 @@ async fn run_stream_standby_worker(inner: Arc<StreamPoolInner>, worker_seed: u64
     let mut backoff =
         ExponentialBackoff::new(inner.config.initial_backoff, inner.config.max_backoff)
             .with_jitter(JitterMode::Equal, worker_seed.wrapping_add(0x9E37_79B9));
-    let mut replace_next = false;
+    let mut current_standby: Option<EstablishedStreamStandby> = None;
+    let mut count_guard = ActiveStandbyCountGuard::new(Arc::clone(&inner));
+    let mut prior_cred = Credential::empty();
 
     loop {
         if inner.shutdown.is_triggered() {
             return;
         }
-        inner.metrics.reg_attempts.fetch_add(1, Ordering::Relaxed);
 
-        let mut flags = 0u8;
-        if inner.config.probe_only {
-            flags |= RELAY_FLAG_PROBE_ONLY;
-        }
-        if replace_next {
-            flags |= RELAY_FLAG_REPLACE;
-        }
-
-        match establish_stream_standby(&inner, flags).await {
-            Ok(Some((
-                mut read,
-                write,
-                caps,
-                source_tag,
-                stream_pad_policy,
-                wake_key,
-                claim_nonce,
-                ttl_ms,
-            ))) => {
-                backoff.reset();
-                inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
-                let mut count_guard = ActiveStandbyCountGuard::new(Arc::clone(&inner));
-                count_guard.activate();
-                inner.startup.record_ready();
-
-                let clock = inner.config.runtime.clock.as_ref();
-                let renew_at = clock
-                    .now()
-                    .saturating_add(renewal_delay_for_ttl(ttl_ms));
-
-                let mut hdr = [0u8; RELAY_STREAM_ACTIVATE_LEN];
-                enum WaitOutcome {
-                    Shutdown,
-                    Renew,
-                    ReadResult(Result<(), RelayError>),
+        if current_standby.is_none() {
+            inner.metrics.reg_attempts.fetch_add(1, Ordering::Relaxed);
+            let flags = if inner.config.probe_only {
+                RELAY_FLAG_PROBE_ONLY
+            } else {
+                0u8
+            };
+            match establish_stream_standby(&inner, flags, false, &[]).await {
+                Ok(Some((standby, cred))) => {
+                    backoff.reset();
+                    prior_cred = cred;
+                    inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
+                    count_guard.activate();
+                    inner.startup.record_ready();
+                    current_standby = Some(standby);
                 }
-
-                // Server may have coalesced at most ONE trailing `EXT_PAD (0xFE)` frame right
-                // after `RELAY_REGISTER_OK` before `RELAY_STREAM_ACTIVATE (0x08)`.
-                let mut pad_guard = ExtPadRxGuard::after_real_frame(MAX_EXT_PAD_LEN);
-                let outcome = loop {
-                    let mut first = [0u8; 1];
-                    match crate::sync::race2(
-                        sleep_until_or_shutdown(clock, renew_at, &inner.shutdown),
-                        read.read_exact(&mut first),
-                    )
-                    .await
-                    {
-                        crate::sync::Either::Left(true) => break WaitOutcome::Shutdown,
-                        crate::sync::Either::Left(false) => break WaitOutcome::Renew,
-                        crate::sync::Either::Right(Err(e)) => {
-                            break WaitOutcome::ReadResult(Err(RelayError::Core(e)));
-                        }
-                        crate::sync::Either::Right(Ok(())) => {}
-                    }
-
-                    if first[0] == EXT_PAD_OPCODE {
-                        let deadline = clock
-                            .now()
-                            .saturating_add(inner.config.reg_timeout)
-                            .min(renew_at);
-                        let mut len_buf = [0u8; 2];
-                        if let Err(err) = read_exact_deadline_or_shutdown(
-                            &mut *read,
-                            &mut len_buf,
-                            clock,
-                            deadline,
-                            &inner.shutdown,
-                        )
-                        .await
-                        {
-                            break WaitOutcome::ReadResult(Err(err));
-                        }
-                        let pad_len = usize::from(u16::from_be_bytes(len_buf));
-                        if pad_guard.on_ext_pad(pad_len).is_err() {
-                            break WaitOutcome::ReadResult(Err(RelayError::Malformed));
-                        }
-                        if let Err(err) = drain_ext_pad_deadline_or_shutdown(
-                            &mut *read,
-                            pad_len,
-                            clock,
-                            deadline,
-                            &inner.shutdown,
-                        )
-                        .await
-                        {
-                            break WaitOutcome::ReadResult(Err(err));
-                        }
-                        continue;
-                    }
-
-                    if first[0] != RELAY_STREAM_ACTIVATE {
-                        break WaitOutcome::ReadResult(Err(RelayError::Malformed));
-                    }
-
-                    hdr[0] = first[0];
-                    let deadline = clock.now().saturating_add(inner.config.reg_timeout);
-                    match read_exact_deadline_or_shutdown(
-                        &mut *read,
-                        &mut hdr[1..],
-                        clock,
-                        deadline,
-                        &inner.shutdown,
-                    )
-                    .await
-                    {
-                        Ok(()) => break WaitOutcome::ReadResult(Ok(())),
-                        Err(err) => break WaitOutcome::ReadResult(Err(err)),
-                    }
-                };
-
-                match outcome {
-                    WaitOutcome::Shutdown => {
-                        return;
-                    }
-                    WaitOutcome::Renew => {
-                        count_guard.deactivate();
-                        replace_next = true;
-                        continue;
-                    }
-                    WaitOutcome::ReadResult(Ok(())) => {
-                        count_guard.deactivate();
-                        if hdr[0] == RELAY_STREAM_ACTIVATE
-                            && verify_stream_activate_mac(
-                                &wake_key,
-                                &claim_nonce,
-                                inner.config.target.as_bytes(),
-                                hdr[1..].try_into().unwrap_or(&[0u8; 16]),
-                            )
-                        {
-                            // Strip at most ONE trailing `EXT_PAD (0xFE)` coalesced after
-                            // `RELAY_STREAM_ACTIVATE` before Core reads `SETUP_FWD (0x11)`.
-                            let wrapped_read: Box<dyn StreamRead> =
-                                Box::new(OneShotExtPadStripRead::new(read, false));
-                            let activated =
-                                BoxedStream::from_parts(caps, source_tag, wrapped_read, write)
-                                    .with_pad_policy(stream_pad_policy);
-                            if inner.accept_queue.try_push(activated).is_err() {
-                                inner.metrics.queue_drops.fetch_add(1, Ordering::Relaxed);
-                            }
-                            replace_next = false;
-                            continue;
-                        } else {
-                            // Forged or corrupted activation marker: reject before Core!
-                            inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    WaitOutcome::ReadResult(Err(_)) => {
-                        count_guard.deactivate();
-                        replace_next = false;
-                    }
-                }
-            }
-            Ok(None) => {
-                // probe_only completed cleanly.
-                inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
-                inner.metrics.registered.store(true, Ordering::Release);
-                inner.startup.record_ready();
-                return;
-            }
-            Err(err) => {
-                inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
-                inner.startup.record_error(&err);
-                replace_next = false;
-                if inner.config.startup == RelayStartup::Strict && err.is_terminal_policy() {
+                Ok(None) => {
+                    // probe_only completed cleanly.
+                    inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
+                    inner.metrics.registered.store(true, Ordering::Release);
+                    inner.startup.record_ready();
                     return;
                 }
+                Err(err) => {
+                    inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
+                    inner.startup.record_error(&err);
+                    if inner.config.startup == RelayStartup::Strict && err.is_terminal_policy() {
+                        inner.metrics.registered.store(false, Ordering::Release);
+                        inner.shutdown.trigger();
+                        inner.accept_queue.close();
+                        return;
+                    }
+                    let delay = backoff.next_delay();
+                    if sleep_or_shutdown(inner.config.runtime.clock.as_ref(), delay, &inner.shutdown)
+                        .await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let Some(ref mut active) = current_standby else {
+            continue;
+        };
+
+        let clock = inner.config.runtime.clock.as_ref();
+        let renew_at = clock
+            .now()
+            .saturating_add(renewal_delay_for_ttl(active.ttl_ms));
+
+        let mut hdr = [0u8; RELAY_STREAM_ACTIVATE_LEN];
+        enum WaitOutcome {
+            Shutdown,
+            Renew,
+            ReadResult(Result<(), RelayError>),
+        }
+
+        // Server may have coalesced at most ONE trailing `EXT_PAD (0xFE)` frame right
+        // after `RELAY_REGISTER_OK` before `RELAY_STREAM_ACTIVATE (0x08)`.
+        let mut pad_guard = ExtPadRxGuard::after_real_frame(MAX_EXT_PAD_LEN);
+        let outcome = loop {
+            let mut first = [0u8; 1];
+            match crate::sync::race2(
+                sleep_until_or_shutdown(clock, renew_at, &inner.shutdown),
+                active.read.read_exact(&mut first),
+            )
+            .await
+            {
+                crate::sync::Either::Left(true) => break WaitOutcome::Shutdown,
+                crate::sync::Either::Left(false) => break WaitOutcome::Renew,
+                crate::sync::Either::Right(Err(e)) => {
+                    break WaitOutcome::ReadResult(Err(RelayError::Core(e)));
+                }
+                crate::sync::Either::Right(Ok(())) => {}
+            }
+
+            if first[0] == EXT_PAD_OPCODE {
+                let deadline = clock
+                    .now()
+                    .saturating_add(inner.config.reg_timeout)
+                    .min(renew_at);
+                let mut len_buf = [0u8; 2];
+                if let Err(err) = read_exact_deadline_or_shutdown(
+                    &mut *active.read,
+                    &mut len_buf,
+                    clock,
+                    deadline,
+                    &inner.shutdown,
+                )
+                .await
+                {
+                    break WaitOutcome::ReadResult(Err(err));
+                }
+                let pad_len = usize::from(u16::from_be_bytes(len_buf));
+                if pad_guard.on_ext_pad(pad_len).is_err() {
+                    break WaitOutcome::ReadResult(Err(RelayError::Malformed));
+                }
+                if let Err(err) = drain_ext_pad_deadline_or_shutdown(
+                    &mut *active.read,
+                    pad_len,
+                    clock,
+                    deadline,
+                    &inner.shutdown,
+                )
+                .await
+                {
+                    break WaitOutcome::ReadResult(Err(err));
+                }
+                continue;
+            }
+
+            if first[0] != RELAY_STREAM_ACTIVATE {
+                break WaitOutcome::ReadResult(Err(RelayError::Malformed));
+            }
+
+            hdr[0] = first[0];
+            let deadline = clock.now().saturating_add(inner.config.reg_timeout);
+            match read_exact_deadline_or_shutdown(
+                &mut *active.read,
+                &mut hdr[1..],
+                clock,
+                deadline,
+                &inner.shutdown,
+            )
+            .await
+            {
+                Ok(()) => break WaitOutcome::ReadResult(Ok(())),
+                Err(err) => break WaitOutcome::ReadResult(Err(err)),
+            }
+        };
+
+        match outcome {
+            WaitOutcome::Shutdown => {
+                return;
+            }
+            WaitOutcome::Renew => {
+                // Make-before-break renewal: establish replacement standby with
+                // `RELAY_FLAG_REPLACE` and `is_refresh = true` BEFORE dropping the expiring
+                // standby connection so server standby pool never dips to empty during renewal.
+                inner.metrics.reg_attempts.fetch_add(1, Ordering::Relaxed);
+                match establish_stream_standby(
+                    &inner,
+                    RELAY_FLAG_REPLACE,
+                    true,
+                    prior_cred.as_bytes(),
+                )
+                .await
+                {
+                    Ok(Some((new_standby, new_cred))) => {
+                        backoff.reset();
+                        prior_cred = new_cred;
+                        inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
+                        let old = current_standby.replace(new_standby);
+                        drop(old);
+                        continue;
+                    }
+                    Ok(None) => {
+                        return;
+                    }
+                    Err(err) => {
+                        inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
+                        inner.startup.record_error(&err);
+                        current_standby = None;
+                        count_guard.deactivate();
+                        if inner.config.startup == RelayStartup::Strict && err.is_terminal_policy()
+                        {
+                            inner.metrics.registered.store(false, Ordering::Release);
+                            inner.shutdown.trigger();
+                            inner.accept_queue.close();
+                            return;
+                        }
+                    }
+                }
+            }
+            WaitOutcome::ReadResult(Ok(())) => {
+                count_guard.deactivate();
+                if let Some(st) = current_standby.take() {
+                    if hdr[0] == RELAY_STREAM_ACTIVATE
+                        && verify_stream_activate_mac(
+                            &st.wake_key,
+                            &st.claim_nonce,
+                            inner.config.target.as_bytes(),
+                            hdr[1..].try_into().unwrap_or(&[0u8; 16]),
+                        )
+                    {
+                        // Strip at most ONE trailing `EXT_PAD (0xFE)` coalesced after
+                        // `RELAY_STREAM_ACTIVATE` before Core reads `SETUP_FWD (0x11)`.
+                        let wrapped_read: Box<dyn StreamRead> =
+                            Box::new(OneShotExtPadStripRead::new(st.read, false));
+                        let activated = BoxedStream::from_parts(
+                            st.caps,
+                            st.source_tag,
+                            wrapped_read,
+                            st.write,
+                        )
+                        .with_pad_policy(st.pad_policy);
+                        if inner.accept_queue.try_push(activated).is_err() {
+                            inner.metrics.queue_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    } else {
+                        // Forged or corrupted activation marker: reject before Core!
+                        inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            WaitOutcome::ReadResult(Err(_)) => {
+                current_standby = None;
+                count_guard.deactivate();
             }
         }
 
@@ -795,22 +909,24 @@ async fn run_stream_standby_worker(inner: Arc<StreamPoolInner>, worker_seed: u64
 }
 
 #[cfg(feature = "stream")]
-type EstablishedStreamStandby = (
-    Box<dyn confluence_core::channel::StreamRead>,
-    Box<dyn confluence_core::channel::StreamWrite>,
-    ChannelCaps,
-    [u8; 16],
-    Option<Arc<dyn PadPolicy>>,
-    [u8; 32],
-    [u8; 16],
-    u64,
-);
+struct EstablishedStreamStandby {
+    read: Box<dyn confluence_core::channel::StreamRead>,
+    write: Box<dyn confluence_core::channel::StreamWrite>,
+    caps: ChannelCaps,
+    source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
+    wake_key: [u8; 32],
+    claim_nonce: [u8; 16],
+    ttl_ms: u64,
+}
 
 #[cfg(feature = "stream")]
 async fn establish_stream_standby(
     inner: &StreamPoolInner,
     flags: u8,
-) -> Result<Option<EstablishedStreamStandby>, RelayError> {
+    is_refresh: bool,
+    prior: &[u8],
+) -> Result<Option<(EstablishedStreamStandby, Credential)>, RelayError> {
     let clock = inner.config.runtime.clock.as_ref();
     let deadline = clock.now().saturating_add(inner.config.reg_timeout);
 
@@ -828,6 +944,7 @@ async fn establish_stream_standby(
     let stream_pad_policy = stream.pad_policy();
     let (mut read, mut write) = stream.into_halves();
 
+    let full_target = format!("{}{}", inner.config.transit_prefix, inner.config.target);
     let cred = with_deadline_or_shutdown(
         clock,
         deadline,
@@ -835,10 +952,10 @@ async fn establish_stream_standby(
         fetch_credential(
             inner.config.credentials.as_ref(),
             inner.config.relay_public_key,
-            &inner.config.target,
+            &full_target,
             Plane::Stream,
-            false,
-            &[],
+            is_refresh,
+            prior,
         ),
     )
     .await??;
@@ -926,15 +1043,20 @@ async fn establish_stream_standby(
         return Ok(None);
     }
 
+    *inner.last_unreg.lock() = Some((ok_payload.session_token, Zeroizing::new(*keys.unreg_key)));
+
     Ok(Some((
-        read,
-        write,
-        caps,
-        source_tag,
-        stream_pad_policy,
-        *keys.wake_key,
-        claim_nonce,
-        ok_payload.lease_ttl_ms,
+        EstablishedStreamStandby {
+            read,
+            write,
+            caps,
+            source_tag,
+            pad_policy: stream_pad_policy,
+            wake_key: *keys.wake_key,
+            claim_nonce,
+            ttl_ms: ok_payload.lease_ttl_ms,
+        },
+        cred,
     )))
 }
 
@@ -978,6 +1100,8 @@ pub struct RelayClientDatagramConfig {
     pub relay_public_key: PublicKey,
     /// Local client identity keypair proving PoP for `target`.
     pub local_keypair: RelayKeypair,
+    /// Named transit prefix used when requesting registration credentials (default: `"relay/"`).
+    pub transit_prefix: String,
     /// Registered target suffix (default: `local_keypair.scope_kid().to_string()`).
     pub target: String,
     /// Seam 3A credential provider.
@@ -1025,6 +1149,7 @@ impl RelayClientDatagramConfig {
             relay_locator: relay_locator.into(),
             relay_public_key,
             local_keypair,
+            transit_prefix: DEFAULT_TRANSIT_PREFIX.to_owned(),
             target,
             credentials,
             runtime,
@@ -1039,6 +1164,13 @@ impl RelayClientDatagramConfig {
             rx_queue_cap: DEFAULT_MUX_QUEUE_CAP,
             pad_policy: None,
         }
+    }
+
+    /// Sets [`Self::transit_prefix`].
+    #[must_use]
+    pub fn with_transit_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.transit_prefix = prefix.into();
+        self
     }
 
     /// Sets [`Self::target`].
@@ -1115,6 +1247,11 @@ impl RelayClientDatagramConfig {
                 "relay_public_key is not canonical",
             ));
         }
+        if self.transit_prefix.is_empty() || self.transit_prefix.len() > 128 {
+            return Err(RelayError::InvalidConfig(
+                "transit_prefix must be 1..=128 bytes",
+            ));
+        }
         ValidatedName::validate_str(&self.target)
             .map_err(|_| RelayError::InvalidConfig("target must be 1..=255 UTF-8 bytes"))?;
         if self.rx_queue_cap == 0 {
@@ -1130,12 +1267,16 @@ impl fmt::Debug for RelayClientDatagramConfig {
         f.debug_struct("RelayClientDatagramConfig")
             .field("relay_public_key", &self.relay_public_key)
             .field("local_kid", &self.local_keypair.scope_kid())
+            .field("transit_prefix", &self.transit_prefix)
             .field("target", &self.target)
             .field("startup", &self.startup)
             .field("dg_mode", &self.dg_mode)
             .finish()
     }
 }
+
+#[cfg(feature = "datagram")]
+const MAX_SEND_READY_WAITERS: usize = 64;
 
 #[cfg(feature = "datagram")]
 struct ActiveDgBinding {
@@ -1150,20 +1291,41 @@ type DgRegReply = Result<(u64, u32, RelaySessionKeys, u64), RelayError>;
 
 #[cfg(feature = "datagram")]
 struct PendingDgHandshake {
-    initiator: RelayNoiseInitiator,
+    initiator: Arc<RelayNoiseInitiator>,
     mac1: [u8; 16],
-    mac1_input: Vec<u8>,
     reply_tx: Option<OneShotSender<DgRegReply>>,
 }
 
 #[cfg(feature = "datagram")]
 struct DgClientState {
     inner_link: Option<Arc<dyn DatagramLink>>,
+    link_cancel: Option<Arc<NotifyFlag>>,
     binding: Option<ActiveDgBinding>,
     pending_hs: Option<PendingDgHandshake>,
-    pending_challenge_tx: Option<OneShotSender<[u8; crate::wire::RELAY_CHALLENGE_LEN - 1]>>,
+    pending_challenge_tx: Option<OneShotSender<Zeroizing<[u8; 16]>>>,
     pending_bind_ack_tx: Option<(u64, OneShotSender<()>)>,
     prior_cred: Credential,
+    send_ready_waiters: VecDeque<Waker>,
+}
+
+#[cfg(feature = "datagram")]
+impl DgClientState {
+    fn register_send_waiter(&mut self, waker: &Waker) {
+        for existing in &mut self.send_ready_waiters {
+            if existing.will_wake(waker) {
+                existing.clone_from(waker);
+                return;
+            }
+        }
+        if self.send_ready_waiters.len() >= MAX_SEND_READY_WAITERS {
+            self.send_ready_waiters.pop_front();
+        }
+        self.send_ready_waiters.push_back(waker.clone());
+    }
+
+    fn take_send_waiters(&mut self) -> Vec<Waker> {
+        self.send_ready_waiters.drain(..).collect()
+    }
 }
 
 #[cfg(feature = "datagram")]
@@ -1177,6 +1339,7 @@ struct DgLinkInner {
     state: Mutex<DgClientState>,
     metrics: ClientMetrics,
     startup: StartupCoordinator,
+    rebind_wakeup: WakeSignal,
     shutdown: NotifyFlag,
 }
 
@@ -1191,6 +1354,29 @@ fn build_dg_control_pkt(
         .and_then(|ext| ext.next_datagram_pad_len(kind, raw.len(), max_mtu))
         .and_then(|pad_len| wrap_ext_datagram_pad_alloc(raw, pad_len, max_mtu).ok())
         .unwrap_or_else(|| PacketBuf::from_payload(raw))
+}
+
+#[cfg(feature = "datagram")]
+impl DgLinkInner {
+    fn trigger_shutdown(&self) {
+        self.shutdown.trigger();
+        self.metrics.registered.store(false, Ordering::Release);
+        self.rx_queue.close_discard();
+        let (waiters, cancel) = {
+            let mut st = self.state.lock();
+            st.pending_hs = None;
+            st.pending_challenge_tx = None;
+            st.pending_bind_ack_tx = None;
+            (st.take_send_waiters(), st.link_cancel.take())
+        };
+        if let Some(c) = cancel {
+            c.trigger();
+        }
+        self.rebind_wakeup.notify();
+        for w in waiters {
+            w.wake();
+        }
+    }
 }
 
 /// NAT-behind passive datagram link implementing Core Seam 1 [`DatagramLink`].
@@ -1234,14 +1420,17 @@ impl RelayClientDatagramLink {
             rx_queue: BoundedPacketQueue::new(queue_cap),
             state: Mutex::new(DgClientState {
                 inner_link: None,
+                link_cancel: None,
                 binding: None,
                 pending_hs: None,
                 pending_challenge_tx: None,
                 pending_bind_ack_tx: None,
                 prior_cred: Credential::empty(),
+                send_ready_waiters: VecDeque::new(),
             }),
             metrics: ClientMetrics::default(),
             startup: StartupCoordinator::new(),
+            rebind_wakeup: WakeSignal::new(),
             shutdown: NotifyFlag::new(),
         });
 
@@ -1256,8 +1445,7 @@ impl RelayClientDatagramLink {
                 .wait_for_startup(clock.as_ref(), startup_timeout, &inner.shutdown)
                 .await
             {
-                inner.shutdown.trigger();
-                inner.rx_queue.close_discard();
+                inner.trigger_shutdown();
                 return Err(err);
             }
         }
@@ -1288,8 +1476,12 @@ impl RelayClientDatagramLink {
         if self.inner.shutdown.is_triggered() {
             return Err(RelayError::Closed);
         }
-        let (frame, ack_rx) = {
+        let new_cancel = Arc::new(NotifyFlag::new());
+        let (frame, ack_rx, old_cancel, send_waiters) = {
             let mut st = self.inner.state.lock();
+            if self.inner.shutdown.is_triggered() {
+                return Err(RelayError::Closed);
+            }
             let Some(ref mut binding) = st.binding else {
                 return Err(RelayError::Closed);
             };
@@ -1304,10 +1496,21 @@ impl RelayClientDatagramLink {
             );
             let frame = encode_dg_bind(binding.session_token, binding.binding_id, seq, &mac);
             let (tx, rx) = oneshot();
+            let old_cancel = st.link_cancel.replace(Arc::clone(&new_cancel));
             st.inner_link = Some(Arc::clone(&new_inner));
             st.pending_bind_ack_tx = Some((seq, tx));
-            (frame, rx)
+            let send_waiters = st.take_send_waiters();
+            (frame, rx, old_cancel, send_waiters)
         };
+
+        // Immediately cancel any previous link's RX pump so old tasks & links cannot leak
+        // and late packets on the old link cannot mutate client state.
+        if let Some(old) = old_cancel {
+            old.trigger();
+        }
+        for w in send_waiters {
+            w.wake();
+        }
 
         // Spawn RX pump on the new link.
         let pump_inner = Arc::clone(&self.inner);
@@ -1317,7 +1520,7 @@ impl RelayClientDatagramLink {
             .runtime
             .spawner
             .spawn(Box::pin(async move {
-                run_dg_rx_pump(pump_inner, pump_link).await;
+                run_dg_rx_pump(pump_inner, pump_link, new_cancel).await;
             }));
 
         let clock = Arc::clone(&self.inner.config.runtime.clock);
@@ -1328,23 +1531,46 @@ impl RelayClientDatagramLink {
             &frame,
             new_inner.caps().mtu(),
         );
-        with_deadline_or_shutdown(
+        let send_res = with_deadline_or_shutdown(
             clock.as_ref(),
             deadline,
             &self.inner.shutdown,
             new_inner.send(bind_pkt),
         )
-        .await?
-        .map_err(RelayError::Core)?;
+        .await;
+        let ack_res = match send_res {
+            Ok(Ok(())) => match with_deadline_or_shutdown(
+                clock.as_ref(),
+                deadline,
+                &self.inner.shutdown,
+                ack_rx.recv(),
+            )
+            .await
+            {
+                Ok(Some(())) => Ok(()),
+                Ok(None) => Err(RelayError::Closed),
+                Err(err) => Err(err),
+            },
+            Ok(Err(core_err)) => Err(RelayError::Core(core_err)),
+            Err(err) => Err(err),
+        };
 
-        with_deadline_or_shutdown(
-            clock.as_ref(),
-            deadline,
-            &self.inner.shutdown,
-            ack_rx.recv(),
-        )
-        .await?
-        .ok_or(RelayError::Closed)
+        if let Err(err) = ack_res {
+            // Rebind failed or timed out (e.g., server enforced `NatRebindPolicy::RevokeCircuit`):
+            // clear the stale binding and immediately wake the registration loop to re-register!
+            {
+                let mut st = self.inner.state.lock();
+                st.pending_bind_ack_tx = None;
+                st.binding = None;
+            }
+            self.inner
+                .metrics
+                .registered
+                .store(false, Ordering::Release);
+            self.inner.rebind_wakeup.notify();
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Sends an authenticated `RELAY_DEREGISTER (0x06)` (`"confluence-relay-v1-unreg"`)
@@ -1379,12 +1605,7 @@ impl RelayClientDatagramLink {
 
     /// Closes this datagram link immediately.
     pub fn close(&self) {
-        self.inner.shutdown.trigger();
-        self.inner
-            .metrics
-            .registered
-            .store(false, Ordering::Release);
-        self.inner.rx_queue.close_discard();
+        self.inner.trigger_shutdown();
     }
 }
 
@@ -1410,12 +1631,36 @@ impl DatagramLink for RelayClientDatagramLink {
             return Poll::Ready(Err(CoreError::Closed));
         }
         let link = {
-            let st = self.inner.state.lock();
-            st.inner_link.clone()
+            let mut st = self.inner.state.lock();
+            if self.inner.shutdown.is_triggered() {
+                return Poll::Ready(Err(CoreError::Closed));
+            }
+            match (&st.inner_link, &st.binding) {
+                (Some(l), Some(_)) => Arc::clone(l),
+                _ => {
+                    st.register_send_waiter(cx.waker());
+                    return Poll::Pending;
+                }
+            }
         };
-        match link {
-            Some(l) => l.poll_send_ready(cx),
-            None => Poll::Pending,
+        match link.poll_send_ready(cx) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => {
+                let mut st = self.inner.state.lock();
+                if self.inner.shutdown.is_triggered() {
+                    return Poll::Ready(Err(CoreError::Closed));
+                }
+                let link_changed = st
+                    .inner_link
+                    .as_ref()
+                    .is_none_or(|cur| cur.link_id() != link.link_id());
+                if link_changed {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                st.register_send_waiter(cx.waker());
+                Poll::Pending
+            }
         }
     }
 
@@ -1592,11 +1837,19 @@ async fn run_dg_client_loop(inner: Arc<DgLinkInner>) {
                 .await
                 {
                     Ok(Ok(l)) => {
-                        inner.state.lock().inner_link = Some(Arc::clone(&l));
+                        let new_cancel = Arc::new(NotifyFlag::new());
+                        let old_cancel = {
+                            let mut st = inner.state.lock();
+                            st.inner_link = Some(Arc::clone(&l));
+                            st.link_cancel.replace(Arc::clone(&new_cancel))
+                        };
+                        if let Some(old) = old_cancel {
+                            old.trigger();
+                        }
                         let pump_inner = Arc::clone(&inner);
                         let pump_link = Arc::clone(&l);
                         inner.config.runtime.spawner.spawn(Box::pin(async move {
-                            run_dg_rx_pump(pump_inner, pump_link).await;
+                            run_dg_rx_pump(pump_inner, pump_link, new_cancel).await;
                         }));
                         l
                     }
@@ -1626,54 +1879,81 @@ async fn run_dg_client_loop(inner: Arc<DgLinkInner>) {
         let is_renewal = inner.state.lock().binding.is_some();
         inner.metrics.reg_attempts.fetch_add(1, Ordering::Relaxed);
 
-        match perform_dg_registration(&inner, &link, is_renewal).await {
+        let reg_res = perform_dg_registration(&inner, &link, is_renewal).await;
+        // Release local Arc to `link` immediately so a subsequent `rebind_link` does not keep
+        // the superseded `DatagramLink` alive while this loop sleeps across the lease!
+        drop(link);
+
+        match reg_res {
             Ok((session_token, binding_id, keys, lease_ttl_ms)) => {
                 backoff.reset();
                 inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
                 inner.metrics.registered.store(true, Ordering::Release);
-                {
+                let send_waiters = {
                     let mut st = inner.state.lock();
-                    let next_seq = st.binding.as_ref().map_or(0, |b| b.ctrl_seq);
                     st.binding = Some(ActiveDgBinding {
                         session_token,
                         binding_id,
                         keys,
-                        ctrl_seq: next_seq,
+                        ctrl_seq: 0,
                     });
+                    st.take_send_waiters()
+                };
+                for w in send_waiters {
+                    w.wake();
                 }
                 inner.startup.record_ready();
 
                 if inner.config.probe_only {
-                    inner.shutdown.trigger();
+                    inner.trigger_shutdown();
                     return;
                 }
 
-                // Wait until 70–80% lease renewal deadline while sending keepalives.
+                // Wait until 70–80% lease renewal deadline while sending keepalives, waking
+                // promptly if `rebind_link` fails or the underlying link drops.
                 let renew_deadline = inner
                     .config
                     .runtime
                     .clock
                     .now()
                     .saturating_add(renewal_delay_for_ttl(lease_ttl_ms));
+                let mut wake_gen = inner.rebind_wakeup.generation();
 
                 loop {
+                    if inner.shutdown.is_triggered() {
+                        return;
+                    }
+                    if inner.state.lock().binding.is_none() {
+                        break;
+                    }
                     let now = inner.config.runtime.clock.now();
                     if now >= renew_deadline {
                         break;
                     }
                     let next_ka = now.saturating_add(inner.config.keepalive_interval);
                     let target = next_ka.min(renew_deadline);
-                    if sleep_until_or_shutdown(
-                        inner.config.runtime.clock.as_ref(),
-                        target,
-                        &inner.shutdown,
+                    match race2(
+                        sleep_until_or_shutdown(
+                            inner.config.runtime.clock.as_ref(),
+                            target,
+                            &inner.shutdown,
+                        ),
+                        inner.rebind_wakeup.wait_since(&mut wake_gen),
                     )
                     .await
                     {
-                        return;
-                    }
-                    if inner.config.runtime.clock.now() < renew_deadline {
-                        send_dg_keepalive(&inner).await;
+                        crate::sync::Either::Left(true) => return,
+                        crate::sync::Either::Left(false) => {
+                            if inner.state.lock().binding.is_none() {
+                                break;
+                            }
+                            if inner.config.runtime.clock.now() < renew_deadline {
+                                send_dg_keepalive(&inner).await;
+                            }
+                        }
+                        crate::sync::Either::Right(()) => {
+                            // Woken by rebind failure or inner-link error; re-check binding.
+                        }
                     }
                 }
             }
@@ -1681,8 +1961,7 @@ async fn run_dg_client_loop(inner: Arc<DgLinkInner>) {
                 inner.metrics.reg_failures.fetch_add(1, Ordering::Relaxed);
                 inner.startup.record_error(&err);
                 if inner.config.startup == RelayStartup::Strict && err.is_terminal_policy() {
-                    inner.shutdown.trigger();
-                    inner.rx_queue.close_discard();
+                    inner.trigger_shutdown();
                     return;
                 }
                 let delay = backoff.next_delay();
@@ -1729,6 +2008,20 @@ async fn send_dg_keepalive(inner: &DgLinkInner) {
 }
 
 #[cfg(feature = "datagram")]
+struct PendingHsCleanup<'a> {
+    inner: &'a DgLinkInner,
+}
+
+#[cfg(feature = "datagram")]
+impl Drop for PendingHsCleanup<'_> {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock();
+        st.pending_hs = None;
+        st.pending_challenge_tx = None;
+    }
+}
+
+#[cfg(feature = "datagram")]
 async fn perform_dg_registration(
     inner: &DgLinkInner,
     link: &Arc<dyn DatagramLink>,
@@ -1741,6 +2034,7 @@ async fn perform_dg_registration(
         let st = inner.state.lock();
         Zeroizing::new(st.prior_cred.as_bytes().to_vec())
     };
+    let full_target = format!("{}{}", inner.config.transit_prefix, inner.config.target);
     let cred = with_deadline_or_shutdown(
         clock,
         deadline,
@@ -1748,7 +2042,7 @@ async fn perform_dg_registration(
         fetch_credential(
             inner.config.credentials.as_ref(),
             inner.config.relay_public_key,
-            &inner.config.target,
+            &full_target,
             Plane::Datagram,
             is_renewal,
             &prior,
@@ -1764,6 +2058,7 @@ async fn perform_dg_registration(
         flags |= RELAY_FLAG_DIRECT_DG;
     }
 
+    let _cleanup = PendingHsCleanup { inner };
     let mut cookie: Option<Zeroizing<[u8; 16]>> = None;
 
     for _attempt in 0..=MAX_COOKIE_RETRIES {
@@ -1805,9 +2100,8 @@ async fn perform_dg_registration(
         {
             let mut st = inner.state.lock();
             st.pending_hs = Some(PendingDgHandshake {
-                initiator,
+                initiator: Arc::new(initiator),
                 mac1,
-                mac1_input: frame[..2 + msg1.len()].to_vec(),
                 reply_tx: Some(reply_tx),
             });
             st.pending_challenge_tx = Some(chal_tx);
@@ -1837,10 +2131,8 @@ async fn perform_dg_registration(
             }
             crate::sync::Either::Left(Some(Err(err))) => return Err(err),
             crate::sync::Either::Left(None) => return Err(RelayError::Closed),
-            crate::sync::Either::Right(Some(challenge)) => {
-                let unsealed =
-                    unseal_cookie_challenge(&inner.config.relay_public_key, &mac1, &challenge)?;
-                cookie = Some(unsealed);
+            crate::sync::Either::Right(Some(unsealed_cookie)) => {
+                cookie = Some(unsealed_cookie);
             }
             crate::sync::Either::Right(None) => return Err(RelayError::Closed),
         }
@@ -1850,10 +2142,14 @@ async fn perform_dg_registration(
 }
 
 #[cfg(feature = "datagram")]
-async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
+async fn run_dg_rx_pump(
+    inner: Arc<DgLinkInner>,
+    link: Arc<dyn DatagramLink>,
+    cancel: Arc<NotifyFlag>,
+) {
     let lid = link.link_id();
     loop {
-        if inner.shutdown.is_triggered() {
+        if inner.shutdown.is_triggered() || cancel.is_triggered() {
             break;
         }
         // Exit pump if this link was replaced by a newer NAT-rebind link.
@@ -1867,9 +2163,22 @@ async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
             break;
         }
 
-        match race2(inner.shutdown.wait(), link.recv()).await {
-            crate::sync::Either::Left(()) => break,
-            crate::sync::Either::Right(Ok(mut pkt)) => {
+        let recv_res = match race2(
+            race2(inner.shutdown.wait(), cancel.wait()),
+            link.recv(),
+        )
+        .await
+        {
+            crate::sync::Either::Left(_) => break,
+            crate::sync::Either::Right(res) => res,
+        };
+
+        if inner.shutdown.is_triggered() || cancel.is_triggered() {
+            break;
+        }
+
+        match recv_res {
+            Ok(mut pkt) => {
                 if pkt.payload().is_empty() {
                     continue;
                 }
@@ -1895,22 +2204,73 @@ async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
                 match b0 {
                     RELAY_CHALLENGE => {
                         if let Ok(ch) = parse_challenge(payload) {
-                            let tx = inner.state.lock().pending_challenge_tx.take();
-                            if let Some(tx) = tx {
-                                let _ = tx.send(*ch);
+                            // Verify & unseal XChaCha20-Poly1305 cookie BEFORE consuming
+                            // `pending_challenge_tx` so spoofed 57-byte packets cannot abort
+                            // an in-flight registration.
+                            let expected_mac1 = {
+                                inner.state.lock().pending_hs.as_ref().map(|h| h.mac1)
+                            };
+                            if let Some(mac1) = expected_mac1 {
+                                if let Ok(cookie) = unseal_cookie_challenge(
+                                    &inner.config.relay_public_key,
+                                    &mac1,
+                                    ch,
+                                ) {
+                                    let tx = {
+                                        let mut st = inner.state.lock();
+                                        if st.pending_hs.as_ref().is_some_and(|h| h.mac1 == mac1) {
+                                            st.pending_challenge_tx.take()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(cookie);
+                                    }
+                                }
                             }
                         }
                     }
                     RELAY_REGISTER_OK | RELAY_ERR => {
-                        let hs = inner.state.lock().pending_hs.take();
-                        if let Some(mut hs) = hs {
-                            let _ = hs.mac1_input;
-                            let _ = hs.mac1;
-                            if let Some(tx) = hs.reply_tx.take() {
-                                let res = hs.initiator.open_reply(payload).map(|(ok, keys)| {
-                                    (ok.session_token, ok.binding_id, keys, ok.lease_ttl_ms)
-                                });
-                                let _ = tx.send(res);
+                        let expected_len = if b0 == RELAY_REGISTER_OK {
+                            RELAY_REGISTER_OK_LEN
+                        } else {
+                            RELAY_ERR_LEN
+                        };
+                        if payload.len() != expected_len {
+                            continue;
+                        }
+                        // Authenticate Noise Msg 2 BEFORE consuming `pending_hs` so forged
+                        // `[0x04]` / `[0x0B]` packets are silently ignored.
+                        let hs_arc = {
+                            inner
+                                .state
+                                .lock()
+                                .pending_hs
+                                .as_ref()
+                                .map(|h| Arc::clone(&h.initiator))
+                        };
+                        if let Some(hs_arc) = hs_arc {
+                            if let Some(res) = hs_arc.try_open_reply(payload) {
+                                let reply_tx = {
+                                    let mut st = inner.state.lock();
+                                    if st
+                                        .pending_hs
+                                        .as_ref()
+                                        .is_some_and(|h| Arc::ptr_eq(&h.initiator, &hs_arc))
+                                    {
+                                        st.pending_challenge_tx = None;
+                                        st.pending_hs.take().and_then(|mut h| h.reply_tx.take())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(tx) = reply_tx {
+                                    let mapped = res.map(|(ok, keys)| {
+                                        (ok.session_token, ok.binding_id, keys, ok.lease_ttl_ms)
+                                    });
+                                    let _ = tx.send(mapped);
+                                }
                             }
                         }
                     }
@@ -1984,9 +2344,9 @@ async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
                     _ => {}
                 }
             }
-            crate::sync::Either::Right(Err(_)) => {
-                // Only clear inner_link if it hasn't already been replaced by rebind_link.
-                {
+            Err(_) => {
+                // Only clear inner_link/binding if not already replaced by rebind_link.
+                let reset = {
                     let mut st = inner.state.lock();
                     if st
                         .inner_link
@@ -1994,7 +2354,18 @@ async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
                         .is_some_and(|cur| cur.link_id() == lid)
                     {
                         st.inner_link = None;
+                        st.link_cancel = None;
+                        st.binding = None;
+                        st.pending_hs = None;
+                        st.pending_challenge_tx = None;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if reset {
+                    inner.metrics.registered.store(false, Ordering::Release);
+                    inner.rebind_wakeup.notify();
                 }
                 break;
             }
@@ -2208,11 +2579,11 @@ impl PassivePresenceClient {
         agg
     }
 
-    /// Gracefully deregisters the datagram binding (if active) and shuts down all workers.
+    /// Gracefully deregisters active stream and datagram presences and shuts down all workers.
     pub async fn deregister(&self) -> Result<(), RelayError> {
         #[cfg(feature = "stream")]
         if let Some(ref pool) = self.stream_pool {
-            pool.shutdown();
+            pool.deregister().await?;
         }
         #[cfg(feature = "datagram")]
         if let Some(ref dg) = self.datagram_link {

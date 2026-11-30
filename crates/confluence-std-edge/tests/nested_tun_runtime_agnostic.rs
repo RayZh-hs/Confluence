@@ -692,4 +692,367 @@ mod nested_tests {
         assert_eq!(stats.icmp_too_big_sent, 2);
         tun_handle.shutdown();
     }
+
+    #[test]
+    fn se07_nested_overlay_datagram_policy_denial_propagates_denied_not_closed() {
+        use confluence_core::auth::{CredentialProvider, CredentialRequest, SessionAuth};
+        use confluence_core::Credential;
+        use parking_lot::Mutex;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct RoleClaim(String);
+
+        struct DynamicRoleAuth {
+            role: Mutex<String>,
+            ttl: Duration,
+        }
+
+        impl Authorizer for DynamicRoleAuth {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                let role = self.role.lock().clone();
+                let ttl = self.ttl;
+                Box::pin(async move { Ok(Lease::new(ttl).with_context(RoleClaim(role))) })
+            }
+        }
+
+        struct DummyCred;
+        impl CredentialProvider for DummyCred {
+            fn credential<'a>(
+                &'a self,
+                _req: CredentialRequest<'a>,
+            ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+                Box::pin(async { Ok(Credential::from_slice(b"tok").unwrap()) })
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let authz = Arc::new(DynamicRoleAuth {
+            role: Mutex::new("admin".to_owned()),
+            ttl: Duration::from_secs(2),
+        });
+
+        let outer_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_credentials(Arc::new(DummyCred))
+            .build();
+        let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::clone(&authz) as Arc<dyn Authorizer>)
+            .build();
+        let outer_node = Node::builder(tr.runtime.clone()).build();
+        outer_node.add_scope(Arc::clone(&outer_dest)).unwrap();
+
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        outer_origin
+            .register_datagram_carrier("mem-dg", dg_c)
+            .unwrap();
+        let n_dg = Arc::clone(&outer_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = n_dg.serve_datagram_listener(dg_l).await;
+        }));
+
+        let inner_node = Node::builder(tr.runtime.clone()).build();
+        let nested_ep = Arc::new(
+            NestedOverlayEndpoint::new(
+                NestedIngressTarget::node(&inner_node),
+                Arc::clone(&tr.runtime.spawner),
+                NestedOverlayConfig::default(),
+            )
+            .with_policy_fn(|auth: &SessionAuth| {
+                let is_admin = auth
+                    .context::<RoleClaim>()
+                    .is_some_and(|c| c.0 == "admin");
+                if is_admin {
+                    Ok(())
+                } else {
+                    Err(CoreError::Denied)
+                }
+            }),
+        );
+        let _g = outer_dest
+            .publish_datagram_endpoint("nested-dg", BARE_OUTER_DATAGRAM_MTU_FLOOR, nested_ep)
+            .unwrap();
+
+        let outer_sess = tr
+            .spawner
+            .try_block_on(async {
+                outer_origin
+                    .dial_datagram_via(
+                        outer_dest.public_key(),
+                        "nested-dg",
+                        BARE_OUTER_DATAGRAM_MTU_FLOOR,
+                        ExplicitPath::direct(1, "mem-dg", b"d".to_vec()),
+                    )
+                    .await
+            })
+            .unwrap()
+            .unwrap();
+
+        // Downgrade role to "guest" and advance virtual clock so Core performs an in-band lease
+        // renewal, triggering NestedOverlayEndpoint's SessionPolicyHook -> CoreError::Denied!
+        *authz.role.lock() = "guest".to_owned();
+
+        let mut recv_fut = Box::pin(outer_sess.recv());
+        let mut observed = None;
+        for _ in 0..40 {
+            tr.spawner.drive_until_idle();
+            let waker = std::task::Waker::noop();
+            let mut cx = core::task::Context::from_waker(waker);
+            if let core::task::Poll::Ready(res) = recv_fut.as_mut().poll(&mut cx) {
+                observed = Some(res);
+                break;
+            }
+            tr.clock.advance(Duration::from_millis(100));
+        }
+
+        assert_eq!(
+            observed,
+            Some(Err(CoreError::Denied)),
+            "Originator E2eDatagram::recv() must observe CoreError::Denied (not CoreError::Closed) on live policy denial"
+        );
+    }
+}
+
+#[cfg(feature = "tun-l3")]
+mod tun_regression_tests {
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+    use std::time::Duration;
+
+    use confluence_core::auth::{AuthDenied, AuthExtensions, AuthRequest, Authorizer, Lease, SessionAuth};
+    use confluence_core::channel::{DatagramLink, DatagramLinkExt, MtuWatch};
+    use confluence_core::constants::DATAGRAM_MIN_MTU;
+    use confluence_core::handler::DatagramEndpointHandler;
+    use confluence_core::path::ExplicitPath;
+    use confluence_core::runtime::BoxFuture;
+    use confluence_core::testing::{TestRuntime, memory_datagram_channel};
+    use confluence_core::{CoreError, Node, PacketBuf, ScopeInstance, ScopeKeypair};
+    use confluence_std_edge::tun::{
+        InMemoryTunDevice, TunL3Adapter, TunL3Config, TunL3Endpoint, internet_checksum,
+    };
+
+    struct AllowAll;
+    impl Authorizer for AllowAll {
+        fn authorize<'a>(
+            &'a self,
+            _req: AuthRequest<'a>,
+        ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(120))) })
+        }
+    }
+
+    struct CountingWaker(AtomicUsize);
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn build_ipv4_df(src: [u8; 4], dst: [u8; 4], total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6] = 0x40; // DF
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        let cksum = internet_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&cksum.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn se01_tun_l3_endpoint_rejects_concurrent_session_with_busy_and_recovers_on_drop() {
+        let tr = TestRuntime::new();
+        let (tun, tun_peer) = InMemoryTunDevice::pair(1500, 16);
+        let ep = TunL3Endpoint::new(tun, Arc::clone(&tr.runtime.spawner), TunL3Config::default());
+
+        let (mtu_tx_1, mtu_watch_1) = MtuWatch::channel(1300);
+        let auth_1 = SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::empty());
+        let link_1 = tr
+            .spawner
+            .try_block_on(ep.open(auth_1, mtu_watch_1))
+            .unwrap()
+            .expect("first TunL3Endpoint::open must succeed");
+        assert_eq!(tun_peer.mtu(), 1300);
+
+        // Concurrent second session MUST fail closed with CoreError::Busy and MUST NOT mutate MTU!
+        let (_mtu_tx_2, mtu_watch_2) = MtuWatch::channel(900);
+        let auth_2 = SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::empty());
+        let second = tr
+            .spawner
+            .try_block_on(ep.open(auth_2, mtu_watch_2))
+            .unwrap();
+        assert_eq!(
+            second.err(),
+            Some(CoreError::Busy),
+            "second concurrent TunL3Endpoint::open must return CoreError::Busy"
+        );
+        assert_eq!(
+            tun_peer.mtu(),
+            1300,
+            "rejected concurrent open must not mutate active TUN MTU"
+        );
+
+        // Outbound plaintext packet goes exclusively to link_1.
+        let pkt_a = build_ipv4_df([10, 1, 0, 1], [10, 1, 0, 2], 64);
+        tun_peer
+            .try_inject_outbound(PacketBuf::from_payload(&pkt_a))
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let recv_1 = tr.spawner.try_block_on(link_1.recv()).unwrap().unwrap();
+        assert_eq!(recv_1.payload(), pkt_a.as_slice());
+
+        // Drop session 1 -> occupancy guard releases cleanly so session 3 succeeds!
+        drop(link_1);
+        drop(mtu_tx_1);
+        tr.spawner.drive_until_idle();
+
+        let (_mtu_tx_3, mtu_watch_3) = MtuWatch::channel(1200);
+        let auth_3 = SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::empty());
+        let link_3 = tr
+            .spawner
+            .try_block_on(ep.open(auth_3, mtu_watch_3))
+            .unwrap()
+            .expect("subsequent TunL3Endpoint::open must succeed after first link drops");
+        assert_eq!(tun_peer.mtu(), 1200);
+
+        let pkt_b = build_ipv4_df([10, 2, 0, 1], [10, 2, 0, 2], 64);
+        tun_peer
+            .try_inject_outbound(PacketBuf::from_payload(&pkt_b))
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let recv_3 = tr.spawner.try_block_on(link_3.recv()).unwrap().unwrap();
+        assert_eq!(recv_3.payload(), pkt_b.as_slice());
+        drop(link_3);
+    }
+
+    #[test]
+    fn se06_tun_bridge_shutdown_under_backpressure_drains_scope_and_poll_send_ready_wakes_on_close() {
+        let tr = TestRuntime::new();
+
+        // Part A: Full InMemoryTunDevice::from_tunnel + oversize ICMP + inbound traffic -> shutdown()
+        // MUST terminate all bridge tasks and drain ScopeInstance cleanly!
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll))
+            .build();
+        let node = Node::builder(tr.runtime.clone()).build();
+        node.add_scope(Arc::clone(&dest)).unwrap();
+
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        origin.register_datagram_carrier("mem-dg", dg_c).unwrap();
+        let n_dg = Arc::clone(&node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = n_dg.serve_datagram_listener(dg_l).await;
+        }));
+
+        let (dest_tun, dest_tun_peer) = InMemoryTunDevice::pair(1500, 1);
+        let tun_ep = Arc::new(TunL3Adapter::endpoint(
+            dest_tun,
+            Arc::clone(&tr.runtime.spawner),
+            TunL3Config::default(),
+        ));
+        let _g_tun = dest
+            .publish_datagram_endpoint("tun-bp", DATAGRAM_MIN_MTU, tun_ep)
+            .unwrap();
+
+        let e2e = tr
+            .spawner
+            .try_block_on(async {
+                origin
+                    .dial_datagram_via(
+                        dest.public_key(),
+                        "tun-bp",
+                        DATAGRAM_MIN_MTU,
+                        ExplicitPath::direct(1, "mem-dg", b"d".to_vec()),
+                    )
+                    .await
+            })
+            .unwrap()
+            .unwrap();
+
+        // Origin TUN has tiny queue_cap = 1 so `from_tunnel` saturates immediately!
+        let (origin_tun, origin_tun_peer) = InMemoryTunDevice::pair(1500, 1);
+        let handle = TunL3Adapter::start_origin(
+            origin_tun,
+            e2e,
+            tr.runtime.spawner.as_ref(),
+            TunL3Config::default(),
+        );
+        tr.spawner.drive_until_idle();
+        assert!(!origin.is_drained());
+
+        // Inject 3 inbound packets from dest -> origin without draining origin_tun_peer.
+        // Packet 1 fills `from_tunnel` (cap 1); packet 2 stalls Task 3 on `rx_tun.write_packet`.
+        let small = build_ipv4_df([10, 0, 2, 1], [10, 0, 1, 1], 100);
+        for _ in 0..3 {
+            let _ = dest_tun_peer.try_inject_outbound(PacketBuf::from_payload(&small));
+            tr.spawner.drive_until_idle();
+        }
+
+        // Also inject an oversize DF IPv4 packet on origin AND dest while queues are full:
+        // ICMP Too-Big synthesis uses non-blocking `try_write_packet` and MUST NOT deadlock!
+        let oversize = build_ipv4_df([10, 0, 1, 1], [10, 0, 2, 1], 1450);
+        origin_tun_peer
+            .try_inject_outbound(PacketBuf::from_payload(&oversize))
+            .unwrap();
+        tr.spawner.drive_until_idle();
+
+        // Trigger shutdown WITHOUT dropping `handle` yet: must cancel blocked write_packet and close `e2e`!
+        handle.shutdown();
+        for _ in 0..20 {
+            tr.spawner.drive_until_idle();
+            if origin.is_drained() && dest.is_drained() {
+                break;
+            }
+            tr.clock.advance(Duration::from_millis(50));
+        }
+        assert!(
+            origin.is_drained(),
+            "origin ScopeInstance must drain promptly after TunBridgeHandle::shutdown() under TUN write backpressure"
+        );
+        assert!(
+            dest.is_drained(),
+            "dest ScopeInstance must drain promptly after TunBridgeHandle::shutdown()"
+        );
+        drop(handle);
+
+        // Part B: `TunDatagramLink::poll_send_ready` registers `cancel` waker and wakes on `close()`.
+        let (tun_w, _tun_w_peer) = InMemoryTunDevice::pair(1500, 1);
+        let ep_w = TunL3Endpoint::new(tun_w, Arc::clone(&tr.runtime.spawner), TunL3Config::default());
+        let (mtu_tx, mtu_watch) = MtuWatch::channel(1200);
+        let auth = SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::empty());
+        let link = tr
+            .spawner
+            .try_block_on(ep_w.open(auth, mtu_watch))
+            .unwrap()
+            .unwrap();
+
+        // Fill the 1-slot `from_tunnel` queue so `poll_send_ready` parks with Poll::Pending.
+        link.try_send(PacketBuf::from_payload(b"fill")).unwrap();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(link.poll_send_ready(&mut cx), Poll::Pending));
+
+        // Dropping `mtu_tx` causes Task 1 to call `link.close()`, which triggers `cancel` and wakes `waker`!
+        drop(mtu_tx);
+        tr.spawner.drive_until_idle();
+        assert!(
+            counter.0.load(Ordering::Acquire) > 0,
+            "TunDatagramLink::poll_send_ready must wake parked caller on close()"
+        );
+        assert!(matches!(
+            link.poll_send_ready(&mut cx),
+            Poll::Ready(Err(CoreError::Closed))
+        ));
+    }
 }

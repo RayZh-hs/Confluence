@@ -47,8 +47,9 @@ use confluence_std_host::{
     AdminCommandHandler, AdminContext, TelemetryContributor, TelemetryValue,
 };
 use confluence_std_host::{
-    HostError, HostPlan, ListenerHandle, PublicationPlan, ScopePlan, generate_scope_keypair_file,
-    inspect_scope_keypair_file, spawn_tracked_datagram_listener,
+    HostError, HostPlan, ListenerHandle, OriginForwardHandle, PublicationPlan, ScopePlan,
+    ShutdownReport, generate_scope_keypair_file, inspect_scope_keypair_file,
+    spawn_tracked_datagram_listener,
 };
 #[cfg(all(feature = "net", feature = "admin-local", unix))]
 use confluence_std_net::{TcpCarrier, UdpConfig, UdpSocketMux};
@@ -1084,5 +1085,667 @@ fn ingress_demux_precheck_accepts_dg_padded_and_shared_carriers_preserve_pad_pol
             .expect("SharedStreamCarrier must preserve inner IntoStreamHalves::pad_policy")
             .pad_len(PadFrameKind::Data, 0, 100),
         64
+    );
+}
+
+#[test]
+fn se09_concurrent_shutdown_runs_once_and_preserves_udp_alive_drain() {
+    let tr = TestRuntime::new();
+
+    let stop_accepting_calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let fwd_shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let fwd_drained_flag = Arc::new(AtomicBool::new(false));
+    let premature_stop_seen = Arc::new(AtomicBool::new(false));
+
+    let plan = HostPlan::new(tr.runtime.clone());
+    plan.plugins()
+        .register_authorizer("allow", |_ctx| {
+            Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+        })
+        .unwrap();
+
+    {
+        let sa_cnt = Arc::clone(&stop_accepting_calls);
+        let st_cnt = Arc::clone(&stop_calls);
+        let fwd_done = Arc::clone(&fwd_drained_flag);
+        let premature = Arc::clone(&premature_stop_seen);
+        plan.carriers()
+            .register_datagram_listener("mock-udp", move |_node, _demux, _rt| {
+                let sa_cnt = Arc::clone(&sa_cnt);
+                let st_cnt = Arc::clone(&st_cnt);
+                let fwd_done = Arc::clone(&fwd_done);
+                let premature = Arc::clone(&premature);
+                async move {
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let stopped_q = Arc::clone(&stopped);
+                    Ok(ListenerHandle::from_callbacks(
+                        move || {
+                            sa_cnt.fetch_add(1, Ordering::AcqRel);
+                        },
+                        move || {
+                            if !fwd_done.load(Ordering::Acquire) {
+                                premature.store(true, Ordering::Release);
+                            }
+                            stopped.store(true, Ordering::Release);
+                            st_cnt.fetch_add(1, Ordering::AcqRel);
+                        },
+                        move || Box::pin(async {}),
+                        move || stopped_q.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    {
+        let f_shut = Arc::clone(&fwd_shutdown_calls);
+        let f_drained = Arc::clone(&fwd_drained_flag);
+        plan.edges()
+            .register_forward("slow-fwd", move |name, scope_name, _scope, rt| {
+                let name = name.to_owned();
+                let scope_name = scope_name.to_owned();
+                let f_shut = Arc::clone(&f_shut);
+                let f_drained = Arc::clone(&f_drained);
+                async move {
+                    let f_drained_q = Arc::clone(&f_drained);
+                    let f_drained_w = Arc::clone(&f_drained);
+                    let clock = Arc::clone(&rt.clock);
+                    let spawner = Arc::clone(&rt.spawner);
+                    Ok(OriginForwardHandle::from_callbacks(
+                        name,
+                        scope_name,
+                        move || {
+                            if f_shut.fetch_add(1, Ordering::AcqRel) == 0 {
+                                let d = Arc::clone(&f_drained);
+                                let c = Arc::clone(&clock);
+                                spawner.spawn(Box::pin(async move {
+                                    c.sleep(Duration::from_millis(200)).await;
+                                    d.store(true, Ordering::Release);
+                                }));
+                            }
+                        },
+                        move || {
+                            let d = Arc::clone(&f_drained_w);
+                            Box::pin(async move {
+                                assert!(d.load(Ordering::Acquire));
+                            })
+                        },
+                        move || f_drained_q.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    let host = Arc::new(
+        tr.spawner
+            .try_block_on(
+                plan.add_scope(
+                    ScopePlan::new("main", ScopeKeypair::generate())
+                        .with_authorizer("allow")
+                        .with_forward("f1", "slow-fwd"),
+                )
+                .add_datagram_listener("mock-udp")
+                .prepare()
+                .unwrap()
+                .start(),
+            )
+            .unwrap()
+            .unwrap(),
+    );
+
+    let report_a: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let report_b: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+
+    // Caller A starts shutdown with a generous 5s deadline; Caller B concurrently calls
+    // shutdown with a tiny 10ms deadline. Caller B MUST NOT run Phase 5 prematurely!
+    {
+        let h = Arc::clone(&host);
+        let out = Arc::clone(&report_a);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let rep = h.shutdown(Duration::from_secs(5)).await;
+            *out.lock() = Some(rep);
+        }));
+    }
+    {
+        let h = Arc::clone(&host);
+        let out = Arc::clone(&report_b);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let rep = h.shutdown(Duration::from_millis(10)).await;
+            *out.lock() = Some(rep);
+        }));
+    }
+
+    // Drive spawned callers at t=0 so Caller A enters Phase 4 as leader and Caller B parks as waiter.
+    tr.drive_until_idle();
+    assert_eq!(stop_accepting_calls.load(Ordering::Acquire), 1);
+    assert_eq!(stop_calls.load(Ordering::Acquire), 0);
+
+    // Advance past Caller B's 10ms deadline (to 50ms) while drain still needs until 200ms.
+    tr.advance_and_drive(Duration::from_millis(50));
+    assert_eq!(stop_accepting_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        stop_calls.load(Ordering::Acquire),
+        0,
+        "shorter-deadline concurrent caller must not stop UDP listeners during drain"
+    );
+    assert!(!premature_stop_seen.load(Ordering::Acquire));
+    assert!(report_a.lock().is_none());
+    assert!(report_b.lock().is_none());
+
+    // Advance to 200ms (forwarder drain finishes) and one poll tick (5ms) so Phase 4 observes it.
+    tr.advance_and_drive(Duration::from_millis(150));
+    tr.advance_and_drive(Duration::from_millis(10));
+    let rep_a = report_a.lock().expect("caller A must finish");
+    let rep_b = report_b.lock().expect("caller B must finish");
+    assert_eq!(rep_a, rep_b);
+    assert!(rep_a.drained);
+    assert!(!premature_stop_seen.load(Ordering::Acquire));
+    assert_eq!(stop_accepting_calls.load(Ordering::Acquire), 1);
+    assert_eq!(stop_calls.load(Ordering::Acquire), 1);
+    assert_eq!(fwd_shutdown_calls.load(Ordering::Acquire), 1);
+
+    // Subsequent shutdown calls immediately return the cached report without re-running phases.
+    let rep_c = tr
+        .spawner
+        .try_block_on(host.shutdown(Duration::from_secs(1)))
+        .unwrap();
+    assert_eq!(rep_c, rep_a);
+    assert_eq!(stop_accepting_calls.load(Ordering::Acquire), 1);
+    assert_eq!(stop_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn se09_cancelled_shutdown_leader_hands_off_to_waiting_caller() {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    let tr = TestRuntime::new();
+    let drained_flag = Arc::new(AtomicBool::new(false));
+    let plan = HostPlan::new(tr.runtime.clone());
+    plan.plugins()
+        .register_authorizer("allow", |_ctx| {
+            Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+        })
+        .unwrap();
+    {
+        let df = Arc::clone(&drained_flag);
+        plan.edges()
+            .register_forward("gated-fwd", move |name, scope_name, _scope, _rt| {
+                let name = name.to_owned();
+                let scope_name = scope_name.to_owned();
+                let df = Arc::clone(&df);
+                async move {
+                    Ok(OriginForwardHandle::from_callbacks(
+                        name,
+                        scope_name,
+                        || {},
+                        || Box::pin(async {}),
+                        move || df.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    let host = Arc::new(
+        tr.spawner
+            .try_block_on(
+                plan.add_scope(
+                    ScopePlan::new("main", ScopeKeypair::generate())
+                        .with_authorizer("allow")
+                        .with_forward("f1", "gated-fwd"),
+                )
+                .prepare()
+                .unwrap()
+                .start(),
+            )
+            .unwrap()
+            .unwrap(),
+    );
+
+    let report_b: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+
+    // Poll Leader A once so it enters `InProgress` and parks in Phase 4, then spawn Waiter B,
+    // then DROP Leader A! Waiter B must wake up, take over leadership, and finish cleanly.
+    {
+        let mut leader_fut = pin!(host.shutdown(Duration::from_secs(5)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(leader_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        let h = Arc::clone(&host);
+        let out = Arc::clone(&report_b);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *out.lock() = Some(h.shutdown(Duration::from_secs(2)).await);
+        }));
+        tr.drive_until_idle();
+        assert!(report_b.lock().is_none());
+
+        // Drop `leader_fut` (cancelling the leader mid-shutdown).
+    }
+
+    // Release forwarder drain and drive -> Waiter B must take over and finish!
+    drained_flag.store(true, Ordering::Release);
+    tr.drive_until_idle();
+    let rep = report_b
+        .lock()
+        .expect("waiting caller must take over after leader cancellation");
+    assert!(rep.drained);
+}
+
+#[test]
+fn se09_stalled_listener_and_forwarder_shutdown_bounded_by_clock() {
+    // Subcase 1: Listener whose `wait_stopped()` stays Pending forever.
+    {
+        let tr = TestRuntime::new();
+        let plan = HostPlan::new(tr.runtime.clone());
+        plan.plugins()
+            .register_authorizer("allow", |_ctx| {
+                Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+            })
+            .unwrap();
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let stop_called_cb = Arc::clone(&stop_called);
+        plan.carriers()
+            .register_datagram_listener("stalled-listener", move |_node, _demux, _rt| {
+                let sc = Arc::clone(&stop_called_cb);
+                async move {
+                    let sc_q = Arc::clone(&sc);
+                    Ok(ListenerHandle::from_callbacks(
+                        || {},
+                        move || sc.store(true, Ordering::Release),
+                        || Box::pin(core::future::pending()),
+                        move || sc_q.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+
+        let host = Arc::new(
+            tr.spawner
+                .try_block_on(
+                    plan.add_scope(
+                        ScopePlan::new("main", ScopeKeypair::generate()).with_authorizer("allow"),
+                    )
+                    .add_datagram_listener("stalled-listener")
+                    .prepare()
+                    .unwrap()
+                    .start(),
+                )
+                .unwrap()
+                .unwrap(),
+        );
+
+        let result: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let h = Arc::clone(&host);
+        let res_slot = Arc::clone(&result);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *res_slot.lock() = Some(h.shutdown(Duration::from_millis(200)).await);
+        }));
+        tr.drive_until_idle();
+
+        tr.advance_and_drive(Duration::from_millis(100));
+        assert!(stop_called.load(Ordering::Acquire));
+        assert!(result.lock().is_none());
+
+        tr.advance_and_drive(Duration::from_millis(100));
+        let report = result
+            .lock()
+            .expect("shutdown must finish at deadline despite stalled listener");
+        assert!(!report.drained);
+        assert_eq!(report.elapsed, Duration::from_millis(200));
+    }
+
+    // Subcase 2: Forwarder whose `is_drained()` stays `false` forever.
+    {
+        let tr = TestRuntime::new();
+        let plan = HostPlan::new(tr.runtime.clone());
+        plan.plugins()
+            .register_authorizer("allow", |_ctx| {
+                Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+            })
+            .unwrap();
+        let listener_stopped = Arc::new(AtomicBool::new(false));
+        let ls = Arc::clone(&listener_stopped);
+        plan.carriers()
+            .register_datagram_listener("healthy-listener", move |_node, _demux, _rt| {
+                let ls = Arc::clone(&ls);
+                async move {
+                    let ls_q = Arc::clone(&ls);
+                    Ok(ListenerHandle::from_callbacks(
+                        || {},
+                        move || ls.store(true, Ordering::Release),
+                        || Box::pin(async {}),
+                        move || ls_q.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+        plan.edges()
+            .register_forward("stalled-fwd", |name, scope_name, _scope, _rt| {
+                let name = name.to_owned();
+                let scope_name = scope_name.to_owned();
+                async move {
+                    Ok(OriginForwardHandle::from_callbacks(
+                        name,
+                        scope_name,
+                        || {},
+                        || Box::pin(core::future::pending()),
+                        || false,
+                    ))
+                }
+            })
+            .unwrap();
+
+        let host = Arc::new(
+            tr.spawner
+                .try_block_on(
+                    plan.add_scope(
+                        ScopePlan::new("main", ScopeKeypair::generate())
+                            .with_authorizer("allow")
+                            .with_forward("f1", "stalled-fwd"),
+                    )
+                    .add_datagram_listener("healthy-listener")
+                    .prepare()
+                    .unwrap()
+                    .start(),
+                )
+                .unwrap()
+                .unwrap(),
+        );
+
+        let result: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let h = Arc::clone(&host);
+        let res_slot = Arc::clone(&result);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *res_slot.lock() = Some(h.shutdown(Duration::from_millis(150)).await);
+        }));
+        tr.drive_until_idle();
+
+        tr.advance_and_drive(Duration::from_millis(150));
+        let report = result
+            .lock()
+            .expect("shutdown must finish at deadline despite stalled forwarder");
+        assert!(!report.drained);
+        assert_eq!(report.elapsed, Duration::from_millis(150));
+        assert!(listener_stopped.load(Ordering::Acquire));
+    }
+
+    // Subcase 3: Forwarder reporting `is_drained() == true` while `wait_drained()` hangs forever.
+    {
+        let tr = TestRuntime::new();
+        let plan = HostPlan::new(tr.runtime.clone());
+        plan.plugins()
+            .register_authorizer("allow", |_ctx| {
+                Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+            })
+            .unwrap();
+        plan.edges()
+            .register_forward("hanging-wait-fwd", |name, scope_name, _scope, _rt| {
+                let name = name.to_owned();
+                let scope_name = scope_name.to_owned();
+                async move {
+                    Ok(OriginForwardHandle::from_callbacks(
+                        name,
+                        scope_name,
+                        || {},
+                        || Box::pin(core::future::pending()),
+                        || true,
+                    ))
+                }
+            })
+            .unwrap();
+
+        let host = Arc::new(
+            tr.spawner
+                .try_block_on(
+                    plan.add_scope(
+                        ScopePlan::new("main", ScopeKeypair::generate())
+                            .with_authorizer("allow")
+                            .with_forward("f1", "hanging-wait-fwd"),
+                    )
+                    .prepare()
+                    .unwrap()
+                    .start(),
+                )
+                .unwrap()
+                .unwrap(),
+        );
+
+        let result: Arc<parking_lot::Mutex<Option<ShutdownReport>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let h = Arc::clone(&host);
+        let res_slot = Arc::clone(&result);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *res_slot.lock() = Some(h.shutdown(Duration::from_millis(120)).await);
+        }));
+        tr.drive_until_idle();
+
+        tr.advance_and_drive(Duration::from_millis(120));
+        let report = result
+            .lock()
+            .expect("Phase 5 must bound wait_drained on runtime.clock");
+        assert!(!report.drained);
+        assert_eq!(report.elapsed, Duration::from_millis(120));
+    }
+}
+
+#[cfg(feature = "edge")]
+#[tokio::test(flavor = "current_thread")]
+async fn se09_origin_forward_handle_from_bound_forward_tracks_drain_guard() {
+    use confluence_std_edge::{TcpForwardConfig, TcpForwardOrigin};
+
+    let tr = TestRuntime::new();
+    let bound = TcpForwardOrigin::bind_with_dialer(
+        TcpForwardConfig::new("127.0.0.1:0".parse().unwrap()),
+        Arc::clone(&tr.runtime.clock),
+        Arc::clone(&tr.runtime.spawner),
+        || async {
+            core::future::pending::<()>().await;
+            Err(CoreError::Closed)
+        },
+    )
+    .await
+    .unwrap();
+
+    // `active_flows` is 0, yet the accept loop's `DrainGuard` is still live.
+    assert_eq!(bound.stats().active_flows, 0);
+    let handle = OriginForwardHandle::from_bound_forward("edge-tcp", "main", bound);
+    assert!(!handle.is_drained());
+
+    // Calling `shutdown()` signals the driver task, which has NOT yet exited on `TestSpawner`.
+    // `is_drained()` MUST remain `false` (no false positive from `active_flows == 0`)!
+    handle.shutdown();
+    assert!(
+        !handle.is_drained(),
+        "OriginForwardHandle::from_bound_forward must reflect BoundForward::is_drained(), not active_flows == 0"
+    );
+
+    // Driving the accept task allows it to exit and drop its `DrainGuard`.
+    tr.drive_until_idle();
+    assert!(handle.is_drained());
+    tr.spawner.try_block_on(handle.wait_drained()).unwrap();
+}
+
+#[test]
+fn se09_drop_host_runtime_without_shutdown_stops_tasks_and_releases_node() {
+    let tr = TestRuntime::new();
+
+    let stream_listener_exited = Arc::new(AtomicBool::new(false));
+    let forward_exited = Arc::new(AtomicBool::new(false));
+    let dgram_listener_dropped = Arc::new(AtomicBool::new(false));
+
+    struct DropFlagDgListener {
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for DropFlagDgListener {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    impl confluence_core::channel::DatagramListener for DropFlagDgListener {
+        type Link = Arc<confluence_core::testing::MemoryDatagramLink>;
+
+        async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+            core::future::pending().await
+        }
+    }
+
+    let plan = HostPlan::new(tr.runtime.clone());
+    plan.plugins()
+        .register_authorizer("allow", |_ctx| {
+            Ok(Arc::new(AllowAllAuth) as Arc<dyn Authorizer>)
+        })
+        .unwrap();
+    plan.edges()
+        .register_stream_endpoint("echo", |ctx| {
+            Ok(Arc::new(EchoStreamEndpoint {
+                runtime: ctx.runtime.clone(),
+            }) as Arc<dyn StreamEndpointHandler>)
+        })
+        .unwrap();
+
+    // Stream listener task holding a strong `Arc<Node>` until `ListenerHandle::stop()` is called.
+    {
+        let exited = Arc::clone(&stream_listener_exited);
+        plan.carriers()
+            .register_stream_listener("strong-node-stream", move |node, _demux, rt| {
+                let exited = Arc::clone(&exited);
+                async move {
+                    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+                    let stopped_flag = Arc::new(AtomicBool::new(false));
+                    let sf = Arc::clone(&stopped_flag);
+                    rt.spawner.spawn(Box::pin(async move {
+                        let _held_node = node;
+                        while !*stop_rx.borrow_and_update() {
+                            if stop_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        exited.store(true, Ordering::Release);
+                    }));
+                    Ok(ListenerHandle::from_callbacks(
+                        || {},
+                        move || {
+                            sf.store(true, Ordering::Release);
+                            let _ = stop_tx.send(true);
+                        },
+                        || Box::pin(async {}),
+                        move || stopped_flag.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    // Tracked datagram listener.
+    {
+        let dropped = Arc::clone(&dgram_listener_dropped);
+        plan.carriers()
+            .register_datagram_listener("tracked-dg", move |node, _demux, rt| {
+                let dropped = Arc::clone(&dropped);
+                async move {
+                    Ok(spawn_tracked_datagram_listener(
+                        &node,
+                        DropFlagDgListener { dropped },
+                        &rt,
+                        Duration::from_secs(5),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    // Originator forwarder task holding strong `Arc<ScopeInstance>` until `shutdown()` is called.
+    {
+        let f_exited = Arc::clone(&forward_exited);
+        plan.edges()
+            .register_forward("strong-scope-fwd", move |name, scope_name, scope, rt| {
+                let name = name.to_owned();
+                let scope_name = scope_name.to_owned();
+                let f_exited = Arc::clone(&f_exited);
+                async move {
+                    let (tx, mut rx) = tokio::sync::watch::channel(false);
+                    let exited_q = Arc::clone(&f_exited);
+                    rt.spawner.spawn(Box::pin(async move {
+                        let _held_scope = scope;
+                        while !*rx.borrow_and_update() {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        f_exited.store(true, Ordering::Release);
+                    }));
+                    Ok(OriginForwardHandle::from_callbacks(
+                        name,
+                        scope_name,
+                        move || {
+                            let _ = tx.send(true);
+                        },
+                        || Box::pin(async {}),
+                        move || exited_q.load(Ordering::Acquire),
+                    ))
+                }
+            })
+            .unwrap();
+    }
+
+    let host = tr
+        .spawner
+        .try_block_on(
+            plan.add_scope(
+                ScopePlan::new("main", ScopeKeypair::generate())
+                    .with_authorizer("allow")
+                    .with_publication(PublicationPlan::StreamEndpoint {
+                        name: "echo".into(),
+                        factory: "echo".into(),
+                    })
+                    .with_forward("f1", "strong-scope-fwd"),
+            )
+            .add_stream_listener("strong-node-stream")
+            .add_datagram_listener("tracked-dg")
+            .prepare()
+            .unwrap()
+            .start(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let weak_node = host.node().downgrade();
+    let publications = Arc::clone(host.publication_inventory());
+    assert_eq!(publications.len(), 1);
+    assert!(weak_node.upgrade().is_some());
+
+    // Drop `HostRuntime` directly WITHOUT calling `.shutdown().await`!
+    drop(host);
+    tr.drive_until_idle();
+
+    assert!(
+        stream_listener_exited.load(Ordering::Acquire),
+        "dropping HostRuntime must stop stream listeners"
+    );
+    assert!(
+        dgram_listener_dropped.load(Ordering::Acquire),
+        "dropping HostRuntime must stop tracked datagram listeners"
+    );
+    assert!(
+        forward_exited.load(Ordering::Acquire),
+        "dropping HostRuntime must shut down originator forwarders"
+    );
+    assert_eq!(
+        publications.len(),
+        0,
+        "dropping HostRuntime must clear PublishGuards"
+    );
+    assert!(
+        weak_node.upgrade().is_none(),
+        "dropping HostRuntime must release all Node references cleanly"
     );
 }

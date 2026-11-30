@@ -827,8 +827,16 @@ struct SharedUdpSocket {
 
 type OpeningPredicate = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
+struct AcceptItem {
+    link: UdpPeerLink,
+    /// Optional opening packet deferred until the janitor completes `attach_datagram(link)` on an
+    /// already-active outbound link, ensuring the running outbound `DatagramPort` pump cannot pop
+    /// and drop `SETUP_FWD` before `has_inbound` transitions to `true`.
+    deferred_opening: Option<PacketBuf>,
+}
+
 struct DomainAcceptState {
-    buf: VecDeque<UdpPeerLink>,
+    buf: VecDeque<AcceptItem>,
     cap: usize,
     closed: bool,
     close_error: CoreError,
@@ -853,13 +861,20 @@ impl DomainAcceptQueue {
         }
     }
 
-    fn try_push(&self, link: UdpPeerLink) -> Result<(), UdpPeerLink> {
+    fn try_push(
+        &self,
+        link: UdpPeerLink,
+        deferred_opening: Option<PacketBuf>,
+    ) -> Result<(), (UdpPeerLink, Option<PacketBuf>)> {
         let to_wake = {
             let mut st = lock_unpoisoned(&self.state);
             if st.closed || st.buf.len() >= st.cap {
-                return Err(link);
+                return Err((link, deferred_opening));
             }
-            st.buf.push_back(link);
+            st.buf.push_back(AcceptItem {
+                link,
+                deferred_opening,
+            });
             core::mem::take(&mut st.waiters)
         };
         for waker in to_wake {
@@ -868,12 +883,12 @@ impl DomainAcceptQueue {
         Ok(())
     }
 
-    async fn accept(&self) -> Result<UdpPeerLink, CoreError> {
+    async fn accept_item(&self) -> Result<AcceptItem, CoreError> {
         poll_fn(|cx| {
             let mut st = lock_unpoisoned(&self.state);
-            while let Some(link) = st.buf.pop_front() {
-                if !link.is_closed() {
-                    return Poll::Ready(Ok(link));
+            while let Some(item) = st.buf.pop_front() {
+                if !item.link.is_closed() {
+                    return Poll::Ready(Ok(item));
                 }
             }
             if st.closed {
@@ -891,6 +906,16 @@ impl DomainAcceptQueue {
         .await
     }
 
+    async fn accept(&self) -> Result<UdpPeerLink, CoreError> {
+        let item = self.accept_item().await?;
+        if let Some(pkt) = item.deferred_opening {
+            if let Err(err) = item.link.inner.queue.try_push(pkt) {
+                item.link.inner.shared.pool.recycle(err.packet);
+            }
+        }
+        Ok(item.link)
+    }
+
     fn close_with_error(&self, err: CoreError) {
         let (discarded, to_wake) = {
             let mut st = lock_unpoisoned(&self.state);
@@ -903,8 +928,8 @@ impl DomainAcceptQueue {
                 core::mem::take(&mut st.waiters),
             )
         };
-        for link in discarded {
-            link.close();
+        for item in discarded {
+            item.link.close();
         }
         for waker in to_wake {
             waker.wake();
@@ -920,11 +945,25 @@ struct DomainPeerEntry {
     weak_link: Weak<UdpPeerLinkInner>,
     admitted: bool,
     inbound_accepted: bool,
+    outbound_opened: bool,
+}
+
+enum RetirePlan {
+    /// Entry in `entries` matches `link_id` and is shared with outbound usage
+    /// (`outbound_opened == true`): detach inbound ownership in Core and clear
+    /// `inbound_accepted = false` without touching `retiring` or tearing down the live link.
+    SharedOutbound,
+    /// Entry in `entries` matches `link_id` and is pure inbound-only (`outbound_opened == false`):
+    /// detach inbound ownership, await `DatagramIngress::closed()`, close the link, and remove it.
+    FullInbound(Arc<NotifyFlag>),
+    /// Entry in `entries` was already removed or replaced by a different `link_id`: never insert
+    /// `peer_addr` into `retiring` or modify the newer live entry.
+    Stale,
 }
 
 struct PeerTableState {
     entries: HashMap<SocketAddr, DomainPeerEntry>,
-    retiring: HashMap<SocketAddr, Arc<NotifyFlag>>,
+    retiring: HashMap<SocketAddr, (LinkId, Arc<NotifyFlag>)>,
     provisional_count: usize,
     admitted_count: usize,
     closed: bool,
@@ -987,6 +1026,7 @@ struct PeerDomain {
     peers: Mutex<PeerTableState>,
     accept_queue: Arc<DomainAcceptQueue>,
     counters: Arc<DomainCounters>,
+    janitor_accepting: AtomicUsize,
 }
 
 impl PeerDomain {
@@ -1022,6 +1062,7 @@ impl PeerDomain {
             }),
             accept_queue: Arc::new(DomainAcceptQueue::new(accept_cap)),
             counters: Arc::new(DomainCounters::default()),
+            janitor_accepting: AtomicUsize::new(0),
         })
     }
 
@@ -1094,13 +1135,65 @@ impl PeerDomain {
         }
     }
 
-    fn begin_retiring_peer(&self, peer_addr: SocketAddr) -> Arc<NotifyFlag> {
+    fn begin_retire_ingress(&self, peer_addr: SocketAddr, link_id: LinkId) -> RetirePlan {
         let mut st = lock_unpoisoned(&self.peers);
+        let Some(entry) = st.entries.get(&peer_addr) else {
+            return RetirePlan::Stale;
+        };
+        if entry.link_id != link_id {
+            return RetirePlan::Stale;
+        }
+        if entry.outbound_opened {
+            return RetirePlan::SharedOutbound;
+        }
         let flag = Arc::new(NotifyFlag::new());
-        if let Some(prev) = st.retiring.insert(peer_addr, Arc::clone(&flag)) {
+        if let Some((_, prev)) = st.retiring.insert(peer_addr, (link_id, Arc::clone(&flag))) {
             prev.trigger();
         }
-        flag
+        RetirePlan::FullInbound(flag)
+    }
+
+    fn clear_inbound_accepted(&self, peer_addr: SocketAddr, link_id: LinkId) {
+        let mut st = lock_unpoisoned(&self.peers);
+        if let Some(entry) = st.entries.get_mut(&peer_addr) {
+            if entry.link_id == link_id {
+                entry.inbound_accepted = false;
+            }
+        }
+    }
+
+    /// Handles a failed inbound attachment (`attach_fn` returning `Err`/`None` or saturated
+    /// `accept_queue`). Preserves outbound-opened links by resetting `inbound_accepted = false`
+    /// without closing the live link or removing it from `entries`.
+    fn handle_attach_failure(
+        &self,
+        peer_addr: SocketAddr,
+        link_id: LinkId,
+        closed_flag: &AtomicBool,
+        queue: &BoundedPacketQueue,
+    ) {
+        let should_teardown = {
+            let mut st = lock_unpoisoned(&self.peers);
+            match st.entries.get_mut(&peer_addr) {
+                Some(entry) if entry.link_id == link_id => {
+                    if entry.outbound_opened {
+                        entry.inbound_accepted = false;
+                        false
+                    } else {
+                        let _ = st.remove_entry(&peer_addr);
+                        self.counters
+                            .set_counts(st.provisional_count, st.admitted_count);
+                        true
+                    }
+                }
+                _ => false,
+            }
+        };
+        if should_teardown {
+            closed_flag.store(true, Ordering::Release);
+            queue.close();
+            self.shared.send_readiness.wake_link(link_id);
+        }
     }
 
     fn finish_retiring_peer(&self, peer_addr: SocketAddr, link_id: LinkId, flag: &Arc<NotifyFlag>) {
@@ -1118,7 +1211,7 @@ impl PeerDomain {
             if st
                 .retiring
                 .get(&peer_addr)
-                .is_some_and(|cur| Arc::ptr_eq(cur, flag))
+                .is_some_and(|(id, cur)| *id == link_id && Arc::ptr_eq(cur, flag))
             {
                 st.retiring.remove(&peer_addr);
             }
@@ -1150,7 +1243,7 @@ impl PeerDomain {
                 st.close_error = err.clone();
             }
             let entries: Vec<DomainPeerEntry> = st.entries.drain().map(|(_, e)| e).collect();
-            let flags: Vec<Arc<NotifyFlag>> = st.retiring.drain().map(|(_, f)| f).collect();
+            let flags: Vec<Arc<NotifyFlag>> = st.retiring.drain().map(|(_, (_, f))| f).collect();
             st.provisional_count = 0;
             st.admitted_count = 0;
             self.counters.set_counts(0, 0);
@@ -1205,6 +1298,7 @@ impl PeerDomain {
         peer_addr: SocketAddr,
         admitted: bool,
         inbound_accepted: bool,
+        outbound_opened: bool,
     ) -> (UdpPeerLink, DomainPeerEntry) {
         let now = self.shared.runtime.clock.now();
         let queue = Arc::new(BoundedPacketQueue::new(self.limits.per_peer_queue_cap));
@@ -1248,6 +1342,7 @@ impl PeerDomain {
             weak_link: Arc::downgrade(&inner),
             admitted,
             inbound_accepted,
+            outbound_opened,
         };
 
         (UdpPeerLink { inner }, entry)
@@ -1266,15 +1361,30 @@ impl PeerDomain {
                 let mut st = lock_unpoisoned(&self.peers);
                 if st.closed {
                     Some(Err(st.close_error.clone()))
-                } else if let Some(flag) = st.retiring.get(&peer_addr).cloned() {
-                    wait_retire = Some(flag);
-                    None
                 } else {
+                    let retiring_entry = st.retiring.get(&peer_addr).cloned();
                     let mut reuse: Option<Arc<UdpPeerLinkInner>> = None;
                     let mut remove_existing = false;
-                    if let Some(existing) = st.entries.get(&peer_addr) {
-                        if let Some(live) = existing.weak_link.upgrade() {
+                    let mut existing_is_retiring = false;
+
+                    // Always check `st.entries` BEFORE `st.retiring`: never block outbound dials
+                    // when a live, non-retiring entry already exists for `peer_addr`.
+                    if let Some(existing) = st.entries.get_mut(&peer_addr) {
+                        if retiring_entry
+                            .as_ref()
+                            .is_some_and(|(retiring_id, _)| *retiring_id == existing.link_id)
+                        {
+                            existing_is_retiring = true;
+                        } else if let Some(live) = existing.weak_link.upgrade() {
                             if !live.closed.load(Ordering::Acquire) {
+                                existing.outbound_opened = true;
+                                if !existing.admitted {
+                                    existing.admitted = true;
+                                    st.provisional_count = st.provisional_count.saturating_sub(1);
+                                    st.admitted_count = st.admitted_count.saturating_add(1);
+                                    self.counters
+                                        .set_counts(st.provisional_count, st.admitted_count);
+                                }
                                 reuse = Some(live);
                             } else {
                                 stale_link = Some(live);
@@ -1287,9 +1397,24 @@ impl PeerDomain {
 
                     if let Some(live) = reuse {
                         Some(Ok(UdpPeerLink { inner: live }))
+                    } else if existing_is_retiring {
+                        if let Some((_, flag)) = retiring_entry {
+                            wait_retire = Some(flag);
+                        }
+                        None
+                    } else if let Some((_, flag)) = retiring_entry {
+                        if remove_existing {
+                            let _ = st.remove_entry(&peer_addr);
+                            self.counters
+                                .set_counts(st.provisional_count, st.admitted_count);
+                        }
+                        wait_retire = Some(flag);
+                        None
                     } else {
                         if remove_existing {
                             let _ = st.remove_entry(&peer_addr);
+                            self.counters
+                                .set_counts(st.provisional_count, st.admitted_count);
                         }
                         if st.entries.len() >= self.limits.max_peers {
                             st.prune_dead();
@@ -1297,7 +1422,7 @@ impl PeerDomain {
                         if st.entries.len() >= self.limits.max_peers {
                             Some(Err(CoreError::Busy))
                         } else {
-                            let (link, entry) = self.allocate_link(peer_addr, true, false);
+                            let (link, entry) = self.allocate_link(peer_addr, true, false, true);
                             st.insert_entry(peer_addr, entry);
                             self.counters
                                 .set_counts(st.provisional_count, st.admitted_count);
@@ -1367,6 +1492,12 @@ impl PeerDomain {
             // peer now sends a valid opening packet (e.g. reverse dial on the same UDP socket),
             // also surface it through `accept_queue` so Core deduplicates inbound ownership onto
             // the exact same `LinkId`.
+            //
+            // When an explicit janitor driver (`serve_on_node` / `serve_on_scope`) is actively
+            // accepting, defer the opening packet inside the accept queue item so the janitor
+            // pushes it into `queue` strictly AFTER `attach_datagram(link)` flips `has_inbound`
+            // to `true` (preventing the already-running outbound `DatagramPort` pump from popping
+            // and dropping a single-packet `SETUP_FWD` before attachment completes).
             if !inbound_accepted && self.passes_opening_predicate(pkt.payload()) {
                 if let Some(live) = weak_link.upgrade() {
                     let should_push = {
@@ -1383,16 +1514,27 @@ impl PeerDomain {
                         }
                     };
                     if should_push {
-                        if let Err(unaccepted) =
-                            self.accept_queue.try_push(UdpPeerLink { inner: live })
-                        {
-                            drop(unaccepted);
-                            let mut st = lock_unpoisoned(&self.peers);
-                            if let Some(entry) = st.entries.get_mut(&peer_addr) {
-                                if entry.link_id == link_id {
-                                    entry.inbound_accepted = false;
+                        if self.janitor_accepting.load(Ordering::Acquire) > 0 {
+                            match self
+                                .accept_queue
+                                .try_push(UdpPeerLink { inner: live }, Some(pkt))
+                            {
+                                Ok(()) => return None,
+                                Err((unaccepted, deferred_pkt)) => {
+                                    drop(unaccepted);
+                                    self.clear_inbound_accepted(peer_addr, link_id);
+                                    self.counters
+                                        .capacity_drops_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    return deferred_pkt;
                                 }
                             }
+                        } else if let Err((unaccepted, _)) = self
+                            .accept_queue
+                            .try_push(UdpPeerLink { inner: live }, None)
+                        {
+                            drop(unaccepted);
+                            self.clear_inbound_accepted(peer_addr, link_id);
                         }
                     }
                 }
@@ -1426,22 +1568,34 @@ impl PeerDomain {
 
         // Admit new provisional peer link under capacity bounds.
         let mut rejected_pkt: Option<PacketBuf> = None;
-        let created_link: Option<(LinkId, UdpPeerLink)> = {
+        let created_link: Option<(LinkId, UdpPeerLink, Option<PacketBuf>)> = {
             let mut st = lock_unpoisoned(&self.peers);
             if st.closed || st.retiring.contains_key(&peer_addr) {
                 rejected_pkt = Some(pkt);
                 None
-            } else if let Some(existing) = st.entries.get(&peer_addr) {
+            } else if let Some(existing) = st.entries.get_mut(&peer_addr) {
                 // Concurrent `open_link` inserted this peer while we checked the predicate.
-                if let Err(err) = existing.queue.try_push(pkt) {
-                    if err.error == CoreError::WouldBlock {
-                        self.counters
-                            .queue_drops_total
-                            .fetch_add(1, Ordering::Relaxed);
+                let defer_for_janitor = !existing.inbound_accepted
+                    && self.janitor_accepting.load(Ordering::Acquire) > 0;
+                if defer_for_janitor {
+                    if let Some(live) = existing.weak_link.upgrade() {
+                        existing.inbound_accepted = true;
+                        Some((existing.link_id, UdpPeerLink { inner: live }, Some(pkt)))
+                    } else {
+                        rejected_pkt = Some(pkt);
+                        None
                     }
-                    rejected_pkt = Some(err.packet);
+                } else {
+                    if let Err(err) = existing.queue.try_push(pkt) {
+                        if err.error == CoreError::WouldBlock {
+                            self.counters
+                                .queue_drops_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        rejected_pkt = Some(err.packet);
+                    }
+                    None
                 }
-                None
             } else {
                 if st.entries.len() >= self.limits.max_peers
                     || st.provisional_count >= self.limits.max_provisional_peers
@@ -1458,7 +1612,7 @@ impl PeerDomain {
                     rejected_pkt = Some(pkt);
                     None
                 } else {
-                    let (link, entry) = self.allocate_link(peer_addr, false, true);
+                    let (link, entry) = self.allocate_link(peer_addr, false, true, false);
                     let link_id = entry.link_id;
                     if let Err(err) = entry.queue.try_push(pkt) {
                         rejected_pkt = Some(err.packet);
@@ -1467,20 +1621,26 @@ impl PeerDomain {
                         st.insert_entry(peer_addr, entry);
                         self.counters
                             .set_counts(st.provisional_count, st.admitted_count);
-                        Some((link_id, link))
+                        Some((link_id, link, None))
                     }
                 }
             }
         };
 
-        if let Some((link_id, link)) = created_link {
-            if let Err(unaccepted) = self.accept_queue.try_push(link) {
+        if let Some((link_id, link, deferred_opening)) = created_link {
+            if let Err((unaccepted, deferred_pkt)) =
+                self.accept_queue.try_push(link, deferred_opening)
+            {
                 self.counters
                     .capacity_drops_total
                     .fetch_add(1, Ordering::Relaxed);
-                unaccepted.close();
-                self.remove_if_matches(peer_addr, link_id);
+                let closed_flag = Arc::clone(&unaccepted.inner.closed);
+                let queue = Arc::clone(&unaccepted.inner.queue);
                 drop(unaccepted);
+                self.handle_attach_failure(peer_addr, link_id, &closed_flag, &queue);
+                if deferred_pkt.is_some() {
+                    rejected_pkt = deferred_pkt;
+                }
             }
         }
 
@@ -1566,17 +1726,15 @@ impl UdpPeerLink {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    fn handle_emsgsize(&self, packet: PacketBuf) -> TrySendError {
+    fn handle_emsgsize_with_pmtu(&self, packet: PacketBuf, kernel_mtu: Option<u16>) -> TrySendError {
         let base_mtu = self.inner.shared.base_mtu;
         let overhead = if self.inner.ext_prefix.is_some() {
             EXTENSION_HEADER_LEN as u16
         } else {
             0
         };
-        if let Some(kernel_mtu) =
-            extract_udp_path_mtu(&self.inner.shared.socket, self.inner.peer_addr)
-        {
-            let bound = kernel_mtu.min(base_mtu).max(1);
+        if let Some(pmtu) = kernel_mtu {
+            let bound = pmtu.min(base_mtu).max(1);
             let mtu_tx = lock_unpoisoned(&self.inner.mtu_tx);
             if bound < mtu_tx.current() {
                 mtu_tx.set(bound);
@@ -1587,36 +1745,38 @@ impl UdpPeerLink {
                 packet,
             )
         } else {
-            // No kernel PMTU bound reported: report `packet.len() - 1` WITHOUT collapsing
-            // `MtuSender` down to `1232 B`, so speculative DPLPMTUD probes above the path MTU
-            // never poison steady-state MTU.
+            // No kernel PMTU bound reported: `packet.len()` is already the inner payload length
+            // (any 9-byte extension header was stripped before calling this helper). Cap at
+            // `base_mtu - overhead` without subtracting `overhead` a second time, and WITHOUT
+            // collapsing `MtuSender` down to `1232 B`, so speculative DPLPMTUD probes above the
+            // path MTU never poison steady-state MTU.
+            let inner_cap = base_mtu.saturating_sub(overhead);
             let bound = u16::try_from(packet.len().saturating_sub(1))
                 .unwrap_or(u16::MAX)
-                .min(base_mtu);
-            TrySendError::new(
-                CoreError::MtuTooSmall(bound.saturating_sub(overhead)),
-                packet,
-            )
+                .min(inner_cap);
+            TrySendError::new(CoreError::MtuTooSmall(bound), packet)
         }
     }
-}
 
-impl DatagramLink for UdpPeerLink {
-    fn caps(&self) -> ChannelCaps {
-        self.inner.caps.clone()
+    #[cfg(test)]
+    fn handle_emsgsize(&self, packet: PacketBuf) -> TrySendError {
+        let kernel_mtu = extract_udp_path_mtu(&self.inner.shared.socket, self.inner.peer_addr);
+        self.handle_emsgsize_with_pmtu(packet, kernel_mtu)
     }
 
-    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
-        self.inner.shared.send_readiness.poll_ready(
-            &self.inner.shared.socket,
-            self.inner.link_id,
-            &self.inner.closed,
-            self.inner.caps.mtu(),
-            cx,
-        )
-    }
-
-    fn try_send(&self, mut packet: PacketBuf) -> Result<(), TrySendError> {
+    fn try_send_with<S, E, D>(
+        &self,
+        mut packet: PacketBuf,
+        retry_unmatched_emsgsize: bool,
+        mut send_wire: S,
+        mut extract_pmtu: E,
+        mut drain_errqueue: D,
+    ) -> Result<(), TrySendError>
+    where
+        S: FnMut(&[u8]) -> io::Result<usize>,
+        E: FnMut() -> Option<u16>,
+        D: FnMut(),
+    {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(TrySendError::new(CoreError::Closed, packet));
         }
@@ -1644,11 +1804,7 @@ impl DatagramLink for UdpPeerLink {
             None => packet.payload(),
         };
 
-        let send_res = self
-            .inner
-            .shared
-            .socket
-            .try_send_to(wire_slice, self.inner.send_addr);
+        let send_res = send_wire(wire_slice);
 
         let finalize_err = |mut pkt: PacketBuf, err: CoreError| -> TrySendError {
             if prepended {
@@ -1667,25 +1823,75 @@ impl DatagramLink for UdpPeerLink {
                 Err(finalize_err(packet, CoreError::WouldBlock))
             }
             Err(err) if is_emsgsize(&err) => {
+                if let Some(kernel_mtu) = extract_pmtu() {
+                    if prepended {
+                        let _ = packet.strip_header(EXTENSION_HEADER_LEN);
+                    }
+                    return Err(self.handle_emsgsize_with_pmtu(packet, Some(kernel_mtu)));
+                }
+                if retry_unmatched_emsgsize {
+                    // On Linux/Android with `IP_RECVERR` / `IPV6_RECVERR` on a shared unconnected
+                    // UDP socket, an ICMP `EMSGSIZE` arriving for Peer A latches
+                    // `sk->sk_err = EMSGSIZE` and fails the next `sendto()` to Peer B even for
+                    // tiny packets. When `extract_udp_path_mtu` returns `None` (no matching entry
+                    // for `self.inner.peer_addr`), drain any remaining errqueue entries and retry
+                    // `try_send_to` once with the wire bytes (including any prepended extension
+                    // header) still intact.
+                    drain_errqueue();
+                    let retry_slice: &[u8] = match fallback_wire.as_deref() {
+                        Some(buf) => buf,
+                        None => packet.payload(),
+                    };
+                    match send_wire(retry_slice) {
+                        Ok(_) => {
+                            self.inner.activity.record_now();
+                            self.inner.shared.pool.recycle(packet);
+                            return Ok(());
+                        }
+                        Err(retry_err) if is_would_block_or_nobufs(&retry_err) => {
+                            return Err(finalize_err(packet, CoreError::WouldBlock));
+                        }
+                        Err(retry_err) if is_emsgsize(&retry_err) => {
+                            if prepended {
+                                let _ = packet.strip_header(EXTENSION_HEADER_LEN);
+                            }
+                            let retry_pmtu = extract_pmtu();
+                            return Err(self.handle_emsgsize_with_pmtu(packet, retry_pmtu));
+                        }
+                        Err(retry_err) if is_transient_udp_recv_error(&retry_err) => {
+                            return Err(finalize_err(
+                                packet,
+                                CoreError::CarrierFailure {
+                                    message: format!(
+                                        "udp transient icmp error: {:?}",
+                                        retry_err.kind()
+                                    ),
+                                    transient: true,
+                                },
+                            ));
+                        }
+                        Err(retry_err) => {
+                            return Err(finalize_err(
+                                packet,
+                                map_udp_io_error(&retry_err, live_mtu),
+                            ));
+                        }
+                    }
+                }
                 if prepended {
                     let _ = packet.strip_header(EXTENSION_HEADER_LEN);
                 }
-                Err(self.handle_emsgsize(packet))
+                Err(self.handle_emsgsize_with_pmtu(packet, None))
             }
             Err(err) if is_transient_udp_recv_error(&err) => {
                 // On Linux with `IP_RECVERR` enabled, a stale queued ICMP error (e.g.,
                 // `ECONNREFUSED`) can surface on `sendto()`. Drain `MSG_ERRQUEUE` and retry once.
-                drain_udp_errqueue(&self.inner.shared.socket);
+                drain_errqueue();
                 let retry_slice: &[u8] = match fallback_wire.as_deref() {
                     Some(buf) => buf,
                     None => packet.payload(),
                 };
-                match self
-                    .inner
-                    .shared
-                    .socket
-                    .try_send_to(retry_slice, self.inner.send_addr)
-                {
+                match send_wire(retry_slice) {
                     Ok(_) => {
                         self.inner.activity.record_now();
                         self.inner.shared.pool.recycle(packet);
@@ -1698,7 +1904,8 @@ impl DatagramLink for UdpPeerLink {
                         if prepended {
                             let _ = packet.strip_header(EXTENSION_HEADER_LEN);
                         }
-                        Err(self.handle_emsgsize(packet))
+                        let retry_pmtu = extract_pmtu();
+                        Err(self.handle_emsgsize_with_pmtu(packet, retry_pmtu))
                     }
                     Err(retry_err) if is_transient_udp_recv_error(&retry_err) => Err(finalize_err(
                         packet,
@@ -1714,6 +1921,38 @@ impl DatagramLink for UdpPeerLink {
             }
             Err(err) => Err(finalize_err(packet, map_udp_io_error(&err, live_mtu))),
         }
+    }
+}
+
+impl DatagramLink for UdpPeerLink {
+    fn caps(&self) -> ChannelCaps {
+        self.inner.caps.clone()
+    }
+
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        self.inner.shared.send_readiness.poll_ready(
+            &self.inner.shared.socket,
+            self.inner.link_id,
+            &self.inner.closed,
+            self.inner.caps.mtu(),
+            cx,
+        )
+    }
+
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+        let retry_unmatched_emsgsize = cfg!(any(target_os = "linux", target_os = "android"));
+        self.try_send_with(
+            packet,
+            retry_unmatched_emsgsize,
+            |wire| {
+                self.inner
+                    .shared
+                    .socket
+                    .try_send_to(wire, self.inner.send_addr)
+            },
+            || extract_udp_path_mtu(&self.inner.shared.socket, self.inner.peer_addr),
+            || drain_udp_errqueue(&self.inner.shared.socket),
+        )
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
@@ -2164,7 +2403,35 @@ impl fmt::Debug for UdpSubMux {
 // Explicit Janitor Accept-and-Track Driver (`serve_on_node` / `serve_on_scope`)
 // ---------------------------------------------------------------------------
 
+struct JanitorAcceptLease {
+    domain: Arc<PeerDomain>,
+    released: AtomicBool,
+}
+
+impl JanitorAcceptLease {
+    fn acquire(domain: Arc<PeerDomain>) -> Arc<Self> {
+        domain.janitor_accepting.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self {
+            domain,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.domain.janitor_accepting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for JanitorAcceptLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct ServeControl {
+    accept_lease: Arc<JanitorAcceptLease>,
     stop_accepting: Arc<NotifyFlag>,
     stop_all: Arc<NotifyFlag>,
     stopped: Arc<NotifyFlag>,
@@ -2173,6 +2440,7 @@ struct ServeControl {
 
 impl Drop for ServeControl {
     fn drop(&mut self) {
+        self.accept_lease.release();
         self.stop_accepting.trigger();
         self.stop_all.trigger();
     }
@@ -2193,12 +2461,14 @@ impl UdpServeHandle {
     /// UDP RX/TX pump alive (supporting graceful `Node::begin_shutdown_all` drain so best-effort
     /// `DG_CLOSE` frames flush onto the wire).
     pub fn stop_accepting(&self) {
+        self.control.accept_lease.release();
         self.control.stop_accepting.trigger();
     }
 
     /// Stops the janitor driver, detaches remaining tracked `DatagramIngress` handles, and exits
     /// the background loop cleanly.
     pub fn stop(&self) {
+        self.control.accept_lease.release();
         self.control.stop_accepting.trigger();
         self.control.stop_all.trigger();
     }
@@ -2269,11 +2539,11 @@ fn next_sweep_interval(
     }
 }
 
-fn retire_tracked_peer(domain: &Arc<PeerDomain>, peer: TrackedIngress) {
-    let retire_flag = domain.begin_retiring_peer(peer.peer_addr);
-    // Explicitly detach from Core FIRST so idle/rejected/expired DatagramPorts retire cleanly.
-    peer.ingress.detach();
-
+fn spawn_retire_waiter(
+    domain: &Arc<PeerDomain>,
+    peer: TrackedIngress,
+    retire_flag: Option<Arc<NotifyFlag>>,
+) {
     let domain_clone = Arc::clone(domain);
     let spawner = Arc::clone(&domain.shared.runtime.spawner);
     spawner.spawn(Box::pin(async move {
@@ -2284,8 +2554,50 @@ fn retire_tracked_peer(domain: &Arc<PeerDomain>, peer: TrackedIngress) {
         peer.closed_flag.store(true, Ordering::Release);
         peer.queue.close();
         domain_clone.shared.send_readiness.wake_link(peer.link_id);
-        domain_clone.finish_retiring_peer(peer.peer_addr, peer.link_id, &retire_flag);
+        if let Some(flag) = retire_flag {
+            domain_clone.finish_retiring_peer(peer.peer_addr, peer.link_id, &flag);
+        } else {
+            domain_clone.remove_if_matches(peer.peer_addr, peer.link_id);
+        }
     }));
+}
+
+fn retire_tracked_peers_batch(
+    domain: &Arc<PeerDomain>,
+    peers: impl IntoIterator<Item = TrackedIngress>,
+) {
+    // Detach ALL tracked entries FIRST so pure inbound-only ports retire concurrently without
+    // stalling behind any shared outbound-opened link.
+    let mut pending_waiters: Vec<(TrackedIngress, Option<Arc<NotifyFlag>>)> = Vec::new();
+    for peer in peers {
+        match domain.begin_retire_ingress(peer.peer_addr, peer.link_id) {
+            RetirePlan::SharedOutbound => {
+                // Live outbound-opened link: detach inbound ownership in Core FIRST, then clear
+                // `inbound_accepted = false` so future legitimate inbound dials can re-attach.
+                // Never insert into `retiring`, never close the live link, and never wait on
+                // `closed().await` (which remains pending while outbound circuits are active).
+                peer.ingress.detach();
+                domain.clear_inbound_accepted(peer.peer_addr, peer.link_id);
+            }
+            RetirePlan::FullInbound(retire_flag) => {
+                peer.ingress.detach();
+                pending_waiters.push((peer, Some(retire_flag)));
+            }
+            RetirePlan::Stale => {
+                // Entry was already removed or replaced by a newer `LinkId`: detach the old
+                // handle without touching `st.retiring` or the newer live entry.
+                peer.ingress.detach();
+                pending_waiters.push((peer, None));
+            }
+        }
+    }
+    for (peer, retire_flag) in pending_waiters {
+        spawn_retire_waiter(domain, peer, retire_flag);
+    }
+}
+
+fn retire_tracked_peer(domain: &Arc<PeerDomain>, peer: TrackedIngress) {
+    retire_tracked_peers_batch(domain, core::iter::once(peer));
 }
 
 fn sweep_tracked_peers(
@@ -2323,15 +2635,18 @@ fn sweep_tracked_peers(
         }
     }
 
-    for addr in to_evict {
-        if let Some(peer) = tracked.remove(&addr) {
-            retire_tracked_peer(domain, peer);
-        }
+    let evicted: Vec<TrackedIngress> = to_evict
+        .into_iter()
+        .filter_map(|addr| tracked.remove(&addr))
+        .collect();
+    if !evicted.is_empty() {
+        retire_tracked_peers_batch(domain, evicted);
     }
 }
 
 async fn run_janitor_driver<A>(
     domain: Arc<PeerDomain>,
+    accept_lease: Arc<JanitorAcceptLease>,
     stop_accepting: Arc<NotifyFlag>,
     stop_all: Arc<NotifyFlag>,
     stopped: Arc<NotifyFlag>,
@@ -2339,13 +2654,20 @@ async fn run_janitor_driver<A>(
 ) where
     A: FnMut(UdpPeerLink) -> Option<Result<DatagramIngress, CoreError>> + Send + 'static,
 {
-    struct StopGuard(Arc<NotifyFlag>);
+    struct StopGuard {
+        accept_lease: Arc<JanitorAcceptLease>,
+        stopped: Arc<NotifyFlag>,
+    }
     impl Drop for StopGuard {
         fn drop(&mut self) {
-            self.0.trigger();
+            self.accept_lease.release();
+            self.stopped.trigger();
         }
     }
-    let _stop_guard = StopGuard(stopped);
+    let _stop_guard = StopGuard {
+        accept_lease,
+        stopped,
+    };
 
     let clock = Arc::clone(&domain.shared.runtime.clock);
     let limits = domain.limits;
@@ -2373,12 +2695,12 @@ async fn run_janitor_driver<A>(
         enum DriverEvent {
             StopAll,
             Sweep,
-            Accepted(Result<UdpPeerLink, CoreError>),
+            Accepted(Result<AcceptItem, CoreError>),
         }
 
         let accepting_open = !stop_accepting.is_triggered();
         let event = if accepting_open {
-            let mut accept_fut = pin!(domain.accept_queue.accept());
+            let mut accept_fut = pin!(domain.accept_queue.accept_item());
             poll_fn(|cx| {
                 if stop_all.poll_triggered(cx).is_ready() {
                     return Poll::Ready(DriverEvent::StopAll);
@@ -2425,7 +2747,10 @@ async fn run_janitor_driver<A>(
                 // Underlying mux closed; exit and detach remaining peers.
                 break;
             }
-            DriverEvent::Accepted(Ok(link)) => {
+            DriverEvent::Accepted(Ok(AcceptItem {
+                link,
+                deferred_opening,
+            })) => {
                 let peer_addr = link.inner.peer_addr;
                 let link_id = link.inner.link_id;
                 let activity = Arc::clone(&link.inner.activity);
@@ -2433,15 +2758,30 @@ async fn run_janitor_driver<A>(
                 let queue = Arc::clone(&link.inner.queue);
 
                 let Some(attach_res) = attach_fn(link) else {
-                    // Target `Node` / `ScopeInstance` has been dropped.
-                    closed_flag.store(true, Ordering::Release);
-                    queue.close();
-                    domain.remove_if_matches(peer_addr, link_id);
+                    // Target `Node` / `ScopeInstance` has been dropped; preserve any live
+                    // outbound-opened link while tearing down pure inbound-only links.
+                    if let Some(pkt) = deferred_opening {
+                        domain.shared.pool.recycle(pkt);
+                    }
+                    domain.handle_attach_failure(peer_addr, link_id, &closed_flag, &queue);
                     break;
                 };
 
                 match attach_res {
                     Ok(ingress) => {
+                        // Now that `attach_datagram` has enabled `has_inbound` on Core's
+                        // `DatagramPort`, deliver any deferred opening packet into `queue`.
+                        if let Some(pkt) = deferred_opening {
+                            if let Err(err) = queue.try_push(pkt) {
+                                if err.error == CoreError::WouldBlock {
+                                    domain
+                                        .counters
+                                        .queue_drops_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                domain.shared.pool.recycle(err.packet);
+                            }
+                        }
                         let now = clock.now();
                         let admitted = ingress.admission() == DatagramAdmission::Admitted;
                         if admitted {
@@ -2482,10 +2822,10 @@ async fn run_janitor_driver<A>(
                             error_code = err.static_code(),
                             "udp janitor failed to attach accepted link"
                         );
-                        closed_flag.store(true, Ordering::Release);
-                        queue.close();
-                        domain.shared.send_readiness.wake_link(link_id);
-                        domain.remove_if_matches(peer_addr, link_id);
+                        if let Some(pkt) = deferred_opening {
+                            domain.shared.pool.recycle(pkt);
+                        }
+                        domain.handle_attach_failure(peer_addr, link_id, &closed_flag, &queue);
                     }
                 }
             }
@@ -2493,9 +2833,7 @@ async fn run_janitor_driver<A>(
     }
 
     drop(active_sleep);
-    for (_, peer) in tracked.drain() {
-        retire_tracked_peer(&domain, peer);
-    }
+    retire_tracked_peers_batch(&domain, tracked.drain().map(|(_, peer)| peer));
 }
 
 // ---------------------------------------------------------------------------
@@ -3073,6 +3411,8 @@ impl UdpSocketMux {
         let stopped = Arc::new(NotifyFlag::new());
 
         let domain = Arc::clone(&self.inner.primary);
+        let accept_lease = JanitorAcceptLease::acquire(Arc::clone(&domain));
+        let task_accept_lease = Arc::clone(&accept_lease);
         let task_stop_accepting = Arc::clone(&stop_accepting);
         let task_stop_all = Arc::clone(&stop_all);
         let task_stopped = Arc::clone(&stopped);
@@ -3084,6 +3424,7 @@ impl UdpSocketMux {
             .spawn(Box::pin(async move {
                 run_janitor_driver(
                     domain,
+                    task_accept_lease,
                     task_stop_accepting,
                     task_stop_all,
                     task_stopped,
@@ -3094,6 +3435,7 @@ impl UdpSocketMux {
 
         UdpServeHandle {
             control: Arc::new(ServeControl {
+                accept_lease,
                 stop_accepting,
                 stop_all,
                 stopped,
@@ -3300,5 +3642,354 @@ mod tests {
             table.register_waiter(link_b, &closed_b, g, &waker2),
             RegisterOutcome::Retry
         );
+    }
+
+    #[cfg(unix)]
+    fn emsgsize_io_error() -> io::Error {
+        io::Error::from_raw_os_error(libc::EMSGSIZE)
+    }
+
+    #[cfg(windows)]
+    fn emsgsize_io_error() -> io::Error {
+        io::Error::from_raw_os_error(10040)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn su_04_handle_emsgsize_fallback_does_not_double_subtract_extension_overhead() {
+        use confluence_core::constants::{HEADROOM_BYTES, TAILROOM_BYTES};
+        use confluence_std_tokio::TokioRuntime;
+
+        use crate::addr::format_socket_addr_locator;
+
+        let rt = TokioRuntime::from_current().runtime();
+        let mux = UdpSocketMux::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig::default().with_mtu_mode(UdpMtuMode::InterfaceCeiling),
+            rt,
+        )
+        .await
+        .unwrap();
+        let ext_sub = mux
+            .register_extension_sub_mux_with_mtu_mode(
+                "org.example.su04-ext",
+                |_| true,
+                UdpMtuMode::InterfaceCeiling,
+            )
+            .unwrap();
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ext_link = ext_sub
+            .open_link(&format_socket_addr_locator(sink.local_addr().unwrap()))
+            .await
+            .unwrap();
+
+        let expected_inner_cap = DEFAULT_IPV4_UDP_BASE_MTU - EXTENSION_HEADER_LEN as u16;
+        assert_eq!(ext_link.caps().mtu(), expected_inner_cap);
+
+        // Fallback path (no kernel PMTU): 1160 B inner packet must report 1159, NOT 1150.
+        let pkt = PacketBuf::from_payload(&vec![0x5Au8; 1160]);
+        let err = ext_link.handle_emsgsize(pkt);
+        assert_eq!(err.error, CoreError::MtuTooSmall(1159));
+        assert_eq!(err.packet.len(), 1160);
+        assert_eq!(err.packet.headroom(), HEADROOM_BYTES);
+        assert_eq!(err.packet.tailroom(), TAILROOM_BYTES);
+        // Steady-state MtuSender must not be collapsed without kernel evidence.
+        assert_eq!(ext_link.caps().mtu(), expected_inner_cap);
+
+        // Inner packet larger than `base_mtu - overhead` caps cleanly at `inner_cap` (1463).
+        let huge = PacketBuf::from_payload(&vec![0x77u8; 1470]);
+        let cap_err = ext_link.handle_emsgsize_with_pmtu(huge, None);
+        assert_eq!(cap_err.error, CoreError::MtuTooSmall(expected_inner_cap));
+
+        // Kernel PMTU path still subtracts 9-byte extension overhead ONCE from the outer UDP bound.
+        let pkt2 = PacketBuf::from_payload(&vec![0x33u8; 1300]);
+        let k_err = ext_link.handle_emsgsize_with_pmtu(pkt2, Some(1280));
+        assert_eq!(
+            k_err.error,
+            CoreError::MtuTooSmall(1280 - EXTENSION_HEADER_LEN as u16)
+        );
+        assert_eq!(ext_link.caps().mtu(), 1280 - EXTENSION_HEADER_LEN as u16);
+
+        mux.shutdown();
+        mux.wait_stopped().await;
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn su_02_cross_peer_emsgsize_retries_once_and_preserves_extension_header() {
+        use confluence_core::constants::{HEADROOM_BYTES, TAILROOM_BYTES};
+        use confluence_std_tokio::TokioRuntime;
+
+        use crate::addr::format_socket_addr_locator;
+
+        let rt = TokioRuntime::from_current().runtime();
+        let mux = UdpSocketMux::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig::default().with_mtu_mode(UdpMtuMode::InterfaceCeiling),
+            rt,
+        )
+        .await
+        .unwrap();
+        let ext_sub = mux
+            .register_extension_sub_mux_with_mtu_mode(
+                "org.example.su02-ext",
+                |_| true,
+                UdpMtuMode::InterfaceCeiling,
+            )
+            .unwrap();
+        let ext_hdr = ext_sub.extension_id().unwrap().wire_header();
+        let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b_loc = format_socket_addr_locator(peer_b.local_addr().unwrap());
+
+        let bare_link = mux.open_link(&peer_b_loc).await.unwrap();
+        let ext_link = ext_sub.open_link(&peer_b_loc).await.unwrap();
+
+        // 1. Foreign peer's latched `EMSGSIZE` on a small 64 B bare packet: `extract_pmtu` returns
+        //    `None`, errqueue is drained, retry succeeds -> NO `MtuTooSmall`!
+        let mut bare_calls = 0usize;
+        let mut bare_drains = 0usize;
+        let small = PacketBuf::from_payload(&[0x42u8; 64]);
+        bare_link
+            .try_send_with(
+                small,
+                true,
+                |wire| {
+                    bare_calls += 1;
+                    assert_eq!(wire.len(), 64);
+                    if bare_calls == 1 {
+                        Err(emsgsize_io_error())
+                    } else {
+                        Ok(wire.len())
+                    }
+                },
+                || None,
+                || bare_drains += 1,
+            )
+            .expect("foreign peer EMSGSIZE must retry cleanly and not kill Peer B");
+        assert_eq!(bare_calls, 2);
+        assert_eq!(bare_drains, 1);
+
+        // 2. Foreign peer's latched `EMSGSIZE` on an extension-prefixed 64 B inner packet:
+        //    BOTH first and retry attempts must carry the intact 9-byte extension header!
+        let mut ext_calls = 0usize;
+        let mut ext_drains = 0usize;
+        let ext_small = PacketBuf::from_payload(&[0x99u8; 64]);
+        ext_link
+            .try_send_with(
+                ext_small,
+                true,
+                |wire| {
+                    ext_calls += 1;
+                    assert_eq!(wire.len(), EXTENSION_HEADER_LEN + 64);
+                    assert_eq!(&wire[..EXTENSION_HEADER_LEN], &ext_hdr);
+                    assert_eq!(&wire[EXTENSION_HEADER_LEN..], &[0x99u8; 64]);
+                    if ext_calls == 1 {
+                        Err(emsgsize_io_error())
+                    } else {
+                        Ok(wire.len())
+                    }
+                },
+                || None,
+                || ext_drains += 1,
+            )
+            .expect("extension-prefixed retry must keep 9-byte header intact and succeed");
+        assert_eq!(ext_calls, 2);
+        assert_eq!(ext_drains, 1);
+
+        // 3. Genuine oversize send to Peer B (both attempts fail with `EMSGSIZE`): strips 9-byte
+        //    header cleanly and reports `MtuTooSmall(1159)` (not double-subtracted `1150`!).
+        let mut oversize_calls = 0usize;
+        let mut oversize_drains = 0usize;
+        let ext_oversize = PacketBuf::from_payload(&vec![0x11u8; 1160]);
+        let err = ext_link
+            .try_send_with(
+                ext_oversize,
+                true,
+                |wire| {
+                    oversize_calls += 1;
+                    assert_eq!(wire.len(), EXTENSION_HEADER_LEN + 1160);
+                    assert_eq!(&wire[..EXTENSION_HEADER_LEN], &ext_hdr);
+                    Err(emsgsize_io_error())
+                },
+                || None,
+                || oversize_drains += 1,
+            )
+            .unwrap_err();
+        assert_eq!(oversize_calls, 2);
+        assert_eq!(oversize_drains, 1);
+        assert_eq!(err.error, CoreError::MtuTooSmall(1159));
+        assert_eq!(err.packet.len(), 1160);
+        assert_eq!(err.packet.headroom(), HEADROOM_BYTES);
+        assert_eq!(err.packet.tailroom(), TAILROOM_BYTES);
+
+        // 4. Matching kernel PMTU for Peer B (`Some(1280)`): does NOT retry, lowers MtuWatch, and
+        //    returns `MtuTooSmall(1280 - 9)`.
+        let mut matched_calls = 0usize;
+        let mut matched_drains = 0usize;
+        let ext_probe = PacketBuf::from_payload(&vec![0x22u8; 1300]);
+        let matched_err = ext_link
+            .try_send_with(
+                ext_probe,
+                true,
+                |_wire| {
+                    matched_calls += 1;
+                    Err(emsgsize_io_error())
+                },
+                || Some(1280),
+                || matched_drains += 1,
+            )
+            .unwrap_err();
+        assert_eq!(matched_calls, 1);
+        assert_eq!(matched_drains, 0);
+        assert_eq!(
+            matched_err.error,
+            CoreError::MtuTooSmall(1280 - EXTENSION_HEADER_LEN as u16)
+        );
+        assert_eq!(ext_link.caps().mtu(), 1280 - EXTENSION_HEADER_LEN as u16);
+
+        mux.shutdown();
+        mux.wait_stopped().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn su_03_attach_failure_preserves_outbound_link_and_tears_down_inbound_only() {
+        use confluence_std_tokio::TokioRuntime;
+
+        use crate::addr::format_socket_addr_locator;
+
+        let rt = TokioRuntime::from_current().runtime();
+        let mux = UdpSocketMux::bind_opaque(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig::default(),
+            rt,
+            |wire| wire.starts_with(b"OPEN"),
+        )
+        .await
+        .unwrap();
+
+        let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_a_addr = peer_a.local_addr().unwrap();
+        let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_b_addr = peer_b.local_addr().unwrap();
+
+        // Outbound-opened link to Peer A (`outbound_opened == true`).
+        let link_a = mux
+            .open_link(&format_socket_addr_locator(peer_a_addr))
+            .await
+            .unwrap();
+        // Start a janitor whose `attach_fn` returns `Err(CoreError::Closed)` (simulating
+        // `Node::begin_shutdown_all()`).
+        let attach_attempts = Arc::new(AtomicUsize::new(0));
+        let attach_attempts_cl = Arc::clone(&attach_attempts);
+        let handle = mux.spawn_janitor_driver(move |_link| {
+            attach_attempts_cl.fetch_add(1, Ordering::AcqRel);
+            Some(Err(CoreError::Closed))
+        });
+
+        // Reverse opening packet from Peer A triggers `accept_queue` -> janitor `Err(Closed)`.
+        peer_a
+            .send_to(b"OPEN-reverse", mux.local_addr())
+            .await
+            .unwrap();
+        // Inbound-only opening packet from unknown Peer B (`outbound_opened == false`) also hits
+        // janitor `Err(Closed)`.
+        peer_b
+            .send_to(b"OPEN-inbound-only", mux.local_addr())
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while attach_attempts.load(Ordering::Acquire) < 2 && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(attach_attempts.load(Ordering::Acquire) >= 2);
+        // Allow janitor to finish `handle_attach_failure`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Peer A's outbound-opened link MUST survive completely intact and keep receiving packets,
+        // with `inbound_accepted` reset back to `false`!
+        assert!(!link_a.is_closed());
+        let (a_inbound_accepted, a_outbound_opened, b_present) = {
+            let st = lock_unpoisoned(&mux.inner.primary.peers);
+            let a = st
+                .entries
+                .get(&peer_a_addr)
+                .expect("outbound link A must remain in peer table");
+            (
+                a.inbound_accepted,
+                a.outbound_opened,
+                st.entries.contains_key(&peer_b_addr),
+            )
+        };
+        assert!(!a_inbound_accepted);
+        assert!(a_outbound_opened);
+        // Pure inbound-only Peer B MUST be torn down and removed cleanly.
+        assert!(!b_present);
+
+        // Verify Peer A's outbound link still delivers non-opening RX packets (outbound replies)!
+        peer_a
+            .send_to(b"outbound-reply", mux.local_addr())
+            .await
+            .unwrap();
+        let rx = tokio::time::timeout(Duration::from_secs(1), async {
+            poll_fn(|cx| link_a.poll_recv(cx)).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rx.payload(), b"outbound-reply");
+
+        handle.stop();
+        handle.wait_stopped().await;
+
+        // Also verify `attach_fn` returning `None` (dropped `Node` / `ScopeInstance`) preserves
+        // live outbound-opened Peer A instead of destroying it.
+        let none_attempts = Arc::new(AtomicUsize::new(0));
+        let none_attempts_cl = Arc::clone(&none_attempts);
+        let handle_none = mux.spawn_janitor_driver(move |_link| {
+            none_attempts_cl.fetch_add(1, Ordering::AcqRel);
+            None
+        });
+        peer_a
+            .send_to(b"OPEN-while-node-dropped", mux.local_addr())
+            .await
+            .unwrap();
+        handle_none.wait_stopped().await;
+        assert_eq!(none_attempts.load(Ordering::Acquire), 1);
+        assert!(!link_a.is_closed());
+        {
+            let st = lock_unpoisoned(&mux.inner.primary.peers);
+            let a = st
+                .entries
+                .get(&peer_a_addr)
+                .expect("outbound link A must survive attach_fn returning None");
+            assert!(!a.inbound_accepted);
+            assert!(a.outbound_opened);
+        }
+
+        // Verify retiring a stale/replaced `prev` LinkId NEVER inserts the newer live entry's
+        // `peer_addr` into `st.retiring` or blocks `open_link`.
+        let stale_link_id = LinkId::allocate();
+        assert_ne!(stale_link_id, link_a.link_id());
+        assert!(matches!(
+            mux.inner
+                .primary
+                .begin_retire_ingress(peer_a_addr, stale_link_id),
+            RetirePlan::Stale
+        ));
+        assert!(!lock_unpoisoned(&mux.inner.primary.peers)
+            .retiring
+            .contains_key(&peer_a_addr));
+        let reopened = tokio::time::timeout(
+            Duration::from_secs(1),
+            mux.open_link(&format_socket_addr_locator(peer_a_addr)),
+        )
+        .await
+        .expect("open_link must not block after stale prev retirement")
+        .unwrap();
+        assert_eq!(reopened.link_id(), link_a.link_id());
+
+        mux.shutdown();
+        mux.wait_stopped().await;
     }
 }

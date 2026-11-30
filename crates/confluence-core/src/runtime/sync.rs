@@ -30,6 +30,7 @@ pub(crate) struct CloseableSemaphore {
     in_use: AtomicUsize,
     closed: AtomicBool,
     close_event: Event,
+    zero_event: Event,
 }
 
 /// RAII permit acquired from a [`CloseableSemaphore`].
@@ -40,7 +41,7 @@ pub(crate) struct SemaphorePermit {
 
 impl Drop for SemaphorePermit {
     fn drop(&mut self) {
-        self.parent.in_use.fetch_sub(1, Ordering::AcqRel);
+        self.parent.decrement_in_use();
     }
 }
 
@@ -55,7 +56,15 @@ impl CloseableSemaphore {
             in_use: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             close_event: Event::new(),
+            zero_event: Event::new(),
         })
+    }
+
+    #[inline]
+    fn decrement_in_use(&self) {
+        if self.in_use.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.zero_event.notify(usize::MAX);
+        }
     }
 
     /// Closes the semaphore and immediately wakes all blocked [`Self::acquire`] callers.
@@ -82,6 +91,24 @@ impl CloseableSemaphore {
         self.in_use.load(Ordering::SeqCst)
     }
 
+    /// Asynchronously waits until [`Self::in_use`] reaches `0`.
+    ///
+    /// Synchronizes with [`SemaphorePermit::drop`] and the Dekker rollback paths of
+    /// [`Self::try_acquire`] / [`Self::acquire`] using `Ordering::SeqCst` check-listen-recheck
+    /// so no `1 -> 0` transition wakeup can ever be lost (CE-01).
+    pub async fn wait_in_use_zero(&self) {
+        loop {
+            if self.in_use.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let listener = self.zero_event.listen();
+            if self.in_use.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            listener.await;
+        }
+    }
+
     /// Returns the number of currently available permits.
     pub fn available(&self) -> usize {
         self.capacity.saturating_sub(self.in_use())
@@ -105,7 +132,7 @@ impl CloseableSemaphore {
         // prematurely while a permit is being handed out.
         self.in_use.fetch_add(1, Ordering::SeqCst);
         if self.closed.load(Ordering::SeqCst) {
-            self.in_use.fetch_sub(1, Ordering::AcqRel);
+            self.decrement_in_use();
             drop(guard);
             return Err(CoreError::Closed);
         }
@@ -152,7 +179,7 @@ impl CloseableSemaphore {
 
         self.in_use.fetch_add(1, Ordering::SeqCst);
         if self.closed.load(Ordering::SeqCst) {
-            self.in_use.fetch_sub(1, Ordering::AcqRel);
+            self.decrement_in_use();
             drop(guard);
             return Err(CoreError::Closed);
         }
@@ -709,6 +736,104 @@ mod tests {
                 "Dekker violation: closer saw in_use() == 0 while a permit was still held"
             );
             assert_eq!(sem.in_use(), 0);
+        }
+    }
+
+    #[test]
+    fn regression_ce01_closeable_semaphore_wait_in_use_zero_wakes_on_drop_and_dekker_rollback() {
+        use core::task::{Context, Waker};
+        use std::sync::Barrier;
+        use std::thread;
+
+        struct ThreadWaker(thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        // Part 1: Deterministic permit drop wakes `wait_in_use_zero` after `close()`.
+        let spawner = TestSpawner::new();
+        let sem = CloseableSemaphore::new(2);
+        let permit = sem.try_acquire().unwrap();
+        sem.close();
+        assert_eq!(sem.in_use(), 1);
+
+        let woken = Arc::new(AtomicBool::new(false));
+        let sem_w = Arc::clone(&sem);
+        let woken_w = Arc::clone(&woken);
+        spawner.spawn(Box::pin(async move {
+            sem_w.wait_in_use_zero().await;
+            woken_w.store(true, Ordering::SeqCst);
+        }));
+        spawner.drive_until_idle();
+        assert!(!woken.load(Ordering::SeqCst));
+
+        drop(permit);
+        spawner.drive_until_idle();
+        assert!(
+            woken.load(Ordering::SeqCst),
+            "CE-01: wait_in_use_zero MUST wake immediately when final permit drops"
+        );
+
+        // Part 2: Direct Dekker rollback path (`in_use` bumped 0 -> 1 after `close()`, then
+        // rolled back via `decrement_in_use` without returning a permit) wakes `wait_in_use_zero`.
+        let sem2 = CloseableSemaphore::new(2);
+        sem2.close();
+        sem2.in_use.fetch_add(1, Ordering::SeqCst);
+        let woken2 = Arc::new(AtomicBool::new(false));
+        let sem2_w = Arc::clone(&sem2);
+        let woken2_w = Arc::clone(&woken2);
+        spawner.spawn(Box::pin(async move {
+            sem2_w.wait_in_use_zero().await;
+            woken2_w.store(true, Ordering::SeqCst);
+        }));
+        spawner.drive_until_idle();
+        assert!(!woken2.load(Ordering::SeqCst));
+        sem2.decrement_in_use();
+        spawner.drive_until_idle();
+        assert!(
+            woken2.load(Ordering::SeqCst),
+            "CE-01: wait_in_use_zero MUST wake on Dekker rollback to 0"
+        );
+
+        // Part 3: Multi-threaded barrier stress racing `close()` + `wait_in_use_zero()` against
+        // concurrent `try_acquire()` calls so any Dekker rollback wakeup loss would deadlock.
+        for _ in 0..200 {
+            let sem = CloseableSemaphore::new(4);
+            let barrier = Arc::new(Barrier::new(3));
+
+            let sem_c = Arc::clone(&sem);
+            let bar_c = Arc::clone(&barrier);
+            let waiter = thread::spawn(move || {
+                bar_c.wait();
+                sem_c.close();
+                let mut fut = core::pin::pin!(sem_c.wait_in_use_zero());
+                let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+                let mut cx = Context::from_waker(&waker);
+                while fut.as_mut().poll(&mut cx).is_pending() {
+                    thread::park();
+                }
+                assert_eq!(sem_c.in_use(), 0);
+            });
+
+            let mut acquirers = Vec::new();
+            for _ in 0..2 {
+                let sem_a = Arc::clone(&sem);
+                let bar_a = Arc::clone(&barrier);
+                acquirers.push(thread::spawn(move || {
+                    bar_a.wait();
+                    let _ = sem_a.try_acquire();
+                }));
+            }
+
+            for h in acquirers {
+                h.join().unwrap();
+            }
+            waiter.join().unwrap();
         }
     }
 }

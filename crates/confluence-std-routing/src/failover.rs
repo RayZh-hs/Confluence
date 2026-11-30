@@ -159,6 +159,10 @@ impl CandidateEntry {
         }
     }
 
+    fn satisfies_static_min_mtu(&self, min_mtu: u16) -> bool {
+        self.configured_max_mtu.is_none_or(|ceil| ceil >= min_mtu)
+    }
+
     fn satisfies_min_mtu(&self, min_mtu: u16) -> bool {
         self.effective_mtu_ceiling()
             .is_none_or(|ceil| ceil >= min_mtu)
@@ -268,16 +272,24 @@ impl FailoverState {
             endpoint: None,
             plane,
         };
+        let sig = RouteSignature::from_path(path);
+
+        // Reuse the peer-wide default route ONLY when `exact_key` does not exist AND the inner
+        // path already exists in `default_key`. Never insert an endpoint-specific inner path into
+        // `default_key`, which would pollute unrelated endpoints on the same peer.
         let route_key = if self.routes.contains_key(&exact_key) {
             exact_key
-        } else if self.routes.contains_key(&default_key) {
-            // Check if the path already belongs to default_key or if exact_key should be created.
-            default_key
+        } else if let Some(existing_uid) = self
+            .routes
+            .get(&default_key)
+            .and_then(|entries| entries.iter().find(|e| e.sig == sig))
+            .map(|e| e.uid)
+        {
+            return (default_key, existing_uid);
         } else {
             exact_key
         };
 
-        let sig = RouteSignature::from_path(path);
         if let Some(entries) = self.routes.get_mut(&route_key) {
             if let Some(existing) = entries.iter().find(|e| e.sig == sig) {
                 return (route_key, existing.uid);
@@ -396,36 +408,57 @@ impl<P: PathSource> FailoverPathSource<P> {
         &self.inner
     }
 
-    /// Imports all ranked candidate paths and configured `max_mtu` ceilings from a
+    /// Atomically synchronizes all ranked candidate paths and configured `max_mtu` ceilings from a
     /// [`StaticPathTable`] snapshot into this failover controller.
+    ///
+    /// Routes removed from `table` are pruned, capacity (`max_routes`) is validated before any
+    /// mutation, and existing candidates with matching route signatures preserve their internal
+    /// candidate UID and [`CandidateHealth`] (including active cooldowns and live MTU ceilings).
     pub fn sync_from_static_table(&self, table: &StaticPathTable) -> Result<(), RoutingError> {
         let snap = table.snapshot();
+        if snap.len() > self.config.max_routes {
+            return Err(RoutingError::InvalidConfig(
+                "failover path source route capacity exceeded".into(),
+            ));
+        }
+
+        let mut st = self.state.write();
+        let mut new_routes = HashMap::with_capacity(snap.len());
+
         for (peer, endpoint, plane, candidates) in snap.entries() {
+            if candidates.is_empty() {
+                continue;
+            }
             let key = RouteKey {
                 peer: *peer,
                 endpoint: endpoint.map(str::to_owned),
                 plane,
             };
-            let mut st = self.state.write();
-            if !st.routes.contains_key(&key) && st.routes.len() >= self.config.max_routes {
-                return Err(RoutingError::InvalidConfig(
-                    "failover path source route capacity exceeded".into(),
-                ));
-            }
-            let mut entries = Vec::with_capacity(candidates.len());
-            for cand in candidates.iter().take(self.config.max_candidates_per_route) {
-                let uid = st.next_candidate_uid;
-                st.next_candidate_uid = st.next_candidate_uid.wrapping_add(1);
+            let mut existing = st.routes.remove(&key).unwrap_or_default();
+            let take_len = candidates.len().min(self.config.max_candidates_per_route);
+            let mut entries = Vec::with_capacity(take_len);
+            for cand in candidates.iter().take(take_len) {
+                let sig = RouteSignature::from_path(&cand.path);
+                let (uid, health) = if let Some(pos) = existing.iter().position(|e| e.sig == sig) {
+                    let prev = existing.swap_remove(pos);
+                    (prev.uid, prev.health)
+                } else {
+                    let uid = st.next_candidate_uid;
+                    st.next_candidate_uid = st.next_candidate_uid.wrapping_add(1);
+                    (uid, CandidateHealth::default())
+                };
                 entries.push(CandidateEntry {
                     uid,
-                    sig: RouteSignature::from_path(&cand.path),
+                    sig,
                     template: cand.path.clone(),
                     configured_max_mtu: cand.max_mtu,
-                    health: CandidateHealth::default(),
+                    health,
                 });
             }
-            st.routes.insert(key, entries);
+            new_routes.insert(key, entries);
         }
+
+        st.routes = new_routes;
         Ok(())
     }
 
@@ -560,23 +593,38 @@ impl<P: PathSource> FailoverPathSource<P> {
 
             let mut ready: Vec<usize> = Vec::with_capacity(entries.len());
             let mut cooling: Vec<(MonotonicTime, usize)> = Vec::new();
+            let mut fallback_ready: Vec<usize> = Vec::new();
+            let mut fallback_cooling: Vec<(MonotonicTime, usize)> = Vec::new();
             for (idx, entry) in entries.iter().enumerate() {
-                if !entry.satisfies_min_mtu(min_mtu) {
+                // Static `configured_max_mtu` is a hard floor that is never bypassed.
+                if !entry.satisfies_static_min_mtu(min_mtu) {
                     continue;
                 }
-                match entry.effective_cooldown(&st.hop_penalties) {
-                    Some(until) if now < until => cooling.push((until, idx)),
-                    _ => ready.push(idx),
+                if entry.satisfies_min_mtu(min_mtu) {
+                    match entry.effective_cooldown(&st.hop_penalties) {
+                        Some(until) if now < until => cooling.push((until, idx)),
+                        _ => ready.push(idx),
+                    }
+                } else {
+                    match entry.effective_cooldown(&st.hop_penalties) {
+                        Some(until) if now < until => fallback_cooling.push((until, idx)),
+                        _ => fallback_ready.push(idx),
+                    }
                 }
             }
-            if ready.is_empty() && cooling.is_empty() {
-                return Err(CoreError::NoPath);
-            }
-            cooling.sort_by_key(|&(until, idx)| (until, idx));
+            let (selected_ready, mut selected_cooling) =
+                if !ready.is_empty() || !cooling.is_empty() {
+                    (ready, cooling)
+                } else if !fallback_ready.is_empty() || !fallback_cooling.is_empty() {
+                    (fallback_ready, fallback_cooling)
+                } else {
+                    return Err(CoreError::NoPath);
+                };
+            selected_cooling.sort_by_key(|&(until, idx)| (until, idx));
 
-            ready
+            selected_ready
                 .into_iter()
-                .chain(cooling.into_iter().map(|(_, idx)| idx))
+                .chain(selected_cooling.into_iter().map(|(_, idx)| idx))
                 .map(|idx| {
                     let e = &entries[idx];
                     (e.uid, e.sig.hops.clone(), e.template.clone())
@@ -645,44 +693,67 @@ impl<P: PathSource> FailoverPathSource<P> {
         }
 
         // 1. Collect MTU-eligible candidates; prefer a ready preferred candidate from `inner`,
-        //    otherwise the highest-ranked ready candidate.
+        //    otherwise the highest-ranked ready candidate. Static `configured_max_mtu` is a hard
+        //    floor, whereas candidates degraded only by dynamic `health.last_mtu` are tracked in
+        //    a fallback tier for recovery probing when no higher-MTU candidate exists.
         let mut chosen_idx: Option<usize> = None;
         let mut earliest_cooling: Option<(MonotonicTime, usize)> = None;
+        let mut fallback_ready_idx: Option<usize> = None;
+        let mut fallback_earliest_cooling: Option<(MonotonicTime, usize)> = None;
 
         for (idx, entry) in entries.iter().enumerate() {
-            if !entry.satisfies_min_mtu(min_mtu) {
+            if !entry.satisfies_static_min_mtu(min_mtu) {
                 continue;
             }
-            match entry.effective_cooldown(&st.hop_penalties) {
-                Some(until) if now < until => {
-                    let replace = match earliest_cooling {
-                        None => true,
-                        Some((best_until, _)) => until < best_until,
-                    };
-                    if replace {
-                        earliest_cooling = Some((until, idx));
+            if entry.satisfies_min_mtu(min_mtu) {
+                match entry.effective_cooldown(&st.hop_penalties) {
+                    Some(until) if now < until => {
+                        let replace = match earliest_cooling {
+                            None => true,
+                            Some((best_until, _)) => until < best_until,
+                        };
+                        if replace {
+                            earliest_cooling = Some((until, idx));
+                        }
+                    }
+                    _ => {
+                        if preferred_uid == Some(entry.uid) {
+                            chosen_idx = Some(idx);
+                            break;
+                        }
+                        if chosen_idx.is_none() {
+                            chosen_idx = Some(idx);
+                        }
                     }
                 }
-                _ => {
-                    if preferred_uid == Some(entry.uid) {
-                        chosen_idx = Some(idx);
-                        break;
+            } else {
+                match entry.effective_cooldown(&st.hop_penalties) {
+                    Some(until) if now < until => {
+                        let replace = match fallback_earliest_cooling {
+                            None => true,
+                            Some((best_until, _)) => until < best_until,
+                        };
+                        if replace {
+                            fallback_earliest_cooling = Some((until, idx));
+                        }
                     }
-                    if chosen_idx.is_none() {
-                        chosen_idx = Some(idx);
+                    _ => {
+                        if preferred_uid == Some(entry.uid) || fallback_ready_idx.is_none() {
+                            fallback_ready_idx = Some(idx);
+                        }
                     }
                 }
             }
         }
 
-        // 2. All-in-cooldown earliest-expiry recovery probe rule so failover never deadlocks.
-        let idx = match chosen_idx {
-            Some(i) => i,
-            None => match earliest_cooling {
-                Some((_, i)) => i,
-                None => return Err(CoreError::NoPath),
-            },
-        };
+        // 2. All-in-cooldown earliest-expiry recovery probe rule, then dynamic-MTU fallback
+        //    recovery probing (cooldown-expired first, then earliest `cooldown_until`) so
+        //    transient `MtuTooSmall` events never permanently blackhole a route.
+        let idx = chosen_idx
+            .or_else(|| earliest_cooling.map(|(_, i)| i))
+            .or(fallback_ready_idx)
+            .or_else(|| fallback_earliest_cooling.map(|(_, i)| i))
+            .ok_or(CoreError::NoPath)?;
 
         let chosen = &entries[idx];
         let uid = chosen.uid;
@@ -779,9 +850,6 @@ impl<P: PathSource> PathSource for FailoverPathSource<P> {
                 return;
             };
 
-            let mut hop_to_penalize: Option<HopKey> = None;
-            let mut hops_to_clear: Option<Vec<HopKey>> = None;
-
             if let Some(entries) = st.routes.get_mut(&tracked.route_key) {
                 if let Some(entry) = entries.iter_mut().find(|e| e.uid == tracked.candidate_uid) {
                     match &outcome {
@@ -790,7 +858,6 @@ impl<P: PathSource> PathSource for FailoverPathSource<P> {
                             entry.health.consecutive_failures = 0;
                             entry.health.cooldown_until = None;
                             entry.health.last_mtu = Some(*mtu);
-                            hops_to_clear = Some(tracked.hops.clone());
                         }
                         PathOutcome::MtuChanged { mtu } => {
                             entry.health.last_mtu = Some(*mtu);
@@ -807,11 +874,6 @@ impl<P: PathSource> PathSource for FailoverPathSource<P> {
                                 if let CoreError::MtuTooSmall(mtu) = err {
                                     entry.health.last_mtu = Some(*mtu);
                                 }
-                                if let CoreError::HopRejected { index, .. } = err {
-                                    if let Some(hop_key) = tracked.hops.get(*index as usize) {
-                                        hop_to_penalize = Some(hop_key.clone());
-                                    }
-                                }
                             }
                         }
                         PathOutcome::Closed => {}
@@ -819,14 +881,22 @@ impl<P: PathSource> PathSource for FailoverPathSource<P> {
                 }
             }
 
-            if let Some(hop_key) = hop_to_penalize {
-                let max_hops = self.config.max_hop_penalties;
-                st.penalize_hop(hop_key, |n| self.compute_backoff(n), now, max_hops);
-            }
-            if let Some(hops) = hops_to_clear {
-                for hop_key in hops {
-                    st.hop_penalties.remove(&hop_key);
+            // Apply cross-route hop penalty updates unconditionally from `tracked.hops` even if
+            // the originating route or candidate UID was removed/replaced concurrently while the
+            // dial was in flight.
+            match &outcome {
+                PathOutcome::Established { .. } => {
+                    for hop_key in &tracked.hops {
+                        st.hop_penalties.remove(hop_key);
+                    }
                 }
+                PathOutcome::Failed(CoreError::HopRejected { index, .. }) => {
+                    if let Some(hop_key) = tracked.hops.get(*index as usize).cloned() {
+                        let max_hops = self.config.max_hop_penalties;
+                        st.penalize_hop(hop_key, |n| self.compute_backoff(n), now, max_hops);
+                    }
+                }
+                PathOutcome::MtuChanged { .. } | PathOutcome::Failed(_) | PathOutcome::Closed => {}
             }
 
             tracked.inner_path_id

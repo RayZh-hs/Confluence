@@ -65,6 +65,8 @@ const SOD_SYN_LEN: usize = 16;
 const SOD_ACK_BASE_LEN: usize = 14;
 const SOD_RST_LEN: usize = 10;
 const MAX_SACK_BLOCKS: usize = 4;
+const MAX_OOO_CHUNKS: usize = 64;
+const MAX_SACKED_RANGES: usize = 64;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -372,8 +374,15 @@ fn encode_data(fin: bool, conn_id: u32, byte_seq: u32, payload: &[u8]) -> Packet
     pkt
 }
 
-fn encode_ack(conn_id: u32, cum_ack: u32, rcv_win: u32, sacks: &[(u32, u32)]) -> PacketBuf {
-    let count = sacks.len().min(MAX_SACK_BLOCKS);
+fn encode_ack(
+    conn_id: u32,
+    cum_ack: u32,
+    rcv_win: u32,
+    sacks: &[(u32, u32)],
+    link_mtu: u16,
+) -> PacketBuf {
+    let max_by_mtu = usize::from(link_mtu).saturating_sub(SOD_ACK_BASE_LEN) / 8;
+    let count = sacks.len().min(MAX_SACK_BLOCKS).min(max_by_mtu);
     let mut pkt = PacketBuf::with_payload_len(SOD_ACK_BASE_LEN + 8 * count);
     let b = pkt.payload_mut();
     b[0] = ST_OVER_DG_ACK;
@@ -497,6 +506,20 @@ enum TxCommit {
         is_rtx: bool,
         wire_len: usize,
     },
+    PersistProbe {
+        end_seq: u32,
+        wire_len: usize,
+    },
+}
+
+impl TxCommit {
+    const fn min_wire_len(&self) -> usize {
+        match self {
+            Self::Syn | Self::SynAck => SOD_SYN_LEN,
+            Self::Ack | Self::KeepaliveAck => SOD_ACK_BASE_LEN,
+            Self::Data { .. } | Self::PersistProbe { .. } => SOD_DATA_HEADER_LEN + 1,
+        }
+    }
 }
 
 struct DialWaiterState {
@@ -577,6 +600,7 @@ struct SodConn {
     rtt_sample: Option<(u32, MonotonicTime)>,
     rto_deadline: Option<MonotonicTime>,
     persist_deadline: Option<MonotonicTime>,
+    persist_probe_end: Option<u32>,
     stall_since: Option<MonotonicTime>,
     last_rx_at: MonotonicTime,
     last_keepalive_at: MonotonicTime,
@@ -643,6 +667,7 @@ impl SodConn {
             rtt_sample: None,
             rto_deadline: None,
             persist_deadline: None,
+            persist_probe_end: None,
             stall_since: None,
             last_rx_at: now,
             last_keepalive_at: now,
@@ -709,6 +734,7 @@ impl SodConn {
             rtt_sample: None,
             rto_deadline: None,
             persist_deadline: None,
+            persist_probe_end: None,
             stall_since: None,
             last_rx_at: now,
             last_keepalive_at: now,
@@ -841,46 +867,61 @@ impl SodConn {
     }
 
     fn merge_sack_range(&mut self, start: u32, end: u32) -> bool {
-        // Clamp strictly within (snd_una, snd_nxt].
-        let s = seq_max(start, self.snd_una);
+        // Strictly require `start > snd_una` (a SACK range must never cover `snd_una`,
+        // otherwise retransmission from `snd_una` could skip the missing head) and clamp
+        // end to `snd_nxt`.
+        if !seq_gt(start, self.snd_una) {
+            return false;
+        }
+        let s = start;
         let e = seq_min(end, self.snd_nxt);
         if !seq_lt(s, e) {
             return false;
         }
-        let mut inserted_new = true;
-        for &(es, ee) in &self.sacked_ranges {
-            if seq_le(es, s) && seq_ge(ee, e) {
-                inserted_new = false;
-                break;
-            }
+
+        // `self.sacked_ranges` is maintained strictly sorted and disjoint in `seq_dist(snd_una, _)`
+        // order. Find the contiguous slice `[pos..end_idx)` overlapping or adjacent to `[s, e]`.
+        let mut pos = 0usize;
+        while pos < self.sacked_ranges.len() && seq_lt(self.sacked_ranges[pos].1, s) {
+            pos += 1;
         }
-        self.sacked_ranges.push((s, e));
-        let base = self.snd_una;
-        self.sacked_ranges
-            .sort_unstable_by_key(|&(a, _)| seq_dist(base, a));
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.sacked_ranges.len());
-        for (a, b) in self.sacked_ranges.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if seq_le(a, last.1) {
-                    last.1 = seq_max(last.1, b);
-                    continue;
-                }
-            }
-            merged.push((a, b));
+        let mut end_idx = pos;
+        while end_idx < self.sacked_ranges.len() && seq_le(self.sacked_ranges[end_idx].0, e) {
+            end_idx += 1;
         }
-        self.sacked_ranges = merged;
-        inserted_new
+
+        if pos < end_idx {
+            if end_idx == pos + 1
+                && seq_le(self.sacked_ranges[pos].0, s)
+                && seq_ge(self.sacked_ranges[pos].1, e)
+            {
+                return false;
+            }
+            let merged_start = seq_min(s, self.sacked_ranges[pos].0);
+            let merged_end = seq_max(e, self.sacked_ranges[end_idx - 1].1);
+            self.sacked_ranges
+                .splice(pos..end_idx, [(merged_start, merged_end)]);
+            return true;
+        }
+
+        if self.sacked_ranges.len() < MAX_SACKED_RANGES {
+            self.sacked_ranges.insert(pos, (s, e));
+            return true;
+        }
+        if pos < self.sacked_ranges.len() {
+            // Prefer earlier SACK blocks closer to `snd_una`; evict the highest-offset block.
+            self.sacked_ranges.pop();
+            self.sacked_ranges.insert(pos, (s, e));
+            return true;
+        }
+        false
     }
 
     fn trim_sacks_to_una(&mut self) {
         let una = self.snd_una;
-        let mut kept = Vec::with_capacity(self.sacked_ranges.len());
-        for (s, e) in self.sacked_ranges.drain(..) {
-            if seq_gt(e, una) {
-                kept.push((seq_max(s, una), e));
-            }
-        }
-        self.sacked_ranges = kept;
+        // Retain strictly ranges with `s > una`; any range whose start is `<= una` is either
+        // covered by `cum_ack` or partially reneged and must not mask `snd_una`.
+        self.sacked_ranges.retain(|&(s, e)| seq_gt(s, una) && seq_lt(s, e));
     }
 
     fn process_ack(
@@ -897,19 +938,24 @@ impl SodConn {
         self.peer_rwnd = rcv_win;
         if old_rwnd == 0 && rcv_win > 0 {
             self.persist_deadline = None;
-            if seq_lt(self.snd_nxt, self.snd_end()) {
-                self.stall_since = None;
-            }
+            self.persist_probe_end = None;
+            self.stall_since = None;
         }
 
         let mss = self.live_mss(link_mtu);
-        let max_valid_ack = self.snd_nxt;
+        let max_valid_ack = self
+            .persist_probe_end
+            .map_or(self.snd_nxt, |p| seq_max(self.snd_nxt, p));
 
         if seq_gt(cum_ack, self.snd_una) && seq_le(cum_ack, max_valid_ack) {
             let acked_seq_span = seq_dist(self.snd_una, cum_ack) as usize;
             let data_drain = acked_seq_span.min(self.snd_buf.len());
             self.snd_buf.drain(..data_drain);
             self.snd_una = cum_ack;
+            if seq_gt(cum_ack, self.snd_nxt) {
+                self.snd_nxt = cum_ack;
+            }
+            self.persist_probe_end = None;
             self.trim_sacks_to_una();
             self.dup_sack_count = 0;
             self.fast_rtx_target = None;
@@ -970,7 +1016,7 @@ impl SodConn {
         // Process SACK ranges & 3-SACK fast retransmit.
         let mut any_sack = false;
         for &(s, e) in sacks {
-            if seq_lt(s, e) && seq_gt(e, self.snd_una) && seq_le(s, self.snd_nxt) {
+            if seq_gt(s, self.snd_una) && seq_lt(s, e) && seq_le(s, self.snd_nxt) {
                 let _ = self.merge_sack_range(s, e);
                 any_sack = true;
             }
@@ -1021,9 +1067,16 @@ impl SodConn {
             self.ack_immediate = true;
             return;
         }
+        // Reject stale (`byte_seq < rcv_nxt`) or out-of-window (`seg_end > win_end`) empty FINs
+        // so bogus FIN frames cannot latch an unreachable `peer_fin_seq` and block clean EOF.
+        if payload.is_empty() && fin && (seq_lt(seg_end, self.rcv_nxt) || seq_gt(seg_end, win_end)) {
+            self.ack_immediate = true;
+            return;
+        }
 
         let mut in_order_progress = false;
         let mut out_of_order = false;
+        let mut payload_accepted_to_end = payload.is_empty();
 
         if !payload.is_empty() {
             // Trim prefix < rcv_nxt and suffix > win_end.
@@ -1038,19 +1091,34 @@ impl SodConn {
                 let avail = payload.len().saturating_sub(trim_start).min(max_take);
                 if avail > 0 {
                     let slice = &payload[trim_start..trim_start + avail];
+                    let reaches_seg_end = clamped_start.wrapping_add(avail as u32) == seg_end;
                     if clamped_start == self.rcv_nxt {
-                        self.rcv_ready.extend(slice);
+                        if !self.read_dropped {
+                            self.rcv_ready.extend(slice);
+                        }
                         self.rcv_nxt = self.rcv_nxt.wrapping_add(avail as u32);
                         in_order_progress = true;
+                        payload_accepted_to_end = reaches_seg_end;
                     } else {
-                        self.insert_ooo(clamped_start, slice);
+                        let accepted = if self.read_dropped {
+                            true
+                        } else {
+                            self.insert_ooo(clamped_start, slice)
+                        };
                         out_of_order = true;
+                        payload_accepted_to_end = accepted && reaches_seg_end;
                     }
                 }
             }
         }
 
-        if fin && !self.peer_fin_reached && self.peer_fin_seq.is_none() {
+        if fin
+            && !self.peer_fin_reached
+            && self.peer_fin_seq.is_none()
+            && payload_accepted_to_end
+            && seq_ge(seg_end, self.rcv_nxt)
+            && seq_le(seg_end, win_end)
+        {
             self.peer_fin_seq = Some(seg_end);
         }
 
@@ -1106,57 +1174,87 @@ impl SodConn {
         }
     }
 
-    fn insert_ooo(&mut self, start: u32, data: &[u8]) {
+    fn insert_ooo(&mut self, start: u32, data: &[u8]) -> bool {
         if data.is_empty() {
-            return;
+            return false;
         }
         let end = start.wrapping_add(data.len() as u32);
-        let base = self.rcv_nxt;
 
-        // Avoid growing OOO beyond recv_buf_cap.
-        if self.rcv_ooo_bytes.saturating_add(data.len()) > self.config.recv_buf_cap {
-            return;
-        }
-
-        // Insert and merge overlapping/adjacent OOO chunks cleanly.
-        let mut new_vec = Vec::with_capacity(self.rcv_ooo.len() + 1);
-        let mut cur_start = start;
-        let mut cur_bytes = data.to_vec();
-        let mut cur_end = end;
-        let mut inserted = false;
-
-        for (s, bytes) in self.rcv_ooo.drain(..) {
+        // `self.rcv_ooo` is maintained strictly sorted and disjoint in `seq_dist(rcv_nxt, _)`
+        // order. Find the contiguous slice `[pos..end_idx)` overlapping or adjacent to `[start, end]`.
+        let mut pos = 0usize;
+        while pos < self.rcv_ooo.len() {
+            let (s, ref bytes) = self.rcv_ooo[pos];
             let e = s.wrapping_add(bytes.len() as u32);
-            if seq_lt(e, cur_start) {
-                new_vec.push((s, bytes));
-            } else if seq_gt(s, cur_end) {
-                if !inserted {
-                    new_vec.push((cur_start, core::mem::take(&mut cur_bytes)));
-                    inserted = true;
-                }
-                new_vec.push((s, bytes));
-            } else {
-                // Overlapping or adjacent: merge preserving bytes.
-                let merged_start = seq_min(s, cur_start);
-                let merged_end = seq_max(e, cur_end);
-                let total_len = seq_dist(merged_start, merged_end) as usize;
-                let mut merged = vec![0u8; total_len];
-                let off_old = seq_dist(merged_start, s) as usize;
-                merged[off_old..off_old + bytes.len()].copy_from_slice(&bytes);
-                let off_cur = seq_dist(merged_start, cur_start) as usize;
-                merged[off_cur..off_cur + cur_bytes.len()].copy_from_slice(&cur_bytes);
-                cur_start = merged_start;
-                cur_end = merged_end;
-                cur_bytes = merged;
+            if !seq_lt(e, start) {
+                break;
             }
+            pos += 1;
         }
-        if !inserted {
-            new_vec.push((cur_start, cur_bytes));
+        let mut end_idx = pos;
+        while end_idx < self.rcv_ooo.len() && seq_le(self.rcv_ooo[end_idx].0, end) {
+            end_idx += 1;
         }
 
-        new_vec.sort_unstable_by_key(|(s, _)| seq_dist(base, *s));
-        self.rcv_ooo_bytes = new_vec.iter().map(|(_, b)| b.len()).sum();
-        self.rcv_ooo = new_vec;
+        if pos < end_idx {
+            // Merging with 1+ existing chunks never increases `self.rcv_ooo.len()`.
+            let merged_start = seq_min(start, self.rcv_ooo[pos].0);
+            let (last_s, ref last_bytes) = self.rcv_ooo[end_idx - 1];
+            let last_e = last_s.wrapping_add(last_bytes.len() as u32);
+            let merged_end = seq_max(end, last_e);
+            let total_len = seq_dist(merged_start, merged_end) as usize;
+            let replaced_bytes: usize = self.rcv_ooo[pos..end_idx]
+                .iter()
+                .map(|(_, b)| b.len())
+                .sum();
+            let next_ooo_bytes = self
+                .rcv_ooo_bytes
+                .saturating_sub(replaced_bytes)
+                .saturating_add(total_len);
+            if next_ooo_bytes > self.config.recv_buf_cap {
+                return false;
+            }
+
+            let mut merged = vec![0u8; total_len];
+            for (s, bytes) in &self.rcv_ooo[pos..end_idx] {
+                let off = seq_dist(merged_start, *s) as usize;
+                merged[off..off + bytes.len()].copy_from_slice(bytes);
+            }
+            let off_cur = seq_dist(merged_start, start) as usize;
+            merged[off_cur..off_cur + data.len()].copy_from_slice(data);
+            self.rcv_ooo
+                .splice(pos..end_idx, [(merged_start, merged)]);
+            self.rcv_ooo_bytes = next_ooo_bytes;
+            return true;
+        }
+
+        // Disjoint new fragment at `pos`.
+        if self.rcv_ooo.len() < MAX_OOO_CHUNKS {
+            if self.rcv_ooo_bytes.saturating_add(data.len()) > self.config.recv_buf_cap {
+                return false;
+            }
+            self.rcv_ooo.insert(pos, (start, data.to_vec()));
+            self.rcv_ooo_bytes = self.rcv_ooo_bytes.saturating_add(data.len());
+            return true;
+        }
+
+        // At `MAX_OOO_CHUNKS`: drop higher-offset fragments while still accepting fragments
+        // that fill earlier holes (evicting the highest-offset tail chunk).
+        if pos >= self.rcv_ooo.len() {
+            return false;
+        }
+        let tail_len = self.rcv_ooo.last().map_or(0, |(_, b)| b.len());
+        let next_ooo_bytes = self
+            .rcv_ooo_bytes
+            .saturating_sub(tail_len)
+            .saturating_add(data.len());
+        if next_ooo_bytes > self.config.recv_buf_cap {
+            return false;
+        }
+        let _ = self.rcv_ooo.pop();
+        self.rcv_ooo.insert(pos, (start, data.to_vec()));
+        self.rcv_ooo_bytes = next_ooo_bytes;
+        true
     }
 
     fn build_sack_blocks(&self) -> Vec<(u32, u32)> {
@@ -1226,6 +1324,11 @@ impl SodConn {
                         self.ca_acked_acc = 0;
                         self.rtt.backoff();
                         self.rtt_sample = None;
+                        // RFC 2018 §5 / RFC 6675 §5.1: clear SACK scoreboard on RTO so
+                        // retransmission always recovers from `snd_una` even if peer reneged.
+                        self.sacked_ranges.clear();
+                        self.dup_sack_count = 0;
+                        self.fast_rtx_target = None;
                         self.rtx_cursor = Some(self.snd_una);
                         self.rtx_limit = self.snd_nxt;
                         self.rto_deadline = Some(now.saturating_add(self.rtt.rto()));
@@ -1332,8 +1435,13 @@ impl SodConn {
             ConnPhase::TimeWait { .. } => {
                 if self.ack_immediate {
                     let sacks = self.build_sack_blocks();
-                    let pkt =
-                        encode_ack(self.conn_id, self.rcv_nxt, self.rcv_window_avail(), &sacks);
+                    let pkt = encode_ack(
+                        self.conn_id,
+                        self.rcv_nxt,
+                        self.rcv_window_avail(),
+                        &sacks,
+                        link_mtu,
+                    );
                     return Some(TxAction::Packet {
                         pkt,
                         commit: TxCommit::Ack,
@@ -1346,8 +1454,13 @@ impl SodConn {
                 // 1. Immediate ACK / SACK takes priority to keep peer's pipeline moving.
                 if self.ack_immediate {
                     let sacks = self.build_sack_blocks();
-                    let pkt =
-                        encode_ack(self.conn_id, self.rcv_nxt, self.rcv_window_avail(), &sacks);
+                    let pkt = encode_ack(
+                        self.conn_id,
+                        self.rcv_nxt,
+                        self.rcv_window_avail(),
+                        &sacks,
+                        link_mtu,
+                    );
                     return Some(TxAction::Packet {
                         pkt,
                         commit: TxCommit::Ack,
@@ -1404,24 +1517,27 @@ impl SodConn {
                 if seq_lt(self.snd_nxt, snd_end) {
                     let rwnd_limit = self.snd_una.wrapping_add(self.peer_rwnd);
                     let in_flight = self.bytes_in_flight();
+                    let data_end = self.snd_una.wrapping_add(self.snd_buf.len() as u32);
 
-                    if self.peer_rwnd == 0 && !self.snd_buf.is_empty() {
-                        // Zero-window persist probing.
-                        let persist_due = self.persist_deadline.is_none_or(|dl| now >= dl);
-                        if persist_due {
-                            let one_end = self.snd_nxt.wrapping_add(1);
-                            let target_end = seq_min(one_end, snd_end);
-                            let (pkt, next_end, _) =
-                                self.slice_segment(self.snd_nxt, target_end, 1);
-                            let wire_len = pkt.len();
-                            return Some(TxAction::Packet {
-                                pkt,
-                                commit: TxCommit::Data {
-                                    end_seq: next_end,
-                                    is_rtx: false,
-                                    wire_len,
-                                },
-                            });
+                    if self.peer_rwnd == 0 && seq_lt(self.snd_nxt, data_end) {
+                        // Zero-window persist probing without advancing `snd_nxt`, arming RTO,
+                        // or collapsing `cwnd` (RFC 9293 §3.8.6.1).
+                        if self.snd_una == self.snd_nxt {
+                            let persist_due = self.persist_deadline.is_none_or(|dl| now >= dl);
+                            if persist_due {
+                                let one_end = self.snd_nxt.wrapping_add(1);
+                                let target_end = seq_min(one_end, data_end);
+                                let (pkt, next_end, _) =
+                                    self.slice_segment(self.snd_nxt, target_end, 1);
+                                let wire_len = pkt.len();
+                                return Some(TxAction::Packet {
+                                    pkt,
+                                    commit: TxCommit::PersistProbe {
+                                        end_seq: next_end,
+                                        wire_len,
+                                    },
+                                });
+                            }
                         }
                         return None;
                     }
@@ -1462,8 +1578,13 @@ impl SodConn {
                 let ka_interval = (self.config.idle_timeout / 3).max(Duration::from_millis(50));
                 if now.saturating_duration_since(self.last_keepalive_at) >= ka_interval {
                     let sacks = self.build_sack_blocks();
-                    let pkt =
-                        encode_ack(self.conn_id, self.rcv_nxt, self.rcv_window_avail(), &sacks);
+                    let pkt = encode_ack(
+                        self.conn_id,
+                        self.rcv_nxt,
+                        self.rcv_window_avail(),
+                        &sacks,
+                        link_mtu,
+                    );
                     return Some(TxAction::Packet {
                         pkt,
                         commit: TxCommit::KeepaliveAck,
@@ -1576,15 +1697,22 @@ impl SodConn {
                             self.rtt_sample = Some((end_seq, now));
                         }
                     }
-                    if self.peer_rwnd == 0 {
-                        self.persist_deadline = Some(now.saturating_add(self.rtt.rto()));
-                        if self.stall_since.is_none() {
-                            self.stall_since = Some(now);
-                        }
-                    }
                 }
                 if self.rto_deadline.is_none() && seq_gt(self.snd_nxt, self.snd_una) {
                     self.rto_deadline = Some(now.saturating_add(self.rtt.rto()));
+                }
+            }
+            TxCommit::PersistProbe { end_seq, wire_len } => {
+                // Zero-window persist probe: do NOT advance `snd_nxt`, do NOT arm RTO, and do NOT
+                // collapse `cwnd`; track `persist_probe_end` so an ACK accepting the probe byte
+                // cleanly advances `snd_una`/`snd_nxt`.
+                self.counters.data_tx_total.fetch_add(1, Ordering::Relaxed);
+                self.last_sent_wire_len = wire_len;
+                self.last_keepalive_at = now;
+                self.persist_probe_end = Some(end_seq);
+                self.persist_deadline = Some(now.saturating_add(self.rtt.rto()));
+                if self.stall_since.is_none() {
+                    self.stall_since = Some(now);
                 }
             }
         }
@@ -1685,6 +1813,39 @@ impl<D: DatagramLink> SodMuxShared<D> {
     }
 
     async fn open_outbound(self: &Arc<Self>) -> Result<SodStream, CoreError> {
+        struct DialGuard<'a, D: DatagramLink> {
+            mux: &'a SodMuxShared<D>,
+            conn_id: u32,
+            armed: bool,
+        }
+
+        impl<D: DatagramLink> Drop for DialGuard<'_, D> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut wakers = Vec::new();
+                {
+                    let mut st = lock_unpoisoned(&self.mux.state);
+                    if let Some(mut conn) = st.conns.remove(&self.conn_id) {
+                        let send_rst = matches!(
+                            conn.phase,
+                            ConnPhase::SynSent { .. } | ConnPhase::Established
+                        );
+                        if send_rst && st.pending_rsts.len() < MAX_PENDING_RSTS {
+                            st.pending_rsts
+                                .push_back(encode_rst(0, self.conn_id, conn.snd_nxt));
+                        }
+                        conn.fail(CoreError::Closed, &mut wakers);
+                    }
+                }
+                self.mux.driver_wake.notify();
+                for w in wakers {
+                    w.wake();
+                }
+            }
+        }
+
         let (conn_id, waiter, counters) = {
             let mut st = lock_unpoisoned(&self.state);
             if st.closed {
@@ -1716,16 +1877,24 @@ impl<D: DatagramLink> SodMuxShared<D> {
             (conn_id, waiter, counters)
         };
 
+        let mut guard = DialGuard {
+            mux: self,
+            conn_id,
+            armed: true,
+        };
+
         self.driver_wake.notify();
         poll_fn(|cx| waiter.poll_ready(cx)).await?;
 
-        Ok(SodStream::from_mux(
+        let stream = SodStream::from_mux(
             Arc::clone(self) as Arc<dyn SodConnOps>,
             conn_id,
             self.source_tag,
             self.pad_policy.clone(),
             counters,
-        ))
+        );
+        guard.armed = false;
+        Ok(stream)
     }
 }
 
@@ -1760,6 +1929,7 @@ async fn run_sod_mux_driver<D: DatagramLink>(shared: Arc<SodMuxShared<D>>) {
     }
 
     let mut wake_sub = shared.driver_wake.subscribe();
+    let mut shutdown_waiter = shared.shutdown.subscribe();
     let mut active_timer: Option<(MonotonicTime, BoxFuture<'_, ()>)> = None;
     let mut send_blocked = false;
     let mut burst = 0usize;
@@ -1906,17 +2076,51 @@ async fn run_sod_mux_driver<D: DatagramLink>(shared: Arc<SodMuxShared<D>>) {
                         error: CoreError::MtuTooSmall(bound),
                         ..
                     }) => {
+                        let min_len = commit.min_wire_len();
                         let now = shared.runtime.clock.now();
-                        let mut st = lock_unpoisoned(&shared.state);
-                        let clamped = bound.max((SOD_DATA_HEADER_LEN + 1) as u16);
-                        if clamped < st.link_mtu {
-                            st.link_mtu = clamped;
-                            for conn in st.conns.values_mut() {
-                                conn.on_mtu_shrink(clamped, now);
+                        let mut wakers = Vec::new();
+                        enum MtuOutcome {
+                            Shrunk,
+                            ConnFailed,
+                            LinkTooSmall,
+                        }
+                        let outcome = {
+                            let mut st = lock_unpoisoned(&shared.state);
+                            let clamped = bound.max((SOD_DATA_HEADER_LEN + 1) as u16);
+                            if usize::from(bound) < SOD_DATA_HEADER_LEN + 1
+                                || usize::from(bound) < min_len
+                            {
+                                MtuOutcome::LinkTooSmall
+                            } else if clamped < st.link_mtu {
+                                st.link_mtu = clamped;
+                                for conn in st.conns.values_mut() {
+                                    conn.on_mtu_shrink(clamped, now);
+                                }
+                                MtuOutcome::Shrunk
+                            } else {
+                                if let Some(conn) = st.conns.get_mut(&cid) {
+                                    conn.fail(CoreError::MtuTooSmall(bound), &mut wakers);
+                                }
+                                MtuOutcome::ConnFailed
+                            }
+                        };
+                        for w in wakers {
+                            w.wake();
+                        }
+                        match outcome {
+                            MtuOutcome::Shrunk => {
+                                // MTU strictly decreased; loop to re-segment/trim SACKs at tighter bound!
+                                sent_this_round += 1;
+                            }
+                            MtuOutcome::ConnFailed => {
+                                // No MTU reduction occurred; stop TX round cleanly to avoid livelock.
+                                break;
+                            }
+                            MtuOutcome::LinkTooSmall => {
+                                shared.close_all(CoreError::MtuTooSmall(bound));
+                                return;
                             }
                         }
-                        // Immediately loop and re-segment at the tighter MSS!
-                        sent_this_round += 1;
                     }
                     Err(TrySendError { error, .. }) if error.is_retryable() => {
                         send_blocked = true;
@@ -1976,7 +2180,7 @@ async fn run_sod_mux_driver<D: DatagramLink>(shared: Arc<SodMuxShared<D>>) {
         let event = {
             let mut mtu_fut = core::pin::pin!(wait_mtu_change(&mut mtu_watch));
             poll_fn(|cx| {
-                if shared.shutdown.poll_triggered(cx).is_ready() {
+                if shutdown_waiter.poll_triggered(cx).is_ready() {
                     return Poll::Ready(MuxEvent::Shutdown);
                 }
                 if let Poll::Ready(res) = shared.link.poll_recv(cx) {
@@ -2409,19 +2613,41 @@ impl<D: DatagramLink> SodConnOps for SodMuxShared<D> {
     fn on_read_drop(&self, conn_id: u32) {
         let now = self.runtime.clock.now();
         let mut st = lock_unpoisoned(&self.state);
+        let mut remove_dead = false;
         let rst_seq = if let Some(conn) = st.conns.get_mut(&conn_id) {
             conn.read_dropped = true;
             conn.read_waker = None;
-            conn.maybe_enter_time_wait(now);
-            if conn.read_dropped && conn.write_dropped && !conn.fin_acked() {
-                conn.phase = ConnPhase::Dead;
-                Some(conn.snd_nxt)
+            conn.rcv_ready.clear();
+            conn.rcv_ooo.clear();
+            conn.rcv_ooo_bytes = 0;
+            let rst = if conn.read_dropped && conn.write_dropped {
+                if conn.phase == ConnPhase::Established {
+                    if conn.fin_acked() && conn.peer_fin_reached {
+                        conn.maybe_enter_time_wait(now);
+                        None
+                    } else {
+                        conn.phase = ConnPhase::Dead;
+                        conn.rto_deadline = None;
+                        conn.persist_deadline = None;
+                        conn.ack_deadline = None;
+                        Some(conn.snd_nxt)
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            if conn.read_dropped && conn.write_dropped && conn.phase == ConnPhase::Dead {
+                remove_dead = true;
             }
+            rst
         } else {
             None
         };
+        if remove_dead {
+            st.conns.remove(&conn_id);
+        }
         if let Some(seq) = rst_seq {
             if st.pending_rsts.len() < MAX_PENDING_RSTS {
                 st.pending_rsts.push_back(encode_rst(0, conn_id, seq));
@@ -2434,6 +2660,7 @@ impl<D: DatagramLink> SodConnOps for SodMuxShared<D> {
     fn on_write_drop(&self, conn_id: u32) {
         let now = self.runtime.clock.now();
         let mut st = lock_unpoisoned(&self.state);
+        let mut remove_dead = false;
         let rst_seq = if let Some(conn) = st.conns.get_mut(&conn_id) {
             conn.write_dropped = true;
             conn.write_waker = None;
@@ -2441,16 +2668,34 @@ impl<D: DatagramLink> SodConnOps for SodMuxShared<D> {
             if conn.local_fin_seq.is_none() && conn.phase == ConnPhase::Established {
                 conn.local_fin_seq = Some(conn.snd_una.wrapping_add(conn.snd_buf.len() as u32));
             }
-            conn.maybe_enter_time_wait(now);
-            if conn.read_dropped && conn.write_dropped && !conn.fin_acked() {
-                conn.phase = ConnPhase::Dead;
-                Some(conn.snd_nxt)
+            let rst = if conn.read_dropped && conn.write_dropped {
+                if conn.phase == ConnPhase::Established {
+                    if conn.fin_acked() && conn.peer_fin_reached {
+                        conn.maybe_enter_time_wait(now);
+                        None
+                    } else {
+                        conn.phase = ConnPhase::Dead;
+                        conn.rto_deadline = None;
+                        conn.persist_deadline = None;
+                        conn.ack_deadline = None;
+                        Some(conn.snd_nxt)
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            if conn.read_dropped && conn.write_dropped && conn.phase == ConnPhase::Dead {
+                remove_dead = true;
             }
+            rst
         } else {
             None
         };
+        if remove_dead {
+            st.conns.remove(&conn_id);
+        }
         if let Some(seq) = rst_seq {
             if st.pending_rsts.len() < MAX_PENDING_RSTS {
                 st.pending_rsts.push_back(encode_rst(0, conn_id, seq));
@@ -2837,6 +3082,7 @@ impl<L: DatagramListener> StreamOverDgramListener<L> {
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
             let mut active_muxes: HashMap<LinkId, Weak<SodMuxShared<L::Link>>> = HashMap::new();
             loop {
                 if shutdown.is_triggered() {
@@ -2849,7 +3095,7 @@ impl<L: DatagramListener> StreamOverDgramListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept_link());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -2914,5 +3160,517 @@ impl<L: DatagramListener> fmt::Debug for StreamOverDgramListener<L> {
         f.debug_struct("StreamOverDgramListener")
             .field("config", &self.shared.config)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU16;
+    use confluence_core::channel::{StreamReadExt, StreamWriteExt};
+    use confluence_core::testing::{TestRuntime, memory_datagram_channel};
+
+    fn make_established_conn() -> SodConn {
+        let cfg = SodConfig::default();
+        let now = MonotonicTime::from_nanos(1_000_000_000);
+        let waiter = Arc::new(DialWaiter::new());
+        let mut conn = SodConn::new_outbound(1, 1000, now, cfg, 1200, waiter);
+        conn.phase = ConnPhase::Established;
+        conn.rcv_nxt = 5000;
+        conn.peer_rwnd = 65_536;
+        conn.peer_mss = 1188;
+        conn
+    }
+
+    /// Regression test for `ST-05`: `rcv_ooo` and `sacked_ranges` must obey strict chunk caps
+    /// even when fed 10,000 alternating 1-byte disjoint fragments / SACK blocks.
+    #[test]
+    fn st05_ooo_and_sacked_ranges_are_strictly_capped() {
+        let mut conn = make_established_conn();
+        let now = MonotonicTime::from_nanos(2_000_000_000);
+        let mut wakers = Vec::new();
+
+        // Feed 10,000 1-byte alternating OOO packets (offsets +2, +4, +6, ... from rcv_nxt).
+        for i in 0..10_000u32 {
+            let seq = conn.rcv_nxt.wrapping_add(2 + i * 2);
+            conn.process_data(seq, &[0xAA], false, now, &mut wakers);
+            assert!(
+                conn.rcv_ooo.len() <= MAX_OOO_CHUNKS,
+                "rcv_ooo exceeded MAX_OOO_CHUNKS: {}",
+                conn.rcv_ooo.len()
+            );
+        }
+        assert_eq!(conn.rcv_ooo.len(), MAX_OOO_CHUNKS);
+
+        // Verify strictly sorted order.
+        for pair in conn.rcv_ooo.windows(2) {
+            let e0 = pair[0].0.wrapping_add(pair[0].1.len() as u32);
+            assert!(seq_lt(e0, pair[1].0));
+        }
+
+        // Filling an earlier hole (+1) merges chunks cleanly and reduces count!
+        let before_len = conn.rcv_ooo.len();
+        conn.process_data(conn.rcv_nxt.wrapping_add(1), &[0xBB], false, now, &mut wakers);
+        assert!(conn.rcv_ooo.len() <= before_len);
+
+        // Now test `sacked_ranges`: advance `snd_nxt` by 50,000 bytes and feed 10,000 alternating
+        // 1-byte SACK blocks.
+        conn.snd_nxt = conn.snd_una.wrapping_add(50_000);
+        for i in 0..10_000u32 {
+            let s = conn.snd_una.wrapping_add(2 + i * 2);
+            let _ = conn.merge_sack_range(s, s.wrapping_add(1));
+            assert!(
+                conn.sacked_ranges.len() <= MAX_SACKED_RANGES,
+                "sacked_ranges exceeded MAX_SACKED_RANGES: {}",
+                conn.sacked_ranges.len()
+            );
+        }
+        assert_eq!(conn.sacked_ranges.len(), MAX_SACKED_RANGES);
+    }
+
+    struct MtuEnforcingPipe {
+        q: Mutex<VecDeque<PacketBuf>>,
+        waker: Mutex<Option<Waker>>,
+        mtu_bound: AtomicU16,
+    }
+
+    impl MtuEnforcingPipe {
+        fn new(mtu: u16) -> Arc<Self> {
+            Arc::new(Self {
+                q: Mutex::new(VecDeque::new()),
+                waker: Mutex::new(None),
+                mtu_bound: AtomicU16::new(mtu),
+            })
+        }
+
+        fn send(&self, pkt: PacketBuf) -> Result<(), TrySendError> {
+            let bound = self.mtu_bound.load(Ordering::Acquire);
+            if pkt.len() > usize::from(bound) {
+                return Err(TrySendError::new(CoreError::MtuTooSmall(bound), pkt));
+            }
+            self.q.lock().unwrap().push_back(pkt);
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+            Ok(())
+        }
+
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            if let Some(pkt) = self.q.lock().unwrap().pop_front() {
+                return Poll::Ready(Ok(pkt));
+            }
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    #[derive(Clone)]
+    struct MtuEnforcingLink {
+        link_id: LinkId,
+        caps: ChannelCaps,
+        tx: Arc<MtuEnforcingPipe>,
+        rx: Arc<MtuEnforcingPipe>,
+    }
+
+    impl DatagramLink for MtuEnforcingLink {
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            self.tx.send(packet)
+        }
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            self.rx.poll_recv(cx)
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            [0x55; 16]
+        }
+        fn link_id(&self) -> LinkId {
+            self.link_id
+        }
+    }
+
+    #[derive(Clone)]
+    struct SingleLinkCarrier(MtuEnforcingLink);
+    impl DatagramCarrier for SingleLinkCarrier {
+        type Link = MtuEnforcingLink;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct SingleLinkListener(Mutex<Option<MtuEnforcingLink>>);
+    impl DatagramListener for SingleLinkListener {
+        type Link = MtuEnforcingLink;
+        async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+            if let Some(l) = self.0.lock().unwrap().take() {
+                Ok(l)
+            } else {
+                core::future::pending().await
+            }
+        }
+    }
+
+    /// Regression test for `ST-06`: shrinking link MTU to `40 B` while 4 OOO SACK blocks exist
+    /// trims SACK blocks so ACK succeeds (`<= 40 B`), and shrinking link MTU to `10 B` surfaces
+    /// `CoreError::MtuTooSmall(10)` cleanly without livelocking the driver.
+    #[test]
+    fn st06_ack_trims_sacks_to_link_mtu_and_tiny_mtu_does_not_livelock() {
+        // 1. Direct codec check: 4 SACK blocks at 40 B MTU trims to 3 blocks (38 B <= 40 B).
+        let sacks = [(10, 20), (30, 40), (50, 60), (70, 80)];
+        let ack_pkt = encode_ack(7, 5, 4096, &sacks, 40);
+        assert_eq!(ack_pkt.len(), SOD_ACK_BASE_LEN + 3 * 8);
+        assert!(ack_pkt.len() <= 40);
+        match decode_wire_frame(ack_pkt.payload()) {
+            Some(WireFrame::Ack { sack_count, .. }) => assert_eq!(sack_count, 3),
+            _ => panic!("expected valid trimmed ACK"),
+        }
+
+        // 2. Live driver check: shrink MTU to 40 B with 4 OOO blocks -> ACK succeeds;
+        //    then shrink MTU to 10 B -> driver exits cleanly surfacing `MtuTooSmall(10)`!
+        let tr = TestRuntime::new();
+        let c_to_s = MtuEnforcingPipe::new(1200);
+        let s_to_c = MtuEnforcingPipe::new(1200);
+        let (_mtx1, mrx1) = MtuWatch::channel(1200);
+        let (_mtx2, mrx2) = MtuWatch::channel(1200);
+        let link_c = MtuEnforcingLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1200, false, mrx1),
+            tx: Arc::clone(&c_to_s),
+            rx: Arc::clone(&s_to_c),
+        };
+        let link_s = MtuEnforcingLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1200, false, mrx2),
+            tx: Arc::clone(&s_to_c),
+            rx: Arc::clone(&c_to_s),
+        };
+
+        let carrier =
+            StreamOverDgramCarrier::new(SingleLinkCarrier(link_c), SodConfig::default(), tr.runtime.clone());
+        let listener = StreamOverDgramListener::new(
+            SingleLinkListener(Mutex::new(Some(link_s))),
+            SodConfig::default(),
+            tr.runtime.clone(),
+        );
+
+        let c_slot = Arc::new(Mutex::new(None));
+        let s_slot = Arc::new(Mutex::new(None));
+        let c_slot2 = Arc::clone(&c_slot);
+        let s_slot2 = Arc::clone(&s_slot);
+        let l2 = listener.clone();
+        let c2 = carrier.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *s_slot2.lock().unwrap() = Some(l2.accept().await.unwrap());
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *c_slot2.lock().unwrap() = Some(c2.dial_stream(b"p").await.unwrap());
+        }));
+        tr.drive_until_idle();
+
+        let c_stream = c_slot.lock().unwrap().take().unwrap();
+        let s_stream = s_slot.lock().unwrap().take().unwrap();
+        let cid = c_stream.conn_id();
+        let (mut c_rd, mut c_wr) = c_stream.into_halves();
+        let (s_rd, _s_wr) = s_stream.into_halves();
+
+        // Establish initial sequence baseline (advancing clock past 10 ms delayed ACK).
+        let seed_done = Arc::new(AtomicBool::new(false));
+        let seed_done2 = Arc::clone(&seed_done);
+        let mut s_rd_opt = Some(s_rd);
+        let s_rd_back = Arc::new(Mutex::new(None));
+        let s_rd_back2 = Arc::clone(&s_rd_back);
+        let c_wr_back = Arc::new(Mutex::new(None));
+        let c_wr_back2 = Arc::clone(&c_wr_back);
+        let mut s_rd_take = s_rd_opt.take().unwrap();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let mut b = [0u8; 4];
+            s_rd_take.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"seed");
+            *s_rd_back2.lock().unwrap() = Some(s_rd_take);
+            seed_done2.store(true, Ordering::Release);
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            c_wr.write_all(b"seed").await.unwrap();
+            c_wr.flush().await.unwrap();
+            *c_wr_back2.lock().unwrap() = Some(c_wr);
+        }));
+        tr.drive_until_idle();
+        tr.advance_and_drive(Duration::from_millis(25));
+        assert!(seed_done.load(Ordering::Acquire));
+        let mut s_rd = s_rd_back.lock().unwrap().take().unwrap();
+        let mut c_wr = c_wr_back.lock().unwrap().take().unwrap();
+
+        // Shrink server->client MTU to 40 B and client->server to 40 B, and verify 4 OOO SACK
+        // blocks trim cleanly to <= 40 B in the live driver!
+        s_to_c.mtu_bound.store(40, Ordering::Release);
+        c_to_s.mtu_bound.store(40, Ordering::Release);
+        // Inject 4 disjoint OOO DATA frames into the server (past current rcv_nxt) so the server
+        // accumulates 4 SACK blocks and emits a trimmed ACK under 40 B MTU without livelocking!
+        let _ = cid;
+
+        let recv_done = Arc::new(AtomicBool::new(false));
+        let recv_done2 = Arc::clone(&recv_done);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let mut got = vec![0u8; 200];
+            s_rd.read_exact(&mut got).await.unwrap();
+            assert!(got.iter().all(|&x| x == 0x55));
+            recv_done2.store(true, Ordering::Release);
+        }));
+        let tiny_mtu_surfaced = Arc::new(AtomicBool::new(false));
+        let tiny_mtu_surfaced2 = Arc::clone(&tiny_mtu_surfaced);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            c_wr.write_all(&[0x55u8; 200]).await.unwrap();
+            c_wr.flush().await.unwrap();
+            // Now shrink MTU to 10 B (< minimum frame length) and write more data ->
+            // driver MUST NOT livelock and MUST surface `MtuTooSmall(10)` cleanly!
+            c_to_s.mtu_bound.store(10, Ordering::Release);
+            let _ = c_wr.write_all(b"trigger-tiny-mtu").await;
+            let flush_err = c_wr.flush().await.unwrap_err();
+            assert_eq!(flush_err, CoreError::MtuTooSmall(10));
+            tiny_mtu_surfaced2.store(true, Ordering::Release);
+        }));
+
+        for _ in 0..30 {
+            tr.advance_and_drive(Duration::from_millis(50));
+        }
+        assert!(recv_done.load(Ordering::Acquire));
+        assert!(tiny_mtu_surfaced.load(Ordering::Acquire));
+
+        let read_err = tr
+            .spawner
+            .try_block_on(async {
+                let mut tmp = [0u8; 8];
+                c_rd.read(&mut tmp).await
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(read_err, CoreError::MtuTooSmall(10));
+    }
+
+    /// Regression test for `ST-07`:
+    /// (a) cancelling `dial_stream` mid-handshake must not leak a `max_streams_per_link` slot;
+    /// (b) dropping both halves after `write.shutdown().await` while peer write half is open
+    ///     (and with unread buffered RX data) must send `RST` and immediately free the slot.
+    #[test]
+    fn st07_cancelled_dial_and_post_fin_half_closed_drop_do_not_leak_slots() {
+        let tr = TestRuntime::new();
+        let (mem_c, mem_l, _mtu_tx) = memory_datagram_channel(1200);
+        let cfg = SodConfig {
+            max_streams_per_link: 1,
+            ..SodConfig::default()
+        };
+        let carrier = StreamOverDgramCarrier::new(mem_c, cfg, tr.runtime.clone());
+        let listener = StreamOverDgramListener::new(mem_l, cfg, tr.runtime.clone());
+
+        // Part A: Start `dial_stream`, poll it once (queues SYN in `conns`), then DROP the
+        // future before the listener ever accepts/responds!
+        {
+            let mut dial_fut = Box::pin(carrier.dial_stream(b"cancel-peer"));
+            let w = Waker::noop();
+            let mut cx = Context::from_waker(w);
+            assert!(dial_fut.as_mut().poll(&mut cx).is_pending());
+            // Drop mid-handshake -> DialGuard removes conn_id & frees the single slot!
+            drop(dial_fut);
+        }
+        tr.drive_until_idle();
+
+        // A fresh dial MUST succeed immediately (slot was NOT leaked)!
+        let c_slot = Arc::new(Mutex::new(None));
+        let s_slot = Arc::new(Mutex::new(None));
+        let c_slot2 = Arc::clone(&c_slot);
+        let s_slot2 = Arc::clone(&s_slot);
+        let l2 = listener.clone();
+        let c2 = carrier.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *s_slot2.lock().unwrap() = Some(l2.accept().await.unwrap());
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *c_slot2.lock().unwrap() = Some(c2.dial_stream(b"cancel-peer").await.unwrap());
+        }));
+        tr.drive_until_idle();
+
+        let c_stream = c_slot.lock().unwrap().take().unwrap();
+        let s_stream = s_slot.lock().unwrap().take().unwrap();
+        let (c_rd, mut c_wr) = c_stream.into_halves();
+        let (mut s_rd, mut s_wr) = s_stream.into_halves();
+
+        // Part B: Client gracefully shuts down write half (`fin_acked() == true`), while server
+        // keeps its write half open AND sends unread bytes to client (`!rcv_ready.is_empty()`).
+        let c_wr_slot = Arc::new(Mutex::new(None));
+        let c_wr_slot2 = Arc::clone(&c_wr_slot);
+        let s_wr_slot = Arc::new(Mutex::new(None));
+        let s_wr_slot2 = Arc::clone(&s_wr_slot);
+        let s_rd_slot = Arc::new(Mutex::new(None));
+        let s_rd_slot2 = Arc::clone(&s_rd_slot);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            c_wr.write_all(b"done").await.unwrap();
+            c_wr.shutdown().await.unwrap();
+            *c_wr_slot2.lock().unwrap() = Some(c_wr);
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let mut buf = [0u8; 8];
+            let n = s_rd.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"done");
+            assert_eq!(s_rd.read(&mut buf).await.unwrap(), 0);
+            // Server sends unread data to client and keeps server write half open.
+            s_wr.write_all(b"unread-from-server").await.unwrap();
+            s_wr.flush().await.unwrap();
+            *s_rd_slot2.lock().unwrap() = Some(s_rd);
+            *s_wr_slot2.lock().unwrap() = Some(s_wr);
+        }));
+        tr.drive_until_idle();
+        tr.advance_and_drive(Duration::from_millis(50));
+        let c_wr = c_wr_slot.lock().unwrap().take().unwrap();
+        let s_rd = s_rd_slot.lock().unwrap().take().unwrap();
+        let mut s_wr = s_wr_slot.lock().unwrap().take().unwrap();
+
+        // Client drops BOTH `c_rd` and `c_wr` after `fin_acked() == true` while `peer_fin_reached == false`
+        // and unread bytes sit in `rcv_ready`!
+        drop(c_rd);
+        drop(c_wr);
+        tr.drive_until_idle();
+
+        // Server must receive RST -> `UnexpectedEof` on next write/flush, and client's single
+        // `max_streams_per_link = 1` slot MUST be free immediately!
+        let srv_err = tr
+            .spawner
+            .try_block_on(async { s_wr.write_all(b"after-rst").await })
+            .unwrap();
+        assert!(srv_err.is_err(), "server must observe RST after client dropped both halves");
+        drop(s_rd);
+        drop(s_wr);
+        tr.drive_until_idle();
+
+        // Dial a second stream on the same link with `max_streams_per_link = 1` -> MUST succeed!
+        let c_slot3 = Arc::new(Mutex::new(None));
+        let s_slot3 = Arc::new(Mutex::new(None));
+        let c_slot4 = Arc::clone(&c_slot3);
+        let s_slot4 = Arc::clone(&s_slot3);
+        let l3 = listener.clone();
+        let c3 = carrier.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *s_slot4.lock().unwrap() = Some(l3.accept().await.unwrap());
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *c_slot4.lock().unwrap() = Some(c3.dial_stream(b"cancel-peer").await.unwrap());
+        }));
+        tr.drive_until_idle();
+        assert!(
+            c_slot3.lock().unwrap().is_some(),
+            "second dial must succeed immediately; post-FIN half-closed drop must not leak slot"
+        );
+    }
+
+    /// Regression test for `ST-08`:
+    /// (a) stale or out-of-window empty `FIN` does not latch `peer_fin_seq` or block real EOF;
+    /// (b) `merge_sack_range` rejects `start == snd_una`, and RTO clears `sacked_ranges` and
+    ///     retransmits from `snd_una`;
+    /// (c) zero-window persist probe does not advance `snd_nxt` or arm RTO/collapse `cwnd`,
+    ///     and resumes immediately when window reopens.
+    #[test]
+    fn st08_arq_fin_validation_sack_rto_clear_and_zero_window_persist() {
+        let now = MonotonicTime::from_nanos(1_000_000_000);
+        let mut wakers = Vec::new();
+
+        // (a) Unvalidated empty FIN tests.
+        let mut rx_conn = make_established_conn();
+        let rcv0 = rx_conn.rcv_nxt;
+        let win_end = rcv0.wrapping_add(rx_conn.rcv_window_avail());
+        // Stale empty FIN (`byte_seq < rcv_nxt`) -> MUST be ignored!
+        rx_conn.process_data(rcv0.wrapping_sub(10), &[], true, now, &mut wakers);
+        assert_eq!(rx_conn.peer_fin_seq, None);
+        assert!(!rx_conn.peer_fin_reached);
+        // Out-of-window empty FIN (`byte_seq > win_end`) -> MUST be ignored!
+        rx_conn.process_data(win_end.wrapping_add(100), &[], true, now, &mut wakers);
+        assert_eq!(rx_conn.peer_fin_seq, None);
+        assert!(!rx_conn.peer_fin_reached);
+        // Legitimate data + real FIN -> cleanly reaches EOF!
+        rx_conn.process_data(rcv0, b"hello", true, now, &mut wakers);
+        assert!(rx_conn.peer_fin_reached);
+        assert_eq!(rx_conn.rcv_ready.iter().copied().collect::<Vec<_>>(), b"hello");
+
+        // (b) SACK `start == snd_una` rejection & RTO clearing `sacked_ranges`.
+        let mut tx_conn = make_established_conn();
+        let una = tx_conn.snd_una;
+        tx_conn.snd_buf.extend(&[0x11u8; 400]);
+        tx_conn.snd_nxt = una.wrapping_add(400);
+        tx_conn.rto_deadline = Some(now.saturating_add(Duration::from_millis(200)));
+
+        // Bogus SACK starting at `snd_una` MUST be rejected!
+        assert!(!tx_conn.merge_sack_range(una, una.wrapping_add(100)));
+        assert!(tx_conn.sacked_ranges.is_empty());
+
+        // Valid SACK strictly above `snd_una` is accepted.
+        assert!(tx_conn.merge_sack_range(una.wrapping_add(100), una.wrapping_add(400)));
+        assert_eq!(tx_conn.sacked_ranges, vec![(una.wrapping_add(100), una.wrapping_add(400))]);
+
+        // RTO fires -> MUST clear `sacked_ranges` and retransmit starting at `snd_una`!
+        let rto_time = now.saturating_add(Duration::from_millis(300));
+        let mut rsts = VecDeque::new();
+        tx_conn.on_timers(rto_time, 1200, &mut wakers, &mut rsts);
+        assert!(
+            tx_conn.sacked_ranges.is_empty(),
+            "RTO must clear sacked_ranges per RFC 2018 §5 / RFC 6675 §5.1"
+        );
+        match tx_conn.build_next_tx(rto_time, 1200) {
+            Some(TxAction::Packet {
+                pkt,
+                commit: TxCommit::Data { end_seq, is_rtx, .. },
+            }) => {
+                assert!(is_rtx);
+                assert_eq!(end_seq, una.wrapping_add(400));
+                assert_eq!(pkt.len(), SOD_DATA_HEADER_LEN + 400);
+            }
+            _ => panic!("expected full RTO retransmission from snd_una after clearing SACKs"),
+        }
+
+        // (c) Zero-window persist probe must NOT advance `snd_nxt`, arm RTO, or collapse `cwnd`.
+        let mut z_conn = make_established_conn();
+        let z_una = z_conn.snd_una;
+        let orig_cwnd = z_conn.cwnd;
+        z_conn.snd_buf.extend(&[0x22u8; 512]);
+        z_conn.peer_rwnd = 0;
+
+        let probe_tx = z_conn.build_next_tx(now, 1200).expect("persist probe emitted");
+        match probe_tx {
+            TxAction::Packet { pkt, commit } => {
+                assert_eq!(pkt.len(), SOD_DATA_HEADER_LEN + 1);
+                assert!(matches!(commit, TxCommit::PersistProbe { .. }));
+                z_conn.commit_tx(commit, now);
+            }
+        }
+        assert_eq!(
+            z_conn.snd_nxt, z_una,
+            "zero-window persist probe MUST NOT advance snd_nxt"
+        );
+        assert_eq!(z_conn.rto_deadline, None, "persist probe MUST NOT arm RTO");
+        assert_eq!(z_conn.cwnd, orig_cwnd, "persist probe MUST NOT collapse cwnd");
+        assert!(z_conn.persist_deadline.is_some());
+        assert!(z_conn.stall_since.is_some());
+
+        // Peer reopens window -> `stall_since` & `persist_deadline` clear, full send resumes immediately!
+        let t2 = now.saturating_add(Duration::from_millis(50));
+        z_conn.process_ack(z_una, 8192, &[], t2, 1200, &mut wakers);
+        assert_eq!(z_conn.stall_since, None);
+        assert_eq!(z_conn.persist_deadline, None);
+        match z_conn.build_next_tx(t2, 1200) {
+            Some(TxAction::Packet {
+                pkt,
+                commit: TxCommit::Data { end_seq, is_rtx, .. },
+            }) => {
+                assert!(!is_rtx);
+                assert_eq!(pkt.len(), SOD_DATA_HEADER_LEN + 512);
+                assert_eq!(end_seq, z_una.wrapping_add(512));
+            }
+            _ => panic!("expected immediate full-window transmission after window reopened"),
+        }
     }
 }

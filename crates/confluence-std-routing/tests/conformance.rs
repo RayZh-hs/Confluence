@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -18,7 +20,7 @@ use confluence_core::testing::{
 use confluence_core::{CoreError, Node, Plane, PublicKey, ScopeInstance, ScopeKeypair};
 use confluence_std_routing::{
     DnsPolicy, DnsResolvingPathSource, FailoverConfig, FailoverPathSource, HostResolver, PathRacer,
-    RouteCandidate, StaticPathTable,
+    RouteCandidate, RoutingError, StaticPathTable,
 };
 use parking_lot::Mutex;
 
@@ -563,4 +565,715 @@ fn dns_resolving_path_source_resolves_caches_enforces_policy_and_forwards_min_mt
         .unwrap_err();
     assert_eq!(blocked, CoreError::TargetUnreachable);
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn su06_dns_failure_and_policy_rejection_report_failed_for_failover() {
+    struct RoutingResolver;
+    impl HostResolver for RoutingResolver {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, CoreError>> {
+            let res = match host {
+                "nxdomain.example.com" => Err(CoreError::TargetUnreachable),
+                "loopback.example.com" => {
+                    Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+                }
+                "healthy-dg.example.com" => Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                    port,
+                )]),
+                "healthy-st.example.com" => Ok(vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
+                    port,
+                )]),
+                _ => Err(CoreError::Timeout),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let peer = PublicKey::from_bytes([0x61; 32]);
+
+    let table = StaticPathTable::new();
+    let failover = Arc::new(FailoverPathSource::with_config(
+        table,
+        Arc::clone(&tr.runtime.clock),
+        FailoverConfig {
+            initial_cooldown: Duration::from_secs(5),
+            max_cooldown: Duration::from_secs(30),
+            ..FailoverConfig::default()
+        },
+    ));
+
+    // Datagram route: Candidate 0 fails DNS (NXDOMAIN), Candidate 1 is healthy.
+    failover
+        .set_peer_candidates(
+            peer,
+            Plane::Datagram,
+            vec![
+                ExplicitPath::direct(0, "udp-bad", b"nxdomain.example.com:9000".to_vec()),
+                ExplicitPath::direct(0, "udp-good", b"healthy-dg.example.com:9000".to_vec()),
+            ],
+        )
+        .unwrap();
+
+    // Stream route: Candidate 0 resolves to loopback (rejected by DnsPolicy::public_only()),
+    // Candidate 1 resolves to a public IP.
+    failover
+        .set_peer_candidates(
+            peer,
+            Plane::Stream,
+            vec![
+                ExplicitPath::direct(0, "tcp-priv", b"loopback.example.com:9001".to_vec()),
+                ExplicitPath::direct(0, "tcp-pub", b"healthy-st.example.com:9001".to_vec()),
+            ],
+        )
+        .unwrap();
+
+    let dns = DnsResolvingPathSource::new(
+        Arc::clone(&failover),
+        RoutingResolver,
+        Arc::clone(&tr.runtime.clock),
+    )
+    .with_policy(DnsPolicy::public_only());
+
+    // 1. resolve_path_with_min_mtu: dial 1 fails DNS on Candidate 0 -> Candidate 0 put on cooldown.
+    let err1 = tr
+        .spawner
+        .try_block_on(dns.resolve_path_with_min_mtu(peer, "svc", Plane::Datagram, 1200))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err1, CoreError::TargetUnreachable);
+
+    let dg_health = failover
+        .candidate_health(peer, None, Plane::Datagram)
+        .unwrap();
+    assert!(!dg_health[0].healthy);
+    assert_eq!(dg_health[0].consecutive_failures, 1);
+    assert!(dg_health[0].cooldown_until.is_some());
+    assert!(dg_health[1].healthy);
+
+    // Dial 2 immediately fails over to Candidate 1!
+    let p2 = tr
+        .spawner
+        .try_block_on(dns.resolve_path_with_min_mtu(peer, "svc", Plane::Datagram, 1200))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p2.first_channel, "udp-good");
+    assert_eq!(p2.first_locator, b"198.51.100.20:9000");
+
+    // 2. resolve_path: dial 1 rejected by DnsPolicy on Candidate 0 -> Candidate 0 put on cooldown.
+    let err2 = tr
+        .spawner
+        .try_block_on(dns.resolve_path(peer, "svc", Plane::Stream))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err2, CoreError::TargetUnreachable);
+
+    let st_health = failover
+        .candidate_health(peer, None, Plane::Stream)
+        .unwrap();
+    assert!(!st_health[0].healthy);
+    assert_eq!(st_health[0].consecutive_failures, 1);
+    assert!(st_health[0].cooldown_until.is_some());
+
+    // Dial 2 immediately fails over to Candidate 1!
+    let p3 = tr
+        .spawner
+        .try_block_on(dns.resolve_path(peer, "svc", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p3.first_channel, "tcp-pub");
+    assert_eq!(p3.first_locator, b"203.0.113.50:9001");
+}
+
+#[test]
+fn su06_dns_cancellation_mid_resolution_reports_closed_without_penalty() {
+    struct PendingResolver;
+    impl HostResolver for PendingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, CoreError>> {
+            Box::pin(core::future::pending())
+        }
+    }
+
+    struct RecordingInner {
+        issued: Mutex<Vec<u64>>,
+        outcomes: Mutex<Vec<(u64, PathOutcome)>>,
+        next_id: AtomicUsize,
+        template: ExplicitPath,
+    }
+    impl RecordingInner {
+        fn new(template: ExplicitPath) -> Self {
+            Self {
+                issued: Mutex::new(Vec::new()),
+                outcomes: Mutex::new(Vec::new()),
+                next_id: AtomicUsize::new(1),
+                template,
+            }
+        }
+    }
+    impl PathSource for RecordingInner {
+        fn resolve_path<'a>(
+            &'a self,
+            _peer: PublicKey,
+            _endpoint: &'a str,
+            _plane: Plane,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+            self.issued.lock().push(id);
+            let mut p = self.template.clone();
+            p.id = id;
+            Box::pin(async move { Ok(p) })
+        }
+
+        fn resolve_path_with_min_mtu<'a>(
+            &'a self,
+            peer: PublicKey,
+            endpoint: &'a str,
+            plane: Plane,
+            _min_mtu: u16,
+        ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
+            self.resolve_path(peer, endpoint, plane)
+        }
+
+        fn report_outcome(&self, path_id: u64, outcome: PathOutcome) {
+            self.outcomes.lock().push((path_id, outcome));
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let peer = PublicKey::from_bytes([0x62; 32]);
+    let sym_path = ExplicitPath::direct(0, "udp", b"slow.example.com:9000".to_vec());
+
+    let rec = Arc::new(RecordingInner::new(sym_path.clone()));
+    let failover = Arc::new(FailoverPathSource::new(
+        Arc::clone(&rec),
+        Arc::clone(&tr.runtime.clock),
+    ));
+    failover
+        .set_peer_candidates(peer, Plane::Datagram, vec![sym_path])
+        .unwrap();
+
+    let dns = DnsResolvingPathSource::new(
+        Arc::clone(&failover),
+        PendingResolver,
+        Arc::clone(&tr.runtime.clock),
+    );
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // 1. Cancel `resolve_path` mid-DNS resolution.
+    {
+        let mut fut = dns.resolve_path(peer, "svc", Plane::Datagram);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+    }
+
+    // 2. Cancel `resolve_path_with_min_mtu` mid-DNS resolution.
+    {
+        let mut fut = dns.resolve_path_with_min_mtu(peer, "svc", Plane::Datagram, 1200);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+    }
+
+    // Both cancellations must have reported `PathOutcome::Closed` through `FailoverPathSource`
+    // to the inner `PathSource`, clearing tracked state without penalizing the candidate.
+    let issued = rec.issued.lock().clone();
+    let outcomes = rec.outcomes.lock().clone();
+    assert_eq!(issued.len(), 2);
+    assert_eq!(
+        outcomes,
+        vec![
+            (issued[0], PathOutcome::Closed),
+            (issued[1], PathOutcome::Closed),
+        ]
+    );
+
+    let health = failover
+        .candidate_health(peer, None, Plane::Datagram)
+        .unwrap();
+    assert!(health[0].healthy);
+    assert_eq!(health[0].consecutive_failures, 0);
+    assert!(health[0].cooldown_until.is_none());
+}
+
+#[test]
+fn su07_transient_mtu_too_small_recovers_after_cooldown_while_static_cap_stays_enforced() {
+    let tr = TestRuntime::new();
+    let peer_capped = PublicKey::from_bytes([0x71; 32]);
+    let peer_uncapped = PublicKey::from_bytes([0x72; 32]);
+    let peer_static_low = PublicKey::from_bytes([0x73; 32]);
+    let peer_multi = PublicKey::from_bytes([0x74; 32]);
+
+    let table = Arc::new(StaticPathTable::new());
+    table
+        .set_candidates(
+            peer_capped,
+            None,
+            Plane::Datagram,
+            vec![
+                RouteCandidate::new(ExplicitPath::direct(0, "udp-1472", b"10.0.0.1:9000".to_vec()))
+                    .with_max_mtu(1472),
+            ],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_uncapped,
+            None,
+            Plane::Datagram,
+            vec![RouteCandidate::new(ExplicitPath::direct(
+                0,
+                "udp-none",
+                b"10.0.0.2:9000".to_vec(),
+            ))],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_static_low,
+            None,
+            Plane::Datagram,
+            vec![
+                RouteCandidate::new(ExplicitPath::direct(0, "tun-1100", b"10.0.0.3:9000".to_vec()))
+                    .with_max_mtu(1100),
+            ],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_multi,
+            None,
+            Plane::Datagram,
+            vec![
+                RouteCandidate::new(ExplicitPath::direct(0, "c0", b"10.0.1.1:9000".to_vec()))
+                    .with_max_mtu(1472),
+                RouteCandidate::new(ExplicitPath::direct(0, "c1", b"10.0.1.2:9000".to_vec()))
+                    .with_max_mtu(1472),
+                RouteCandidate::new(ExplicitPath::direct(0, "c2-low", b"10.0.1.3:9000".to_vec()))
+                    .with_max_mtu(1100),
+            ],
+        )
+        .unwrap();
+
+    let failover = FailoverPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        FailoverConfig {
+            initial_cooldown: Duration::from_secs(2),
+            max_cooldown: Duration::from_secs(16),
+            ..FailoverConfig::default()
+        },
+    );
+    failover.sync_from_static_table(&table).unwrap();
+
+    // 1. Single candidate (both configured_max_mtu=Some(1472) and None):
+    //    transient MtuTooSmall(1100) puts it on cooldown, then recovers after cooldown!
+    for (peer, expected_ch) in [(peer_capped, "udp-1472"), (peer_uncapped, "udp-none")] {
+        let p1 = tr
+            .spawner
+            .try_block_on(failover.resolve_path_with_min_mtu(peer, "ep", Plane::Datagram, 1152))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.first_channel, expected_ch);
+
+        failover.report_outcome(p1.id, PathOutcome::Failed(CoreError::MtuTooSmall(1100)));
+        let h_fail = failover
+            .candidate_health(peer, None, Plane::Datagram)
+            .unwrap()[0];
+        assert!(!h_fail.healthy);
+        assert_eq!(h_fail.consecutive_failures, 1);
+        assert!(h_fail.cooldown_until.is_some());
+        assert_eq!(h_fail.last_mtu, Some(1100));
+    }
+
+    tr.clock.advance(Duration::from_secs(3));
+
+    for (peer, expected_ch) in [(peer_capped, "udp-1472"), (peer_uncapped, "udp-none")] {
+        // Both resolve_path_with_min_mtu and resolve_candidates select it for recovery probing.
+        let probe = tr
+            .spawner
+            .try_block_on(failover.resolve_path_with_min_mtu(peer, "ep", Plane::Datagram, 1152))
+            .unwrap()
+            .unwrap();
+        assert_eq!(probe.first_channel, expected_ch);
+
+        let cands = failover
+            .resolve_candidates(peer, "ep", Plane::Datagram, 1152)
+            .unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].first_channel, expected_ch);
+
+        // Once the path heals, Established restores last_mtu and clears cooldown.
+        failover.report_outcome(probe.id, PathOutcome::Established { mtu: 1400 });
+        let h_ok = failover
+            .candidate_health(peer, None, Plane::Datagram)
+            .unwrap()[0];
+        assert!(h_ok.healthy);
+        assert_eq!(h_ok.consecutive_failures, 0);
+        assert!(h_ok.cooldown_until.is_none());
+        assert_eq!(h_ok.last_mtu, Some(1400));
+    }
+
+    // 2. Static configured_max_mtu=Some(1100) is NEVER selected for min_mtu=1152.
+    let err_static = tr
+        .spawner
+        .try_block_on(failover.resolve_path_with_min_mtu(
+            peer_static_low,
+            "ep",
+            Plane::Datagram,
+            1152,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_static, CoreError::NoPath);
+    assert_eq!(
+        failover
+            .resolve_candidates(peer_static_low, "ep", Plane::Datagram, 1152)
+            .unwrap_err(),
+        CoreError::NoPath
+    );
+
+    // 3. Multi-candidate preference & fallback ordering:
+    //    c0 fails MtuTooSmall(1100) at t=3s (cooldown until t=5s).
+    let m0 = tr
+        .spawner
+        .try_block_on(failover.resolve_path_with_min_mtu(peer_multi, "ep", Plane::Datagram, 1152))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m0.first_channel, "c0");
+    failover.report_outcome(m0.id, PathOutcome::Failed(CoreError::MtuTooSmall(1100)));
+
+    // Higher-MTU c1 is strictly preferred over degraded c0 (even after c0 cooldown expires).
+    tr.clock.advance(Duration::from_secs(3)); // t = 6s (c0 cooldown expired at t=5s)
+    let m1 = tr
+        .spawner
+        .try_block_on(failover.resolve_path_with_min_mtu(peer_multi, "ep", Plane::Datagram, 1152))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m1.first_channel, "c1");
+    let cands_tier1 = failover
+        .resolve_candidates(peer_multi, "ep", Plane::Datagram, 1152)
+        .unwrap();
+    assert_eq!(
+        cands_tier1
+            .iter()
+            .map(|p| p.first_channel.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c1"]
+    );
+
+    // Now c1 ALSO fails MtuTooSmall(1100) at t=6s (cooldown until t=8s).
+    // No candidate satisfies effective_mtu_ceiling() >= 1152:
+    // cooldown-expired c0 is preferred over cooling c1, and static-low c2-low is excluded!
+    failover.report_outcome(m1.id, PathOutcome::Failed(CoreError::MtuTooSmall(1100)));
+    let fb1 = tr
+        .spawner
+        .try_block_on(failover.resolve_path_with_min_mtu(peer_multi, "ep", Plane::Datagram, 1152))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fb1.first_channel, "c0");
+    let fb_cands = failover
+        .resolve_candidates(peer_multi, "ep", Plane::Datagram, 1152)
+        .unwrap();
+    assert_eq!(
+        fb_cands
+            .iter()
+            .map(|p| p.first_channel.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c0", "c1"]
+    );
+
+    // Fail c0 again at t=6s (2nd failure -> 4s backoff -> cooldown until t=10s > c1's t=8s):
+    // both c0 and c1 are in fallback cooling; earliest expiry (c1 at t=8s) is selected!
+    failover.report_outcome(fb1.id, PathOutcome::Failed(CoreError::MtuTooSmall(1100)));
+    let fb2 = tr
+        .spawner
+        .try_block_on(failover.resolve_path_with_min_mtu(peer_multi, "ep", Plane::Datagram, 1152))
+        .unwrap()
+        .unwrap();
+    assert_eq!(fb2.first_channel, "c1");
+    let fb_cands2 = failover
+        .resolve_candidates(peer_multi, "ep", Plane::Datagram, 1152)
+        .unwrap();
+    assert_eq!(
+        fb_cands2
+            .iter()
+            .map(|p| p.first_channel.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c1", "c0"]
+    );
+}
+
+#[test]
+fn su08_inner_endpoint_path_never_pollutes_peer_default_route() {
+    let tr = TestRuntime::new();
+    let peer = PublicKey::from_bytes([0x81; 32]);
+
+    let direct_path = ExplicitPath::direct(0, "direct", b"198.51.100.1:9000".to_vec());
+    let admin_hop = HopSpec::new(PublicKey::from_bytes([0xAD; 32]), "admin-transit");
+    let admin_transit_path = ExplicitPath::direct(0, "admin-gw", b"198.51.100.99:9000".to_vec())
+        .with_hops(vec![admin_hop]);
+
+    let inner = Arc::new(StaticPathTable::new());
+    inner
+        .add_peer_route(peer, Plane::Stream, direct_path.clone())
+        .unwrap();
+    inner
+        .add_endpoint_route(peer, "admin", Plane::Stream, admin_transit_path)
+        .unwrap();
+
+    let failover = FailoverPathSource::with_config(
+        Arc::clone(&inner),
+        Arc::clone(&tr.runtime.clock),
+        FailoverConfig {
+            initial_cooldown: Duration::from_secs(10),
+            max_cooldown: Duration::from_secs(60),
+            ..FailoverConfig::default()
+        },
+    );
+    // Peer-wide default route configured with DirectPath only (no "admin" route yet in failover).
+    failover
+        .set_peer_candidates(peer, Plane::Stream, vec![direct_path])
+        .unwrap();
+
+    // 1. Dial "admin": inner returns AdminTransitPath. Must NOT pollute (peer, None, Stream)!
+    let p_admin = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer, "admin", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_admin.first_channel, "admin-gw");
+
+    // Peer-wide default route must still contain ONLY DirectPath.
+    assert_eq!(
+        failover
+            .candidate_health(peer, None, Plane::Stream)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Dial "public" -> gets DirectPath, then fail DirectPath so it enters cooldown.
+    let p_pub1 = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer, "public", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_pub1.first_channel, "direct");
+    failover.report_outcome(p_pub1.id, PathOutcome::Failed(CoreError::Timeout));
+
+    // 3. Dial "public" again while DirectPath is in cooldown -> MUST NEVER get AdminTransitPath!
+    let p_pub2 = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer, "public", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_pub2.first_channel, "direct");
+
+    let pub_cands = failover
+        .resolve_candidates(peer, "public", Plane::Stream, 0)
+        .unwrap();
+    assert_eq!(pub_cands.len(), 1);
+    assert_eq!(pub_cands[0].first_channel, "direct");
+}
+
+#[test]
+fn su08_sync_from_static_table_is_atomic_prunes_removed_preserves_health_and_applies_inflight_hop_penalty()
+{
+    let tr = TestRuntime::new();
+    let peer_a = PublicKey::from_bytes([0x82; 32]);
+    let peer_b = PublicKey::from_bytes([0x83; 32]);
+    let peer_c = PublicKey::from_bytes([0x84; 32]);
+    let hop_shared = HopSpec::new(PublicKey::from_bytes([0xE0; 32]), "shared-transit");
+
+    let cand_a0 = ExplicitPath::direct(0, "a0-via-hop", b"10.1.0.1:9000".to_vec())
+        .with_hops(vec![hop_shared.clone()]);
+    let cand_a1 = ExplicitPath::direct(0, "a1-clean", b"10.1.0.2:9000".to_vec());
+    let cand_a2_new = ExplicitPath::direct(0, "a2-new", b"10.1.0.3:9000".to_vec());
+    let cand_b0 = ExplicitPath::direct(0, "b0-via-hop", b"10.2.0.1:9000".to_vec())
+        .with_hops(vec![hop_shared.clone()]);
+    let cand_c0 = ExplicitPath::direct(0, "c0-via-hop", b"10.3.0.1:9000".to_vec())
+        .with_hops(vec![hop_shared.clone()]);
+    let cand_c1 = ExplicitPath::direct(0, "c1-clean", b"10.3.0.2:9000".to_vec());
+
+    // 1. Atomic capacity check: exceeding max_routes fails cleanly with zero partial mutations.
+    let small_table = StaticPathTable::new();
+    small_table
+        .add_peer_route(peer_a, Plane::Stream, cand_a1.clone())
+        .unwrap();
+    let small_failover = FailoverPathSource::with_config(
+        StaticPathTable::new(),
+        Arc::clone(&tr.runtime.clock),
+        FailoverConfig {
+            max_routes: 2,
+            ..FailoverConfig::default()
+        },
+    );
+    small_failover.sync_from_static_table(&small_table).unwrap();
+
+    small_table
+        .add_peer_route(peer_b, Plane::Stream, cand_b0.clone())
+        .unwrap();
+    small_table
+        .add_peer_route(peer_c, Plane::Stream, cand_c1.clone())
+        .unwrap();
+    let cap_err = small_failover
+        .sync_from_static_table(&small_table)
+        .unwrap_err();
+    assert!(matches!(cap_err, RoutingError::InvalidConfig(_)));
+    // State remains completely unmodified (only peer_a exists, neither peer_b nor peer_c added).
+    assert!(small_failover.candidate_health(peer_a, None, Plane::Stream).is_some());
+    assert!(small_failover.candidate_health(peer_b, None, Plane::Stream).is_none());
+    assert!(small_failover.candidate_health(peer_c, None, Plane::Stream).is_none());
+
+    // 2. Pruning removed routes, preserving cooldown & UID on retained candidates, and applying
+    //    cross-route hop_penalties for in-flight HopRejected across a reload.
+    let table = Arc::new(StaticPathTable::new());
+    table
+        .set_candidates(
+            peer_a,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(cand_a0.clone()),
+                RouteCandidate::new(cand_a1.clone()),
+            ],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_b,
+            None,
+            Plane::Stream,
+            vec![RouteCandidate::new(cand_b0)],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_c,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(cand_c0),
+                RouteCandidate::new(cand_c1),
+            ],
+        )
+        .unwrap();
+
+    let failover = FailoverPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        FailoverConfig {
+            initial_cooldown: Duration::from_secs(5),
+            max_cooldown: Duration::from_secs(60),
+            ..FailoverConfig::default()
+        },
+    );
+    failover.sync_from_static_table(&table).unwrap();
+
+    // Put cand_a0 on cooldown.
+    let p_a0 = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer_a, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_a0.first_channel, "a0-via-hop");
+    failover.report_outcome(p_a0.id, PathOutcome::Failed(CoreError::Timeout));
+    let expected_cooldown = failover
+        .candidate_health(peer_a, None, Plane::Stream)
+        .unwrap()[0]
+        .cooldown_until;
+    assert!(expected_cooldown.is_some());
+
+    // Start an in-flight dial on cand_a1 (retained across reload -> verifies UID preservation).
+    let p_a1_inflight = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer_a, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_a1_inflight.first_channel, "a1-clean");
+
+    // Start an in-flight dial on peer_b (traversing hop_shared) BEFORE removing peer_b.
+    let p_b0_inflight = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer_b, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_b0_inflight.first_channel, "b0-via-hop");
+
+    // Remove peer_b from StaticPathTable and add cand_a2_new to peer_a, then sync.
+    table.remove_route(peer_b, None, Plane::Stream);
+    table
+        .set_candidates(
+            peer_a,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(cand_a0),
+                RouteCandidate::new(cand_a1),
+                RouteCandidate::new(cand_a2_new),
+            ],
+        )
+        .unwrap();
+    failover.sync_from_static_table(&table).unwrap();
+
+    // Removed route peer_b must now return CoreError::NoPath.
+    let removed_err = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer_b, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(removed_err, CoreError::NoPath);
+    assert_eq!(
+        failover
+            .resolve_candidates(peer_b, "ep", Plane::Stream, 0)
+            .unwrap_err(),
+        CoreError::NoPath
+    );
+
+    // Retained candidate cand_a0 preserved its exact cooldown state; new cand_a2_new is fresh.
+    let a_health = failover
+        .candidate_health(peer_a, None, Plane::Stream)
+        .unwrap();
+    assert_eq!(a_health.len(), 3);
+    assert!(!a_health[0].healthy);
+    assert_eq!(a_health[0].consecutive_failures, 1);
+    assert_eq!(a_health[0].cooldown_until, expected_cooldown);
+    assert!(a_health[2].healthy);
+    assert_eq!(a_health[2].consecutive_failures, 0);
+
+    // Pre-reload in-flight path_id on cand_a1 still updates cand_a1's health (proving UID stayed).
+    failover.report_outcome(p_a1_inflight.id, PathOutcome::MtuChanged { mtu: 1380 });
+    assert_eq!(
+        failover
+            .candidate_health(peer_a, None, Plane::Stream)
+            .unwrap()[1]
+            .last_mtu,
+        Some(1380)
+    );
+
+    // Pre-reload in-flight HopRejected on REMOVED route peer_b MUST still apply hop_penalties!
+    failover.report_outcome(
+        p_b0_inflight.id,
+        PathOutcome::Failed(CoreError::hop_rejected(0, CoreError::Busy)),
+    );
+    let hh = failover.hop_health(&hop_shared).unwrap();
+    assert_eq!(hh.consecutive_failures, 1);
+    assert!(hh.cooldown_until.is_some());
+
+    // Another active route (peer_c) traversing hop_shared immediately skips c0-via-hop for c1-clean!
+    let p_c = tr
+        .spawner
+        .try_block_on(failover.resolve_path(peer_c, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(p_c.first_channel, "c1-clean");
 }

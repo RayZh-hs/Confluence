@@ -315,8 +315,9 @@ fn synthesize_icmpv4_frag_needed(
     let orig_src = [packet[12], packet[13], packet[14], packet[15]];
     let orig_dst = [packet[16], packet[17], packet[18], packet[19]];
 
-    // Never send ICMP errors for multicast/broadcast destinations or in reply to ICMP errors.
-    if orig_dst[0] >= 224 || orig_dst == [255, 255, 255, 255] || orig_src == [0, 0, 0, 0] {
+    // RFC 1812 §4.3.2.7: never send ICMP errors to/for multicast, broadcast, reserved
+    // (>= 224.0.0.0), or "this network" (0.0.0.0/8) addresses, or in reply to ICMP errors.
+    if orig_dst[0] >= 224 || orig_dst[0] == 0 || orig_src[0] >= 224 || orig_src[0] == 0 {
         return None;
     }
     if proto == 1 && packet.len() > ihl {
@@ -372,8 +373,9 @@ fn synthesize_icmpv6_ptb(
     orig_src.copy_from_slice(&packet[8..24]);
     orig_dst.copy_from_slice(&packet[24..40]);
 
-    // Never send ICMPv6 PTB to multicast or unspecified addresses, or in response to ICMPv6 errors.
-    if orig_dst[0] == 0xFF || orig_src == [0u8; 16] {
+    // RFC 4443 §2.4: never send ICMPv6 PTB for multicast destinations/sources or unspecified
+    // addresses, or in response to ICMPv6 errors.
+    if orig_dst[0] == 0xFF || orig_src[0] == 0xFF || orig_src == [0u8; 16] || orig_dst == [0u8; 16] {
         return None;
     }
     if next_hdr == 58 && packet.len() > 40 && packet[40] < 128 {
@@ -500,6 +502,7 @@ impl TunCounters {
 /// Handle to a running Originator [`TunL3Adapter`] bridge.
 pub struct TunBridgeHandle {
     cancel: Arc<NotifyFlag>,
+    e2e: E2eDatagram,
     counters: Arc<TunCounters>,
     live_payload_mtu: Arc<AtomicU16>,
 }
@@ -517,9 +520,10 @@ impl TunBridgeHandle {
         self.counters.snapshot()
     }
 
-    /// Signals the TUN bridge tasks to stop cleanly.
+    /// Signals the TUN bridge tasks to stop cleanly and closes the underlying [`E2eDatagram`].
     pub fn shutdown(&self) {
         self.cancel.trigger();
+        self.e2e.close();
     }
 }
 
@@ -622,6 +626,7 @@ impl TunL3Adapter {
                         Some(Ok(p)) => p,
                         Some(Err(_)) | None => {
                             tx_cancel.trigger();
+                            tx_e2e.close();
                             return;
                         }
                     }
@@ -637,7 +642,7 @@ impl TunL3Adapter {
                         router_v4,
                         router_v6,
                     ) {
-                        if tx_tun.write_packet(PacketBuf::from_vec(icmp)).await.is_ok() {
+                        if tx_tun.try_write_packet(PacketBuf::from_vec(icmp)).is_ok() {
                             tx_counters
                                 .icmp_too_big_sent
                                 .fetch_add(1, Ordering::Relaxed);
@@ -680,7 +685,7 @@ impl TunL3Adapter {
                         if let Some(icmp) =
                             synthesize_icmp_too_big(pkt.payload(), clamped, router_v4, router_v6)
                         {
-                            if tx_tun.write_packet(PacketBuf::from_vec(icmp)).await.is_ok() {
+                            if tx_tun.try_write_packet(PacketBuf::from_vec(icmp)).is_ok() {
                                 tx_counters
                                     .icmp_too_big_sent
                                     .fetch_add(1, Ordering::Relaxed);
@@ -689,6 +694,7 @@ impl TunL3Adapter {
                     }
                     Err(_) => {
                         tx_cancel.trigger();
+                        tx_e2e.close();
                         return;
                     }
                 }
@@ -697,7 +703,7 @@ impl TunL3Adapter {
 
         // Task 3: E2eDatagram -> TUN inbound IP packets.
         let rx_tun = tun;
-        let rx_e2e = e2e;
+        let rx_e2e = e2e.clone();
         let rx_counters = Arc::clone(&counters);
         let rx_cancel = Arc::clone(&cancel);
         spawner.spawn(Box::pin(async move {
@@ -719,15 +725,34 @@ impl TunL3Adapter {
                         Some(Ok(p)) => p,
                         Some(Err(_)) | None => {
                             rx_cancel.trigger();
+                            rx_e2e.close();
                             return;
                         }
                     }
                 };
 
                 let len = pkt.len();
-                if rx_tun.write_packet(pkt).await.is_err() {
-                    rx_cancel.trigger();
-                    return;
+                let write_res = {
+                    let mut cancel_fut = pin!(rx_cancel.wait());
+                    let mut write_fut = pin!(rx_tun.write_packet(pkt));
+                    poll_fn(|cx| {
+                        if cancel_fut.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        if let Poll::Ready(res) = write_fut.as_mut().poll(cx) {
+                            return Poll::Ready(Some(res));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                match write_res {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) | None => {
+                        rx_cancel.trigger();
+                        rx_e2e.close();
+                        return;
+                    }
                 }
                 rx_counters.packets_in.fetch_add(1, Ordering::Relaxed);
                 rx_counters
@@ -738,6 +763,7 @@ impl TunL3Adapter {
 
         TunBridgeHandle {
             cancel,
+            e2e,
             counters,
             live_payload_mtu,
         }
@@ -757,12 +783,27 @@ impl TunL3Adapter {
 
 /// Destination Seam 4 [`DatagramEndpointHandler`] bridging L3 IP packets between a local
 /// [`TunDevice`] and Core's [`DatagramLink`] bridge.
+///
+/// Only a single active session may be attached to the underlying [`TunDevice`] at a time;
+/// concurrent [`DatagramEndpointHandler::open`] calls while a session is attached fail closed
+/// with [`CoreError::Busy`].
 pub struct TunL3Endpoint {
     tun: Arc<dyn TunDevice>,
     spawner: Arc<dyn TaskSpawner>,
     config: TunL3Config,
     policy_hook: Option<SharedPolicyHook>,
     counters: Arc<TunCounters>,
+    active: Arc<AtomicBool>,
+}
+
+struct ActiveTunGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveTunGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
 }
 
 impl TunL3Endpoint {
@@ -779,6 +820,7 @@ impl TunL3Endpoint {
             config,
             policy_hook: None,
             counters: Arc::new(TunCounters::default()),
+            active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -819,29 +861,44 @@ impl DatagramEndpointHandler for TunL3Endpoint {
                 None
             };
 
+            if self
+                .active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(CoreError::Busy);
+            }
+            let active_guard = ActiveTunGuard {
+                active: Arc::clone(&self.active),
+            };
+
             let initial_mtu = payload_mtu.sample().max(1);
             self.tun.set_mtu(initial_mtu);
             let (mtu_tx, link_mtu_watch) = MtuWatch::channel(initial_mtu);
 
+            let cancel = Arc::new(NotifyFlag::new());
+            let outbound_queue = Arc::new(BoundedPacketQueue::new(self.config.queue_cap));
+            let live_mtu = Arc::new(AtomicU16::new(initial_mtu));
+
             let watch_guard = if let Some(ref abort) = shared_abort {
                 abort.hook.evaluate(&auth)?;
                 let abort_clone = Arc::clone(abort);
+                let abort_queue = Arc::clone(&outbound_queue);
+                let abort_cancel = Arc::clone(&cancel);
                 let g = spawn_auth_watcher(
                     self.spawner.as_ref(),
                     auth,
                     Arc::clone(&abort.hook),
                     move |err| {
-                        abort_clone.record_abort(err);
+                        let recorded = abort_clone.record_abort(err);
+                        abort_queue.close_with_error(recorded);
+                        abort_cancel.trigger();
                     },
                 );
                 Some(g)
             } else {
                 None
             };
-
-            let cancel = Arc::new(NotifyFlag::new());
-            let outbound_queue = Arc::new(BoundedPacketQueue::new(self.config.queue_cap));
-            let live_mtu = Arc::new(AtomicU16::new(initial_mtu));
 
             let link = Arc::new(TunDatagramLink {
                 tun: Arc::clone(&self.tun),
@@ -854,6 +911,7 @@ impl DatagramEndpointHandler for TunL3Endpoint {
                 abort: shared_abort.clone(),
                 cancel: Arc::clone(&cancel),
                 _watch_guard: watch_guard,
+                _active_guard: active_guard,
             });
 
             // Task 1: Watch `payload_mtu: MtuWatch` for live PMTU drops and teardown onset (`None`).
@@ -880,6 +938,9 @@ impl DatagramEndpointHandler for TunL3Endpoint {
                     };
                     match next {
                         Some(Some(new_mtu)) => {
+                            if mtu_cancel.is_triggered() {
+                                return;
+                            }
                             let clamped = new_mtu.max(1);
                             mtu_live.store(clamped, Ordering::Release);
                             mtu_tun.set_mtu(clamped);
@@ -949,8 +1010,7 @@ impl DatagramEndpointHandler for TunL3Endpoint {
                             synthesize_icmp_too_big(pkt.payload(), cur_mtu, router_v4, router_v6)
                         {
                             if pump_tun
-                                .write_packet(PacketBuf::from_vec(icmp))
-                                .await
+                                .try_write_packet(PacketBuf::from_vec(icmp))
                                 .is_ok()
                             {
                                 pump_counters
@@ -983,6 +1043,7 @@ impl fmt::Debug for TunL3Endpoint {
         f.debug_struct("TunL3Endpoint")
             .field("tun_mtu", &self.tun.mtu())
             .field("has_policy_hook", &self.policy_hook.is_some())
+            .field("active", &self.active.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -998,6 +1059,7 @@ struct TunDatagramLink {
     abort: Option<Arc<SharedAuthAbort>>,
     cancel: Arc<NotifyFlag>,
     _watch_guard: Option<crate::policy::AuthWatchGuard>,
+    _active_guard: ActiveTunGuard,
 }
 
 impl TunDatagramLink {
@@ -1009,9 +1071,6 @@ impl TunDatagramLink {
     }
 
     fn check_alive(&self, cx: Option<&mut Context<'_>>) -> Result<(), CoreError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(CoreError::Closed);
-        }
         if let Some(ref abort) = self.abort {
             if let Some(err) = abort.current_abort() {
                 return Err(err);
@@ -1021,6 +1080,9 @@ impl TunDatagramLink {
                     return Err(abort.current_abort().unwrap_or(CoreError::Denied));
                 }
             }
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CoreError::Closed);
         }
         Ok(())
     }
@@ -1044,6 +1106,9 @@ impl DatagramLink for TunDatagramLink {
     fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
         if let Err(err) = self.check_alive(Some(cx)) {
             return Poll::Ready(Err(err));
+        }
+        if self.cancel.poll_triggered(cx).is_ready() {
+            return Poll::Ready(Err(CoreError::Closed));
         }
         self.tun.poll_write_ready(cx)
     }
@@ -1174,5 +1239,58 @@ mod tests {
 
         // Pseudo-header checksum verification: computing checksum over valid packet yields 0!
         assert_eq!(icmpv6_checksum(&router.octets(), &src, &ptb[40..]), 0);
+    }
+
+    #[test]
+    fn se08_synthesize_icmp_rejects_multicast_broadcast_and_network_zero_addresses() {
+        let unicast_v4 = [10, 0, 0, 2];
+        let invalid_v4_sources: &[[u8; 4]] = &[
+            [224, 0, 0, 1],
+            [239, 255, 255, 250],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+            [0, 1, 2, 3],
+            [0, 0, 0, 0],
+        ];
+        for &bad_src in invalid_v4_sources {
+            let pkt = build_ipv4_udp_packet(bad_src, unicast_v4, 1400, true);
+            assert!(
+                synthesize_icmp_too_big(&pkt, 1172, None, None).is_none(),
+                "IPv4 orig_src {bad_src:?} must not synthesize ICMPv4 Frag Needed"
+            );
+        }
+
+        let invalid_v4_dsts: &[[u8; 4]] = &[
+            [224, 0, 0, 1],
+            [255, 255, 255, 255],
+            [0, 1, 2, 3],
+            [0, 0, 0, 0],
+        ];
+        for &bad_dst in invalid_v4_dsts {
+            let pkt = build_ipv4_udp_packet([10, 0, 0, 1], bad_dst, 1400, true);
+            assert!(
+                synthesize_icmp_too_big(&pkt, 1172, None, None).is_none(),
+                "IPv4 orig_dst {bad_dst:?} must not synthesize ICMPv4 Frag Needed"
+            );
+        }
+
+        let unicast_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).octets();
+        let mcast_v6 = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).octets();
+        let unspec_v6 = Ipv6Addr::UNSPECIFIED.octets();
+
+        for bad_src in [mcast_v6, unspec_v6] {
+            let pkt = build_ipv6_udp_packet(bad_src, unicast_v6, 1400);
+            assert!(
+                synthesize_icmp_too_big(&pkt, 1200, None, None).is_none(),
+                "IPv6 orig_src {bad_src:?} must not synthesize ICMPv6 PTB"
+            );
+        }
+        for bad_dst in [mcast_v6, unspec_v6] {
+            let pkt = build_ipv6_udp_packet(unicast_v6, bad_dst, 1400);
+            assert!(
+                synthesize_icmp_too_big(&pkt, 1200, None, None).is_none(),
+                "IPv6 orig_dst {bad_dst:?} must not synthesize ICMPv6 PTB"
+            );
+        }
     }
 }

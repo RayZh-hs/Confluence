@@ -481,6 +481,13 @@ impl PmtuStateMachine {
 
                     // Candidate failed after `max_probes` attempts: narrow upper bound.
                     let next_high = probe.candidate.saturating_sub(1);
+                    if self.confirmed > next_high {
+                        let fallback = low.min(next_high);
+                        self.set_confirmed(fallback);
+                        self.counters
+                            .blackholes_detected
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     if next_high <= low || (next_high - low) < self.config.step_granularity {
                         let next_dl = now.saturating_add(self.config.reprobe_interval);
                         self.phase = ProbePhase::SearchComplete {
@@ -719,22 +726,61 @@ impl PmtuStateMachine {
         now: MonotonicTime,
     ) {
         let strict_wire_bound = inner_bound.min(failed_wire_len.saturating_sub(1));
-        self.on_mtu_too_small(strict_wire_bound, now);
+        let is_minus_one_fallback =
+            failed_wire_len > 0 && inner_bound >= failed_wire_len.saturating_sub(1);
+        self.handle_mtu_too_small(strict_wire_bound, is_minus_one_fallback, true, now);
     }
 
-    fn on_mtu_too_small(&mut self, inner_bound: u16, now: MonotonicTime) {
+    fn on_data_mtu_too_small(
+        &mut self,
+        failed_wire_len: u16,
+        inner_bound: u16,
+        now: MonotonicTime,
+    ) {
+        let is_minus_one_fallback =
+            failed_wire_len > 0 && inner_bound == failed_wire_len.saturating_sub(1);
+        self.handle_mtu_too_small(inner_bound, is_minus_one_fallback, false, now);
+    }
+
+    fn handle_mtu_too_small(
+        &mut self,
+        inner_bound: u16,
+        is_minus_one_fallback: bool,
+        from_probe: bool,
+        now: MonotonicTime,
+    ) {
         let payload_bound = inner_bound.saturating_sub(PMTU_DATA_OVERHEAD).max(1);
-        if payload_bound < self.confirmed {
-            self.set_confirmed(payload_bound);
-        }
+        let prev_confirmed = self.confirmed;
+        let try_high_first = !is_minus_one_fallback;
+
         if !self.config.probe_enabled {
+            if payload_bound < self.confirmed {
+                self.set_confirmed(payload_bound);
+            }
             return;
         }
+
         match self.phase {
             ProbePhase::Searching { low, high, .. } => {
                 let next_high = high.min(payload_bound);
                 let next_low = low.min(next_high);
-                if next_high <= next_low {
+                if payload_bound < self.confirmed {
+                    let next_confirmed = if is_minus_one_fallback {
+                        next_low.min(self.baseline).min(payload_bound)
+                    } else {
+                        payload_bound
+                    };
+                    self.set_confirmed(next_confirmed);
+                    if from_probe && self.confirmed < prev_confirmed {
+                        self.counters
+                            .blackholes_detected
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if next_high <= next_low
+                    || (is_minus_one_fallback
+                        && (next_high - next_low) < self.config.step_granularity)
+                {
                     self.phase = ProbePhase::SearchComplete {
                         next_reprobe_at: now.saturating_add(self.config.reprobe_interval),
                     };
@@ -742,19 +788,72 @@ impl PmtuStateMachine {
                     self.phase = ProbePhase::Searching {
                         low: next_low,
                         high: next_high,
-                        try_high_first: true,
+                        try_high_first,
                         in_flight: None,
                     };
                 }
             }
-            ProbePhase::Verifying { .. }
-            | ProbePhase::SearchComplete { .. }
-            | ProbePhase::Error { .. }
-            | ProbePhase::Base => {
-                if payload_bound < self.ceiling {
-                    self.phase = ProbePhase::SearchComplete {
-                        next_reprobe_at: now.saturating_add(self.config.reprobe_interval),
+            ProbePhase::Verifying { .. } => {
+                if from_probe || is_minus_one_fallback || payload_bound < self.confirmed {
+                    let fallback = self.baseline.min(payload_bound);
+                    let next_confirmed = if from_probe || is_minus_one_fallback {
+                        fallback
+                    } else {
+                        self.confirmed.min(payload_bound)
                     };
+                    self.set_confirmed(next_confirmed);
+                    if from_probe || self.confirmed < prev_confirmed {
+                        self.counters
+                            .blackholes_detected
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if payload_bound > fallback
+                        && usize::from(payload_bound).saturating_add(1) >= PMTU_CTRL_LEN
+                        && (!is_minus_one_fallback
+                            || (payload_bound - fallback) >= self.config.step_granularity)
+                    {
+                        self.phase = ProbePhase::Searching {
+                            low: fallback,
+                            high: payload_bound,
+                            try_high_first,
+                            in_flight: None,
+                        };
+                    } else {
+                        self.phase = ProbePhase::Error {
+                            next_reprobe_at: now.saturating_add(self.config.reprobe_interval),
+                        };
+                    }
+                }
+            }
+            ProbePhase::SearchComplete { .. } | ProbePhase::Error { .. } | ProbePhase::Base => {
+                if payload_bound < self.confirmed {
+                    let fallback = self.baseline.min(payload_bound);
+                    if is_minus_one_fallback {
+                        self.set_confirmed(fallback);
+                        if self.confirmed < prev_confirmed {
+                            self.counters
+                                .blackholes_detected
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        self.set_confirmed(payload_bound);
+                    }
+                    if payload_bound > fallback
+                        && usize::from(payload_bound).saturating_add(1) >= PMTU_CTRL_LEN
+                        && (!is_minus_one_fallback
+                            || (payload_bound - fallback) >= self.config.step_granularity)
+                    {
+                        self.phase = ProbePhase::Searching {
+                            low: fallback,
+                            high: payload_bound,
+                            try_high_first,
+                            in_flight: None,
+                        };
+                    } else {
+                        self.phase = ProbePhase::Error {
+                            next_reprobe_at: now.saturating_add(self.config.reprobe_interval),
+                        };
+                    }
                 }
             }
         }
@@ -765,7 +864,7 @@ impl PmtuStateMachine {
         self.ceiling = new_ceiling;
         self.baseline = self.config.baseline_mtu.min(new_ceiling).max(1);
         if new_ceiling < self.confirmed {
-            self.on_mtu_too_small(new_inner_mtu, now);
+            self.handle_mtu_too_small(new_inner_mtu, false, false, now);
         }
     }
 }
@@ -935,12 +1034,17 @@ impl<D: DatagramLink> DatagramLink for PmtuLink<D> {
         match shared.inner.try_send(packet) {
             Ok(()) => Ok(()),
             Err(TrySendError { error, mut packet }) => {
+                let failed_wire_len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
                 // Exact rollback: strip 1 B `0x01` prefix restoring payload, headroom, and tailroom.
                 let _ = packet.strip_header(usize::from(PMTU_DATA_OVERHEAD));
                 let mapped_error = match error {
                     CoreError::MtuTooSmall(inner_bound) => {
                         let now = shared.clock.now();
-                        lock_unpoisoned(&shared.sm).on_mtu_too_small(inner_bound, now);
+                        lock_unpoisoned(&shared.sm).on_data_mtu_too_small(
+                            failed_wire_len,
+                            inner_bound,
+                            now,
+                        );
                         shared.wakeup.notify();
                         CoreError::MtuTooSmall(inner_bound.saturating_sub(PMTU_DATA_OVERHEAD))
                     }
@@ -1016,6 +1120,7 @@ async fn run_pmtu_driver<D: DatagramLink>(shared: Arc<PmtuShared<D>>) {
 
     let mut probe_waiting_send_ready = false;
     let mut wake_sub = shared.wakeup.subscribe();
+    let mut shutdown_waiter = shared.shutdown.subscribe();
     let mut active_timer: Option<(MonotonicTime, BoxFuture<'_, ()>)> = None;
     let mut consecutive_ready: usize = 0;
 
@@ -1157,7 +1262,7 @@ async fn run_pmtu_driver<D: DatagramLink>(shared: Arc<PmtuShared<D>>) {
         let event = {
             let mut mtu_fut = core::pin::pin!(wait_inner_mtu_change(&mut inner_mtu_watch));
             poll_fn(|cx| {
-                if shared.shutdown.poll_triggered(cx).is_ready() {
+                if shutdown_waiter.poll_triggered(cx).is_ready() {
                     return Poll::Ready(DriverEvent::Shutdown);
                 }
                 if let Poll::Ready(res) = shared.inner.poll_recv(cx) {

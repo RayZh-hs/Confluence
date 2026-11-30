@@ -37,7 +37,7 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -64,8 +64,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::TransportError;
 use crate::sync::{
-    BoundedQueue, NotifyFlag, PermitPool, QueuePushError, SharedPadPolicyOverride, WakeSignal,
-    lock_unpoisoned, sleep_or_shutdown,
+    BoundedQueue, NotifyFlag, PermitPool, QueuePushError, SharedPadPolicyOverride, lock_unpoisoned,
+    sleep_or_shutdown,
 };
 
 /// Extension name used when multiplexing `NoiseLink` over a `0xFF` extension demuxer.
@@ -124,8 +124,14 @@ const HS_RESP_WIRE_LEN: usize = 1 + 32 + (HS_PAYLOAD_LEN + TAG_LEN); // 69 B
 const DG_HEADER_LEN: usize = 1 + 4 + 8; // 13 B: [op:1B | sid:4B | seq:8B]
 const REKEY_KIND_KEEPALIVE: u8 = 0;
 const REKEY_KIND_ROTATE: u8 = 1;
+const REKEY_KIND_ACK: u8 = 2;
+const REKEY_KIND_RESYNC: u8 = 3;
 const REKEY_SALT_LEN: usize = 32;
 const REKEY_ROTATE_BODY_LEN: usize = 1 + 4 + REKEY_SALT_LEN; // 37 B
+const REKEY_ACK_BODY_LEN: usize = 1 + 4; // 5 B: [kind:1B | sid:4B]
+const MAX_PENDING_REKEYS: usize = 4;
+const MAX_IMMEDIATE_REKEY_RETRIES: u32 = 2;
+const HS_REPLAY_CACHE_CAP: usize = 4096;
 
 const REPLAY_WINDOW_WIDTH: u64 = 64;
 const MAX_RX_WORK_PER_POLL: usize = 32;
@@ -741,13 +747,71 @@ impl ReplayWindow {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded Anti-Replay Cache for `Noise_IK` Message 1 (`0x01`)
+// ---------------------------------------------------------------------------
+
+struct HsInitReplayCache {
+    seen: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+    cap: usize,
+}
+
+impl HsInitReplayCache {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            seen: HashSet::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256)),
+            cap,
+        }
+    }
+
+    fn contains(&self, hash: &[u8; 32]) -> bool {
+        self.seen.contains(hash)
+    }
+
+    fn insert_if_absent(&mut self, hash: [u8; 32]) -> bool {
+        if self.seen.contains(&hash) {
+            return false;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        self.order.push_back(hash);
+        self.seen.insert(hash);
+        true
+    }
+}
+
+struct ResponderRehandshaker {
+    local_key: LinkKeypair,
+    mac1_key: Zeroizing<[u8; 32]>,
+    policy: PeerKeyPolicy,
+    replay_cache: Arc<Mutex<HsInitReplayCache>>,
+}
+
+// ---------------------------------------------------------------------------
 // Datagram Plane (`0x01..=0x04`)
 // ---------------------------------------------------------------------------
+
+struct PendingRekey {
+    old_sid: u32,
+    old_key: Zeroizing<[u8; 32]>,
+    old_seq: u64,
+    next_sid: u32,
+    salt: Zeroizing<[u8; REKEY_SALT_LEN]>,
+    started_at: MonotonicTime,
+    last_sent_at: MonotonicTime,
+    retries_sent: u32,
+}
 
 struct TxEpoch {
     sid: u32,
     key: Zeroizing<[u8; 32]>,
     seq: u64,
+    pending_rekeys: VecDeque<PendingRekey>,
 }
 
 struct RxEpoch {
@@ -765,14 +829,17 @@ struct DatagramRxState {
     cur: RxEpoch,
     prev: Option<PrevRxEpoch>,
     cached_hs_init: Option<([u8; 32], PacketBuf)>,
+    last_resync_sent_at: Option<MonotonicTime>,
 }
 
 struct NoiseDatagramLinkInner<D: DatagramLink> {
     inner: D,
     peer_pk: PublicKey,
     clock: Arc<dyn Clock>,
+    retry_interval: Duration,
     rekey_grace_window: Duration,
     ext_pad: Option<ExtPadPolicy>,
+    responder: Option<ResponderRehandshaker>,
     tx: Mutex<TxEpoch>,
     rx: Mutex<DatagramRxState>,
     closed: AtomicBool,
@@ -807,22 +874,27 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         peer_pk: PublicKey,
         keys: LinkSessionKeys,
         clock: Arc<dyn Clock>,
+        retry_interval: Duration,
         rekey_grace_window: Duration,
         ext_pad: Option<ExtPadPolicy>,
         pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
         cached_hs_init: Option<([u8; 32], PacketBuf)>,
+        responder: Option<ResponderRehandshaker>,
     ) -> Self {
         Self {
             shared: Arc::new(NoiseDatagramLinkInner {
                 inner,
                 peer_pk,
                 clock,
+                retry_interval,
                 rekey_grace_window,
                 ext_pad,
+                responder,
                 tx: Mutex::new(TxEpoch {
                     sid: keys.sid,
                     key: Zeroizing::new(keys.tx),
                     seq: 0,
+                    pending_rekeys: VecDeque::new(),
                 }),
                 rx: Mutex::new(DatagramRxState {
                     cur: RxEpoch {
@@ -832,6 +904,7 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
                     },
                     prev: None,
                     cached_hs_init,
+                    last_resync_sent_at: None,
                 }),
                 closed: AtomicBool::new(false),
             }),
@@ -881,6 +954,7 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(CoreError::Closed);
         }
+        self.maybe_retransmit_pending_rekeys();
         let (sid, seq, key_snapshot) = {
             let mut tx = lock_unpoisoned(&self.shared.tx);
             let seq = take_seq(&mut tx.seq)?;
@@ -902,8 +976,75 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         try_send_wrapped_dg_control(&self.shared.inner, pkt, pad_len, inner_mtu)
     }
 
+    fn send_rekey_control(&self, kind: u8, sid_arg: u32) {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let (sid, seq, key_snapshot) = {
+            let mut tx = lock_unpoisoned(&self.shared.tx);
+            let Ok(seq) = take_seq(&mut tx.seq) else {
+                return;
+            };
+            (tx.sid, seq, tx.key.clone())
+        };
+        let mut body = [0u8; REKEY_ACK_BODY_LEN];
+        body[0] = kind;
+        body[1..5].copy_from_slice(&sid_arg.to_be_bytes());
+        if let Ok(pkt) = seal_control_frame(NOISE_LINK_REKEY, sid, seq, &key_snapshot, &body) {
+            let _ = self.shared.inner.try_send(pkt);
+        }
+    }
+
+    fn seal_pending_rotate(pr: &mut PendingRekey) -> Result<PacketBuf, CoreError> {
+        let seq = take_seq(&mut pr.old_seq)?;
+        let mut body = Zeroizing::new([0u8; REKEY_ROTATE_BODY_LEN]);
+        body[0] = REKEY_KIND_ROTATE;
+        body[1..5].copy_from_slice(&pr.next_sid.to_be_bytes());
+        body[5..37].copy_from_slice(&*pr.salt);
+        seal_control_frame(NOISE_LINK_REKEY, pr.old_sid, seq, &pr.old_key, &*body)
+    }
+
+    fn maybe_retransmit_pending_rekeys(&self) {
+        let now = self.shared.clock.now();
+        let grace = self.shared.rekey_grace_window;
+        let retry_iv = self.shared.retry_interval;
+        let to_send: Vec<PacketBuf> = {
+            let mut tx = lock_unpoisoned(&self.shared.tx);
+            if tx.pending_rekeys.is_empty() {
+                return;
+            }
+            while let Some(front) = tx.pending_rekeys.front() {
+                if now.saturating_duration_since(front.started_at) >= grace {
+                    tx.pending_rekeys.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let mut pkts = Vec::new();
+            for pr in &mut tx.pending_rekeys {
+                let due = pr.retries_sent < MAX_IMMEDIATE_REKEY_RETRIES
+                    || now.saturating_duration_since(pr.last_sent_at) >= retry_iv;
+                if due {
+                    if let Ok(pkt) = Self::seal_pending_rotate(pr) {
+                        pr.retries_sent = pr.retries_sent.saturating_add(1);
+                        pr.last_sent_at = now;
+                        pkts.push(pkt);
+                    }
+                }
+            }
+            pkts
+        };
+        for pkt in to_send {
+            let _ = self.shared.inner.try_send(pkt);
+        }
+    }
+
     /// Initiates a forward-secret `sid:4B` TX key rotation by transmitting an authenticated
     /// `0x04` (`NOISE_LINK_REKEY`) frame and advancing the outbound epoch on send success.
+    ///
+    /// Retains a bounded retransmission record until acknowledged by the peer's authenticated
+    /// `REKEY_ACK` (or until `rekey_grace_window` expires), so a dropped UDP rekey packet never
+    /// blackholes the link.
     ///
     /// Returns the newly installed outbound 32-bit `sid`. The remote receiver retains the
     /// previous `sid` inside its grace window so in-flight datagrams continue decrypting cleanly.
@@ -914,6 +1055,7 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
 
         let mut salt = Zeroizing::new([0u8; REKEY_SALT_LEN]);
         OsRng.fill_bytes(&mut *salt);
+        let now = self.shared.clock.now();
 
         // Compute `EXT_PAD` length BEFORE locking `self.shared.tx` so a custom `PadPolicy`
         // querying link state (e.g. `current_tx_sid()`) can never deadlock (zero-internal-locks
@@ -942,9 +1084,23 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         // intact while NEVER reusing the consumed `seq` nonce.
         try_send_wrapped_dg_control(&self.shared.inner, pkt, pad_len, inner_mtu)?;
 
+        let old_key = core::mem::replace(&mut tx.key, next_key);
+        let old_seq = tx.seq;
         tx.sid = next_sid;
-        tx.key = next_key;
         tx.seq = 0;
+        if tx.pending_rekeys.len() >= MAX_PENDING_REKEYS {
+            tx.pending_rekeys.pop_front();
+        }
+        tx.pending_rekeys.push_back(PendingRekey {
+            old_sid,
+            old_key,
+            old_seq,
+            next_sid,
+            salt,
+            started_at: now,
+            last_sent_at: now,
+            retries_sent: 0,
+        });
         Ok(next_sid)
     }
 
@@ -960,69 +1116,141 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         let aad = &wire[..DG_HEADER_LEN];
         let tag = Tag::from_slice(&wire[ct_end..]);
 
+        enum RekeyAction {
+            None,
+            SendAck(u32),
+            ClearPending(u32),
+            ResendFrom(u32),
+        }
+
         let now = self.shared.clock.now();
-        let mut rx = lock_unpoisoned(&self.shared.rx);
-        expire_prev_epoch(&mut rx, now, self.shared.rekey_grace_window);
+        let action = {
+            let mut rx = lock_unpoisoned(&self.shared.rx);
+            expire_prev_epoch(&mut rx, now, self.shared.rekey_grace_window);
 
-        let is_cur = if rx.cur.sid == sid {
-            true
-        } else if rx.prev.as_ref().is_some_and(|p| p.epoch.sid == sid) {
-            false
-        } else {
-            return;
-        };
-
-        let key_snapshot = if is_cur {
-            if !rx.cur.replay.check(seq) {
-                return;
-            }
-            rx.cur.key.clone()
-        } else {
-            let Some(prev) = rx.prev.as_ref() else {
+            let is_cur = if rx.cur.sid == sid {
+                true
+            } else if rx.prev.as_ref().is_some_and(|p| p.epoch.sid == sid) {
+                false
+            } else {
                 return;
             };
-            if !prev.epoch.replay.check(seq) {
+
+            let key_snapshot = if is_cur {
+                if !rx.cur.replay.check(seq) {
+                    return;
+                }
+                rx.cur.key.clone()
+            } else {
+                let Some(prev) = rx.prev.as_ref() else {
+                    return;
+                };
+                if !prev.epoch.replay.check(seq) {
+                    return;
+                }
+                prev.epoch.key.clone()
+            };
+
+            let mut pt = Zeroizing::new(wire[DG_HEADER_LEN..ct_end].to_vec());
+            let cipher = ChaCha20Poly1305::new((&*key_snapshot).into());
+            if cipher
+                .decrypt_in_place_detached(&nonce_from_seq(seq), aad, &mut pt, tag)
+                .is_err()
+            {
                 return;
             }
-            prev.epoch.key.clone()
+
+            if is_cur {
+                rx.cur.replay.commit(seq);
+            } else if let Some(prev) = rx.prev.as_mut() {
+                prev.epoch.replay.commit(seq);
+            }
+            rx.cached_hs_init = None;
+
+            if pt.len() == REKEY_ROTATE_BODY_LEN && pt[0] == REKEY_KIND_ROTATE {
+                let next_sid = u32::from_be_bytes([pt[1], pt[2], pt[3], pt[4]]);
+                if next_sid == 0 {
+                    RekeyAction::None
+                } else if !is_cur {
+                    // Strictly forbid retired `prev` epochs from overwriting `rx.cur`.
+                    // Only acknowledge idempotent retransmissions matching the already-installed `rx.cur.sid`.
+                    if next_sid == rx.cur.sid {
+                        RekeyAction::SendAck(rx.cur.sid)
+                    } else {
+                        RekeyAction::None
+                    }
+                } else if next_sid == rx.cur.sid {
+                    RekeyAction::SendAck(rx.cur.sid)
+                } else {
+                    let mut salt = Zeroizing::new([0u8; REKEY_SALT_LEN]);
+                    salt.copy_from_slice(&pt[5..37]);
+                    let next_key = Zeroizing::new(derive_rekey_key(&key_snapshot, next_sid, &salt));
+                    let old = core::mem::replace(
+                        &mut rx.cur,
+                        RxEpoch {
+                            sid: next_sid,
+                            key: next_key,
+                            replay: ReplayWindow::default(),
+                        },
+                    );
+                    rx.prev = Some(PrevRxEpoch {
+                        epoch: old,
+                        retired_at: now,
+                    });
+                    rx.last_resync_sent_at = None;
+                    RekeyAction::SendAck(next_sid)
+                }
+            } else if pt.len() == REKEY_ACK_BODY_LEN && pt[0] == REKEY_KIND_ACK {
+                let acked_sid = u32::from_be_bytes([pt[1], pt[2], pt[3], pt[4]]);
+                RekeyAction::ClearPending(acked_sid)
+            } else if pt.len() == REKEY_ACK_BODY_LEN && pt[0] == REKEY_KIND_RESYNC {
+                let peer_rx_sid = u32::from_be_bytes([pt[1], pt[2], pt[3], pt[4]]);
+                RekeyAction::ResendFrom(peer_rx_sid)
+            } else {
+                RekeyAction::None
+            }
         };
 
-        let mut pt = Zeroizing::new(wire[DG_HEADER_LEN..ct_end].to_vec());
-        let cipher = ChaCha20Poly1305::new((&*key_snapshot).into());
-        if cipher
-            .decrypt_in_place_detached(&nonce_from_seq(seq), aad, &mut pt, tag)
-            .is_err()
-        {
-            return;
-        }
-
-        if is_cur {
-            rx.cur.replay.commit(seq);
-        } else if let Some(prev) = rx.prev.as_mut() {
-            prev.epoch.replay.commit(seq);
-        }
-        rx.cached_hs_init = None;
-
-        if pt.len() == REKEY_ROTATE_BODY_LEN && pt[0] == REKEY_KIND_ROTATE {
-            let next_sid = u32::from_be_bytes([pt[1], pt[2], pt[3], pt[4]]);
-            if next_sid == 0 || next_sid == rx.cur.sid {
-                return;
+        // Execute any TX action strictly AFTER releasing `self.shared.rx` (preserving lock order).
+        match action {
+            RekeyAction::None => {}
+            RekeyAction::SendAck(acked_sid) => {
+                self.send_rekey_control(REKEY_KIND_ACK, acked_sid);
             }
-            let mut salt = Zeroizing::new([0u8; REKEY_SALT_LEN]);
-            salt.copy_from_slice(&pt[5..37]);
-            let next_key = Zeroizing::new(derive_rekey_key(&key_snapshot, next_sid, &salt));
-            let old = core::mem::replace(
-                &mut rx.cur,
-                RxEpoch {
-                    sid: next_sid,
-                    key: next_key,
-                    replay: ReplayWindow::default(),
-                },
-            );
-            rx.prev = Some(PrevRxEpoch {
-                epoch: old,
-                retired_at: now,
-            });
+            RekeyAction::ClearPending(acked_sid) => {
+                let mut tx = lock_unpoisoned(&self.shared.tx);
+                if let Some(pos) = tx
+                    .pending_rekeys
+                    .iter()
+                    .position(|pr| pr.next_sid == acked_sid)
+                {
+                    tx.pending_rekeys.drain(..=pos);
+                }
+            }
+            RekeyAction::ResendFrom(peer_rx_sid) => {
+                let pkts: Vec<PacketBuf> = {
+                    let mut tx = lock_unpoisoned(&self.shared.tx);
+                    if let Some(start) = tx
+                        .pending_rekeys
+                        .iter()
+                        .position(|pr| pr.old_sid == peer_rx_sid)
+                    {
+                        let mut out = Vec::new();
+                        for pr in tx.pending_rekeys.iter_mut().skip(start) {
+                            if let Ok(pkt) = Self::seal_pending_rotate(pr) {
+                                pr.last_sent_at = now;
+                                out.push(pkt);
+                            }
+                        }
+                        out
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for pkt in pkts {
+                    let _ = self.shared.inner.try_send(pkt);
+                }
+            }
         }
     }
 }
@@ -1143,6 +1371,10 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
         if packet.headroom() < DG_HEADER_LEN || packet.tailroom() < TAG_LEN {
             return Err(TrySendError::new(CoreError::InvalidParameter, packet));
         }
+
+        // Retransmit any unacknowledged `0x04` rekey rotation before sealing new data so a
+        // dropped rekey datagram recovers seamlessly without blackholing the link.
+        self.maybe_retransmit_pending_rekeys();
 
         // Monotonically consume `seq` BEFORE encrypting so no ChaCha20 nonce is ever reused
         // even if `inner.try_send` fails and the caller retries.
@@ -1304,21 +1536,34 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                     ]);
 
                     let now = self.shared.clock.now();
-                    let matched = {
+                    let (matched, resync_sid) = {
                         let mut rx = lock_unpoisoned(&self.shared.rx);
                         expire_prev_epoch(&mut rx, now, self.shared.rekey_grace_window);
                         if rx.cur.sid == sid && rx.cur.replay.check(seq) {
-                            Some((true, rx.cur.key.clone()))
+                            (Some((true, rx.cur.key.clone())), None)
                         } else if let Some(prev) = rx.prev.as_ref() {
                             if prev.epoch.sid == sid && prev.epoch.replay.check(seq) {
-                                Some((false, prev.epoch.key.clone()))
+                                (Some((false, prev.epoch.key.clone())), None)
                             } else {
-                                None
+                                (None, None)
                             }
                         } else {
-                            None
+                            // Unknown `sid`: peer may have rotated TX keys while `0x04` was dropped.
+                            // Rate-limit authenticated `REKEY_KIND_RESYNC` prompt.
+                            let should_resync = rx.last_resync_sent_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= self.shared.retry_interval
+                            });
+                            if should_resync {
+                                rx.last_resync_sent_at = Some(now);
+                                (None, Some(rx.cur.sid))
+                            } else {
+                                (None, None)
+                            }
                         }
                     };
+                    if let Some(cur_rx_sid) = resync_sid {
+                        self.send_rekey_control(REKEY_KIND_RESYNC, cur_rx_sid);
+                    }
                     let Some((is_cur, key_snapshot)) = matched else {
                         continue;
                     };
@@ -1378,7 +1623,9 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                 NOISE_LINK_REKEY => {
                     self.handle_rekey_rx(payload);
                 }
-                // Resend cached `0x02` response if the initiator missed our initial reply.
+                // Resend cached `0x02` response if the initiator missed our initial reply, OR
+                // re-key an existing responder link in-place when the same authenticated peer
+                // reconnects over the still-live underlying peer link (ST-09).
                 NOISE_LINK_HS_INIT if payload.len() == HS_INIT_WIRE_LEN => {
                     let hash = *blake3::hash(payload).as_bytes();
                     let resend = {
@@ -1393,6 +1640,61 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                     };
                     if let Some(resp_pkt) = resend {
                         let _ = self.shared.inner.try_send(resp_pkt);
+                        continue;
+                    }
+
+                    if let Some(ref resp_ctx) = self.shared.responder {
+                        if !verify_hs_init_mac1(&resp_ctx.mac1_key, payload) {
+                            continue;
+                        }
+                        if lock_unpoisoned(&resp_ctx.replay_cache).contains(&hash) {
+                            continue;
+                        }
+                        if let Ok((peer_pk, keys, resp_wire)) =
+                            respond_handshake(&resp_ctx.local_key, &resp_ctx.policy, payload)
+                        {
+                            // Strictly require the reconnecting peer to authenticate with the
+                            // exact same static key as the existing link.
+                            if !bool::from(peer_pk.as_bytes().ct_eq(self.shared.peer_pk.as_bytes()))
+                            {
+                                continue;
+                            }
+                            if !lock_unpoisoned(&resp_ctx.replay_cache).insert_if_absent(hash) {
+                                continue;
+                            }
+                            let now = self.shared.clock.now();
+                            let resp_pkt = maybe_wrap_dg_control(
+                                PacketBuf::from_payload(&resp_wire),
+                                self.shared.ext_pad.as_ref(),
+                                PadFrameKind::Setup,
+                                self.shared.inner.caps().mtu(),
+                            );
+                            {
+                                // Canonical lock order: `tx` before `rx`.
+                                let mut tx = lock_unpoisoned(&self.shared.tx);
+                                let mut rx = lock_unpoisoned(&self.shared.rx);
+                                tx.sid = keys.sid;
+                                tx.key = Zeroizing::new(keys.tx);
+                                tx.seq = 0;
+                                tx.pending_rekeys.clear();
+
+                                let old_cur = core::mem::replace(
+                                    &mut rx.cur,
+                                    RxEpoch {
+                                        sid: keys.sid,
+                                        key: Zeroizing::new(keys.rx),
+                                        replay: ReplayWindow::default(),
+                                    },
+                                );
+                                rx.prev = Some(PrevRxEpoch {
+                                    epoch: old_cur,
+                                    retired_at: now,
+                                });
+                                rx.cached_hs_init = Some((hash, resp_pkt.clone()));
+                                rx.last_resync_sent_at = None;
+                            }
+                            let _ = self.shared.inner.try_send(resp_pkt);
+                        }
                     }
                 }
                 _ => {}
@@ -1435,14 +1737,14 @@ impl<D: DatagramLink> fmt::Debug for NoiseDatagramLink<D> {
 // ---------------------------------------------------------------------------
 
 enum CachedDgSlot<D: DatagramLink> {
-    Handshaking(Arc<WakeSignal>),
+    Handshaking(Arc<NotifyFlag>),
     Established(Weak<NoiseDatagramLinkInner<D>>),
 }
 
 struct ConnectingDgGuard<D: DatagramLink> {
     cache: Arc<Mutex<HashMap<LinkId, CachedDgSlot<D>>>>,
     link_id: LinkId,
-    signal: Arc<WakeSignal>,
+    signal: Arc<NotifyFlag>,
     committed: bool,
 }
 
@@ -1456,7 +1758,7 @@ impl<D: DatagramLink> Drop for ConnectingDgGuard<D> {
                 }
             }
             drop(cache);
-            self.signal.notify();
+            self.signal.trigger();
         }
     }
 }
@@ -1670,11 +1972,11 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
             };
 
             if let Some(sig) = wait_sig {
-                sig.subscribe().wait_changed().await;
+                sig.wait().await;
                 continue;
             }
 
-            let signal = Arc::new(WakeSignal::new());
+            let signal = Arc::new(NotifyFlag::new());
             let mut guard = {
                 let mut cache = lock_unpoisoned(&self.cache);
                 if cache.contains_key(&link_id) {
@@ -1715,9 +2017,11 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                 self.responder_pk,
                 keys,
                 Arc::clone(&self.runtime.clock),
+                self.config.retry_interval,
                 self.config.rekey_grace_window,
                 self.ext_pad.clone(),
                 self.pad_policy_override.clone(),
+                None,
                 None,
             );
 
@@ -1729,7 +2033,7 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                 );
             }
             guard.committed = true;
-            signal.notify();
+            signal.trigger();
             return Ok(link);
         }
     }
@@ -1755,6 +2059,7 @@ struct DgListenerShared<L: DatagramListener> {
     ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<NoiseDatagramLink<L::Link>>>,
     permits: Arc<PermitPool>,
+    replay_cache: Arc<Mutex<HsInitReplayCache>>,
     shutdown: Arc<NotifyFlag>,
     started: AtomicBool,
 }
@@ -1801,6 +2106,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 permits: PermitPool::new(config.max_pending_handshakes),
+                replay_cache: Arc::new(Mutex::new(HsInitReplayCache::new(HS_REPLAY_CACHE_CAP))),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
@@ -1855,10 +2161,13 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
         let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let permits = Arc::clone(&self.shared.permits);
+        let replay_cache = Arc::clone(&self.shared.replay_cache);
         let shutdown = Arc::clone(&self.shared.shutdown);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
+            let mac1_key = Zeroizing::new(derive_mac1_key(&local_key.public_key()));
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -1870,7 +2179,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept_link());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -1906,9 +2215,11 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 };
 
                 let local_key_t = local_key.clone();
+                let mac1_key_t = mac1_key.clone();
                 let policy_t = policy.clone();
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
+                let replay_cache_t = Arc::clone(&replay_cache);
                 let shutdown_t = Arc::clone(&shutdown);
                 let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
                 let ext_pad_t = lock_unpoisoned(&ext_pad).clone();
@@ -1925,10 +2236,22 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                                     continue;
                                 };
                                 if wire.len() == HS_INIT_WIRE_LEN && wire[0] == NOISE_LINK_HS_INIT {
+                                    if !verify_hs_init_mac1(&mac1_key_t, wire) {
+                                        continue;
+                                    }
+                                    let init_hash = *blake3::hash(wire).as_bytes();
+                                    // Reject replayed Message 1 strictly BEFORE executing X25519 DH!
+                                    if lock_unpoisoned(&replay_cache_t).contains(&init_hash) {
+                                        continue;
+                                    }
                                     if let Ok((peer_pk, keys, resp_wire)) =
                                         respond_handshake(&local_key_t, &policy_t, wire)
                                     {
-                                        let init_hash = *blake3::hash(wire).as_bytes();
+                                        if !lock_unpoisoned(&replay_cache_t)
+                                            .insert_if_absent(init_hash)
+                                        {
+                                            continue;
+                                        }
                                         let resp_pkt = maybe_wrap_dg_control(
                                             PacketBuf::from_payload(&resp_wire),
                                             ext_pad_t.as_ref(),
@@ -1947,15 +2270,23 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
 
                     if let Ok(Ok((peer_pk, keys, init_hash, resp_pkt))) = hs_res {
                         if !shutdown_t.is_triggered() {
+                            let responder = ResponderRehandshaker {
+                                local_key: local_key_t,
+                                mac1_key: mac1_key_t,
+                                policy: policy_t,
+                                replay_cache: replay_cache_t,
+                            };
                             let noise_link = NoiseDatagramLink::from_keys(
                                 link,
                                 peer_pk,
                                 keys,
                                 clock_t,
+                                config.retry_interval,
                                 config.rekey_grace_window,
                                 ext_pad_t,
                                 policy_override_t,
                                 Some((init_hash, resp_pkt)),
+                                Some(responder),
                             );
                             if let Err(QueuePushError::Full(_) | QueuePushError::Closed(_)) =
                                 ready_t.try_push(noise_link)
@@ -2064,7 +2395,9 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                     match Pin::new(&mut this.inner).poll_read(cx, &mut b) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
-                            this.failed = Some(err.clone());
+                            if !err.is_retryable() {
+                                this.failed = Some(err.clone());
+                            }
                             return Poll::Ready(Err(err));
                         }
                         Poll::Ready(Ok(0)) => {
@@ -2088,7 +2421,9 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                         match Pin::new(&mut this.inner).poll_read(cx, &mut buf[*pos..]) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(err)) => {
-                                this.failed = Some(err.clone());
+                                if !err.is_retryable() {
+                                    this.failed = Some(err.clone());
+                                }
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Ready(Ok(0)) => {
@@ -2116,7 +2451,9 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                         match Pin::new(&mut this.inner).poll_read(cx, &mut sink[..take]) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(err)) => {
-                                this.failed = Some(err.clone());
+                                if !err.is_retryable() {
+                                    this.failed = Some(err.clone());
+                                }
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Ready(Ok(0)) => {
@@ -2133,7 +2470,9 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                     match Pin::new(&mut this.inner).poll_read(cx, &mut b) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => {
-                            this.failed = Some(err.clone());
+                            if !err.is_retryable() {
+                                this.failed = Some(err.clone());
+                            }
                             return Poll::Ready(Err(err));
                         }
                         Poll::Ready(Ok(0)) => {
@@ -2166,7 +2505,9 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                         {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(err)) => {
-                                this.failed = Some(err.clone());
+                                if !err.is_retryable() {
+                                    this.failed = Some(err.clone());
+                                }
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Ready(Ok(0)) => {
@@ -2258,7 +2599,9 @@ impl<W: StreamWrite> NoiseStreamWrite<W> {
             match Pin::new(&mut self.inner).poll_write(cx, &self.out_buf[self.out_pos..]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => {
-                    self.failed = Some(err.clone());
+                    if !err.is_retryable() {
+                        self.failed = Some(err.clone());
+                    }
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(0)) => {
@@ -2396,7 +2739,9 @@ impl<W: StreamWrite> StreamWrite for NoiseStreamWrite<W> {
         match Pin::new(&mut this.inner).poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(err)) => {
-                this.failed = Some(err.clone());
+                if !err.is_retryable() {
+                    this.failed = Some(err.clone());
+                }
                 return Poll::Ready(Err(err));
             }
             Poll::Ready(Ok(())) => {}
@@ -2633,6 +2978,7 @@ struct StreamListenerShared<L: StreamListener> {
     ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<NoiseStream<L::Stream>>>,
     permits: Arc<PermitPool>,
+    replay_cache: Arc<Mutex<HsInitReplayCache>>,
     shutdown: Arc<NotifyFlag>,
     started: AtomicBool,
 }
@@ -2679,6 +3025,7 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 permits: PermitPool::new(config.max_pending_handshakes),
+                replay_cache: Arc::new(Mutex::new(HsInitReplayCache::new(HS_REPLAY_CACHE_CAP))),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
@@ -2726,10 +3073,13 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
         let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let permits = Arc::clone(&self.shared.permits);
+        let replay_cache = Arc::clone(&self.shared.replay_cache);
         let shutdown = Arc::clone(&self.shared.shutdown);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
+            let mac1_key = Zeroizing::new(derive_mac1_key(&local_key.public_key()));
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -2741,7 +3091,7 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -2777,9 +3127,11 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 };
 
                 let local_key_t = local_key.clone();
+                let mac1_key_t = mac1_key.clone();
                 let policy_t = policy.clone();
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
+                let replay_cache_t = Arc::clone(&replay_cache);
                 let shutdown_t = Arc::clone(&shutdown);
                 let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
                 let ext_pad_t = lock_unpoisoned(&ext_pad).clone();
@@ -2801,8 +3153,19 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                         with_clock_timeout(clock_t.as_ref(), config.handshake_timeout, async {
                             let mut init_wire = [0u8; HS_INIT_WIRE_LEN];
                             rd.read_exact(&mut init_wire).await?;
+                            if !verify_hs_init_mac1(&mac1_key_t, &init_wire) {
+                                return Err(CoreError::BadMac);
+                            }
+                            let init_hash = *blake3::hash(&init_wire).as_bytes();
+                            // Reject replayed Message 1 strictly BEFORE executing X25519 DH!
+                            if lock_unpoisoned(&replay_cache_t).contains(&init_hash) {
+                                return Err(CoreError::Authentication);
+                            }
                             let (peer_pk, keys, resp_wire) =
                                 respond_handshake(&local_key_t, &policy_t, &init_wire)?;
+                            if !lock_unpoisoned(&replay_cache_t).insert_if_absent(init_hash) {
+                                return Err(CoreError::Authentication);
+                            }
                             let hs_pad_len = ext_pad_t.as_ref().and_then(|ext| {
                                 ext.next_stream_pad_len(PadFrameKind::Setup, HS_RESP_WIRE_LEN)
                             });
@@ -2903,6 +3266,92 @@ mod tests {
         assert_eq!(
             LinkKeypair::from_secret_hex(&"zz".repeat(32)).unwrap_err(),
             TransportError::InvalidHexKey
+        );
+    }
+
+    /// Regression test for `ST-10` (part b): a `REKEY_KIND_ROTATE` frame authenticated under a
+    /// retired `prev` epoch MUST NEVER overwrite `rx.cur` with a different `next_sid`.
+    #[test]
+    fn st10_retired_prev_epoch_cannot_overwrite_rx_cur() {
+        use confluence_core::testing::{TestRuntime, memory_datagram_channel};
+
+        let tr = TestRuntime::new();
+        let (mem_c, mem_l, _mtu) = memory_datagram_channel(1400);
+        let c_raw = tr
+            .spawner
+            .try_block_on(mem_c.open_link(b"rekey-sec"))
+            .unwrap()
+            .unwrap();
+        let s_raw = tr
+            .spawner
+            .try_block_on(mem_l.accept_link())
+            .unwrap()
+            .unwrap();
+
+        let init_sid = 0x1111_2222u32;
+        let tx_key = [0xAAu8; 32];
+        let rx_key = [0xBBu8; 32];
+        let server_pk = LinkKeypair::generate().public_key();
+        let client_pk = LinkKeypair::generate().public_key();
+
+        let _c_link = NoiseDatagramLink::from_keys(
+            c_raw,
+            server_pk,
+            LinkSessionKeys {
+                tx: tx_key,
+                rx: rx_key,
+                sid: init_sid,
+            },
+            Arc::clone(&tr.runtime.clock),
+            Duration::from_millis(250),
+            Duration::from_secs(15),
+            None,
+            None,
+            None,
+            None,
+        );
+        let s_link = NoiseDatagramLink::from_keys(
+            s_raw,
+            client_pk,
+            LinkSessionKeys {
+                tx: rx_key,
+                rx: tx_key,
+                sid: init_sid,
+            },
+            Arc::clone(&tr.runtime.clock),
+            Duration::from_millis(250),
+            Duration::from_secs(15),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        // Rotate once legitimately from `init_sid` -> `sid_1`.
+        let sid_1 = 0x3333_4444u32;
+        let salt_1 = [0x11u8; REKEY_SALT_LEN];
+        let mut body1 = [0u8; REKEY_ROTATE_BODY_LEN];
+        body1[0] = REKEY_KIND_ROTATE;
+        body1[1..5].copy_from_slice(&sid_1.to_be_bytes());
+        body1[5..37].copy_from_slice(&salt_1);
+        let frame1 = seal_control_frame(NOISE_LINK_REKEY, init_sid, 0, &tx_key, &body1).unwrap();
+        s_link.handle_rekey_rx(frame1.payload());
+        assert_eq!(s_link.current_rx_sid(), sid_1);
+
+        // Now send a SECOND `REKEY_KIND_ROTATE` sealed under the retired `prev` epoch (`init_sid`)
+        // attempting to overwrite `rx.cur` with `sid_2` -> MUST be ignored!
+        let sid_2 = 0x5555_6666u32;
+        let salt_2 = [0x22u8; REKEY_SALT_LEN];
+        let mut body2 = [0u8; REKEY_ROTATE_BODY_LEN];
+        body2[0] = REKEY_KIND_ROTATE;
+        body2[1..5].copy_from_slice(&sid_2.to_be_bytes());
+        body2[5..37].copy_from_slice(&salt_2);
+        let frame2 = seal_control_frame(NOISE_LINK_REKEY, init_sid, 1, &tx_key, &body2).unwrap();
+        s_link.handle_rekey_rx(frame2.payload());
+        assert_eq!(
+            s_link.current_rx_sid(),
+            sid_1,
+            "retired prev epoch MUST NOT overwrite rx.cur with a different sid"
         );
     }
 }

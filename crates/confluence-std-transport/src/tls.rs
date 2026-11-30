@@ -203,11 +203,25 @@ impl<R: StreamRead, W: StreamWrite> TlsState<R, W> {
         }
     }
 
-    fn pull_tls_outbound(&mut self) {
-        if self.out_pos == self.out_buf.len() {
+    fn compact_out_buf(&mut self) {
+        if self.out_pos == 0 {
+            return;
+        }
+        if self.out_pos >= self.out_buf.len() {
             self.out_buf.clear();
             self.out_pos = 0;
+        } else if self.out_pos >= MAX_TLS_OUT_BUF
+            || self.out_pos.saturating_mul(2) >= self.out_buf.len()
+        {
+            let rem = self.out_buf.len() - self.out_pos;
+            self.out_buf.copy_within(self.out_pos.., 0);
+            self.out_buf.truncate(rem);
+            self.out_pos = 0;
         }
+    }
+
+    fn pull_tls_outbound(&mut self) {
+        self.compact_out_buf();
         while self.conn.wants_write() {
             match self.conn.write_tls(&mut self.out_buf) {
                 Ok(0) => break,
@@ -239,6 +253,7 @@ impl<R: StreamRead, W: StreamWrite> TlsState<R, W> {
             match Pin::new(&mut self.write_half).poll_write(&mut wcx, &self.out_buf[self.out_pos..])
             {
                 Poll::Pending => {
+                    self.compact_out_buf();
                     let wake_sibling = if made_progress {
                         self.write_wakers.take(1 - slot)
                     } else {
@@ -247,6 +262,7 @@ impl<R: StreamRead, W: StreamWrite> TlsState<R, W> {
                     return (Poll::Pending, wake_sibling);
                 }
                 Poll::Ready(Ok(0)) => {
+                    self.compact_out_buf();
                     self.fatal_error = Some(CoreError::UnexpectedEof);
                     let wake_sibling = self.write_wakers.take(1 - slot);
                     return (Poll::Ready(Err(CoreError::UnexpectedEof)), wake_sibling);
@@ -256,17 +272,22 @@ impl<R: StreamRead, W: StreamWrite> TlsState<R, W> {
                     made_progress = true;
                 }
                 Poll::Ready(Err(err)) => {
-                    self.fatal_error = Some(err.clone());
-                    let wake_sibling = self.write_wakers.take(1 - slot);
+                    self.compact_out_buf();
+                    let retryable = err.is_retryable();
+                    if !retryable {
+                        self.fatal_error = Some(err.clone());
+                    }
+                    let wake_sibling = if !retryable || made_progress {
+                        self.write_wakers.take(1 - slot)
+                    } else {
+                        None
+                    };
                     return (Poll::Ready(Err(err)), wake_sibling);
                 }
             }
         }
 
-        if self.out_pos == self.out_buf.len() {
-            self.out_buf.clear();
-            self.out_pos = 0;
-        }
+        self.compact_out_buf();
         let wake_sibling = if made_progress {
             self.write_wakers.take(1 - slot)
         } else {
@@ -294,9 +315,11 @@ impl<R: StreamRead, W: StreamWrite> TlsState<R, W> {
             Poll::Pending => (Poll::Pending, wake),
             Poll::Ready(Ok(())) => (Poll::Ready(Ok(())), wake),
             Poll::Ready(Err(err)) => {
-                self.fatal_error = Some(err.clone());
-                if wake.is_none() {
-                    wake = self.write_wakers.take(1 - slot);
+                if !err.is_retryable() {
+                    self.fatal_error = Some(err.clone());
+                    if wake.is_none() {
+                        wake = self.write_wakers.take(1 - slot);
+                    }
                 }
                 (Poll::Ready(Err(err)), wake)
             }
@@ -410,9 +433,11 @@ impl<R: StreamRead, W: StreamWrite> StreamRead for TlsStreamRead<R, W> {
                 match Pin::new(&mut st.read_half).poll_read(cx, &mut tmp) {
                     Poll::Pending => break (Poll::Pending, wake_writer),
                     Poll::Ready(Err(err)) => {
-                        st.fatal_error = Some(err.clone());
-                        if wake_writer.is_none() {
-                            wake_writer = st.write_wakers.take(SLOT_WRITE);
+                        if !err.is_retryable() {
+                            st.fatal_error = Some(err.clone());
+                            if wake_writer.is_none() {
+                                wake_writer = st.write_wakers.take(SLOT_WRITE);
+                            }
                         }
                         break (Poll::Ready(Err(err)), wake_writer);
                     }
@@ -458,6 +483,13 @@ impl<R: StreamRead, W: StreamWrite> fmt::Debug for TlsStreamRead<R, W> {
 /// Write half of a sans-IO TLS 1.3 [`TlsStream`].
 pub struct TlsStreamWrite<R: StreamRead, W: StreamWrite> {
     shared: Arc<TlsShared<R, W>>,
+}
+
+#[cfg(test)]
+impl<R: StreamRead, W: StreamWrite> TlsStreamWrite<R, W> {
+    pub(crate) fn debug_out_buf_capacity(&self) -> usize {
+        lock_unpoisoned(&self.shared.state).out_buf.capacity()
+    }
 }
 
 impl<R: StreamRead, W: StreamWrite> StreamWrite for TlsStreamWrite<R, W> {
@@ -573,9 +605,11 @@ impl<R: StreamRead, W: StreamWrite> StreamWrite for TlsStreamWrite<R, W> {
                                 (Poll::Ready(Ok(())), wake)
                             }
                             Poll::Ready(Err(err)) => {
-                                st.fatal_error = Some(err.clone());
-                                if wake.is_none() {
-                                    wake = st.write_wakers.take(SLOT_READ);
+                                if !err.is_retryable() {
+                                    st.fatal_error = Some(err.clone());
+                                    if wake.is_none() {
+                                        wake = st.write_wakers.take(SLOT_READ);
+                                    }
                                 }
                                 (Poll::Ready(Err(err)), wake)
                             }
@@ -953,6 +987,7 @@ impl<L: StreamListener> TlsStreamListener<L> {
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -964,7 +999,7 @@ impl<L: StreamListener> TlsStreamListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -1059,8 +1094,26 @@ impl<L: StreamListener> fmt::Debug for TlsStreamListener<L> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use confluence_core::channel::{StreamReadExt, StreamWriteExt};
+    use confluence_core::testing::TestRuntime;
+    use confluence_std_util::queue::{ByteRingPipe, PipeRead, PipeStream, PipeWrite};
+    use rustls_pki_types::PrivatePkcs8KeyDer;
+
+    fn make_tls_configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            cert.key_pair.serialize_der(),
+        ));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+        let c_cfg = tls13_client_config(roots).unwrap();
+        let s_cfg = tls13_server_config(vec![cert_der], key_der).unwrap();
+        (c_cfg, s_cfg)
+    }
 
     #[test]
     fn server_name_selector_parses_ip_hostname_and_rejects_invalid() {
@@ -1078,5 +1131,272 @@ mod tests {
             ServerName::DnsName(_)
         ));
         assert_eq!(sel.select(&[0xFF, 0xFE]), Err(CoreError::InvalidParameter));
+    }
+
+    /// Regression test for `ST-03`: streaming megabytes over a small bounded `ByteRingPipe`
+    /// where `out_pos` trails `out_buf.len()` must compact `out_buf` and keep `out_buf.capacity()`
+    /// bounded near `MAX_TLS_OUT_BUF` (never growing linearly with bytes transferred).
+    #[test]
+    fn st03_tls_out_buf_compacts_under_sustained_backpressure() {
+        let tr = TestRuntime::new();
+        let (c_cfg, s_cfg) = make_tls_configs();
+        let caps = ChannelCaps::fixed(32_768, true);
+        let (c_raw, s_raw) =
+            ByteRingPipe::with_config(20 * 1024, caps.clone(), caps, [1; 16], [2; 16]);
+
+        let c_slot = Arc::new(Mutex::new(None));
+        let s_slot = Arc::new(Mutex::new(None));
+        let c_slot2 = Arc::clone(&c_slot);
+        let s_slot2 = Arc::clone(&s_slot);
+        let rt1 = tr.runtime.clone();
+        let rt2 = tr.runtime.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let s = TlsStream::accept(s_raw, s_cfg, Duration::from_secs(5), &rt1)
+                .await
+                .unwrap();
+            *s_slot2.lock().unwrap() = Some(s);
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let c = TlsStream::connect(
+                c_raw,
+                c_cfg,
+                ServerName::try_from("localhost".to_owned()).unwrap(),
+                Duration::from_secs(5),
+                &rt2,
+            )
+            .await
+            .unwrap();
+            *c_slot2.lock().unwrap() = Some(c);
+        }));
+        tr.drive_until_idle();
+
+        let c_tls = c_slot.lock().unwrap().take().unwrap();
+        let s_tls = s_slot.lock().unwrap().take().unwrap();
+        let (_c_rd, mut c_wr) = c_tls.into_halves();
+        let (mut s_rd, _s_wr) = s_tls.into_halves();
+
+        let total_bytes: usize = 3 * 1024 * 1024; // 3 MiB over 20 KiB pipe
+        let max_cap = Arc::new(Mutex::new(0usize));
+        let max_cap_w = Arc::clone(&max_cap);
+        let done_rx = Arc::new(AtomicBool::new(false));
+        let done_rx2 = Arc::clone(&done_rx);
+
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let chunk = vec![0x5Au8; 12 * 1024];
+            let mut sent = 0usize;
+            while sent < total_bytes {
+                let take = (total_bytes - sent).min(chunk.len());
+                c_wr.write_all(&chunk[..take]).await.unwrap();
+                let cap = c_wr.debug_out_buf_capacity();
+                let mut mc = max_cap_w.lock().unwrap();
+                if cap > *mc {
+                    *mc = cap;
+                }
+                sent += take;
+            }
+            c_wr.shutdown().await.unwrap();
+        }));
+
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let mut got = 0usize;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s_rd.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                assert!(buf[..n].iter().all(|&b| b == 0x5A));
+                got += n;
+            }
+            assert_eq!(got, total_bytes);
+            done_rx2.store(true, Ordering::Release);
+        }));
+
+        tr.drive_until_idle();
+        assert!(done_rx.load(Ordering::Acquire), "3 MiB transfer must finish");
+        let observed_max_cap = *max_cap.lock().unwrap();
+        assert!(
+            observed_max_cap <= MAX_TLS_OUT_BUF * 4,
+            "TlsState::out_buf capacity grew unboundedly: {observed_max_cap} bytes (limit {})",
+            MAX_TLS_OUT_BUF * 4
+        );
+    }
+
+    struct FaultInjectRead {
+        inner: PipeRead,
+        fail_once: Arc<AtomicBool>,
+    }
+
+    impl StreamRead for FaultInjectRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            if self.fail_once.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(Err(CoreError::CarrierFailure {
+                    message: "transient read glitch".to_owned(),
+                    transient: true,
+                }));
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    struct FaultInjectWrite {
+        inner: PipeWrite,
+        fail_write_once: Arc<AtomicBool>,
+        fail_flush_once: Arc<AtomicBool>,
+    }
+
+    impl StreamWrite for FaultInjectWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            if self.fail_write_once.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(Err(CoreError::CarrierFailure {
+                    message: "transient write glitch".to_owned(),
+                    transient: true,
+                }));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            if self.fail_flush_once.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(Err(CoreError::CarrierFailure {
+                    message: "transient flush glitch".to_owned(),
+                    transient: true,
+                }));
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct FaultInjectStream {
+        caps: ChannelCaps,
+        source_tag: [u8; 16],
+        read: FaultInjectRead,
+        write: FaultInjectWrite,
+    }
+
+    impl IntoStreamHalves for FaultInjectStream {
+        type Read = FaultInjectRead;
+        type Write = FaultInjectWrite;
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            self.source_tag
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            (self.read, self.write)
+        }
+    }
+
+    /// Regression test for `ST-12` (TLS): one-shot retryable underlay errors
+    /// (`CarrierFailure { transient: true }`) on read/write/flush MUST NOT permanently poison
+    /// `TlsStream`.
+    #[test]
+    fn st12_tls_stream_does_not_poison_on_retryable_errors() {
+        let tr = TestRuntime::new();
+        let (c_cfg, s_cfg) = make_tls_configs();
+        let caps = ChannelCaps::fixed(32_768, true);
+        let (c_raw, s_raw): (PipeStream, PipeStream) =
+            ByteRingPipe::with_config(64 * 1024, caps.clone(), caps.clone(), [1; 16], [2; 16]);
+        let (c_rd_raw, c_wr_raw) = c_raw.into_halves();
+        let fail_read = Arc::new(AtomicBool::new(false));
+        let fail_write = Arc::new(AtomicBool::new(false));
+        let fail_flush = Arc::new(AtomicBool::new(false));
+
+        let c_fault = FaultInjectStream {
+            caps,
+            source_tag: [1; 16],
+            read: FaultInjectRead {
+                inner: c_rd_raw,
+                fail_once: Arc::clone(&fail_read),
+            },
+            write: FaultInjectWrite {
+                inner: c_wr_raw,
+                fail_write_once: Arc::clone(&fail_write),
+                fail_flush_once: Arc::clone(&fail_flush),
+            },
+        };
+
+        let c_slot = Arc::new(Mutex::new(None));
+        let s_slot = Arc::new(Mutex::new(None));
+        let c_slot2 = Arc::clone(&c_slot);
+        let s_slot2 = Arc::clone(&s_slot);
+        let rt1 = tr.runtime.clone();
+        let rt2 = tr.runtime.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *s_slot2.lock().unwrap() = Some(
+                TlsStream::accept(s_raw, s_cfg, Duration::from_secs(5), &rt1)
+                    .await
+                    .unwrap(),
+            );
+        }));
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *c_slot2.lock().unwrap() = Some(
+                TlsStream::connect(
+                    c_fault,
+                    c_cfg,
+                    ServerName::try_from("localhost".to_owned()).unwrap(),
+                    Duration::from_secs(5),
+                    &rt2,
+                )
+                .await
+                .unwrap(),
+            );
+        }));
+        tr.drive_until_idle();
+
+        let (mut c_rd, mut c_wr) = c_slot.lock().unwrap().take().unwrap().into_halves();
+        let (mut s_rd, mut s_wr) = s_slot.lock().unwrap().take().unwrap().into_halves();
+
+        // 1. Inject one-shot retryable error on write path (during opportunistic flush in write_all)
+        //    AND on poll_flush; subsequent retry must succeed without poisoning or corruption.
+        fail_write.store(true, Ordering::Release);
+        fail_flush.store(true, Ordering::Release);
+        tr.spawner
+            .try_block_on(async {
+                c_wr.write_all(b"tls-retry-write").await.unwrap();
+                // First flush hits the transient flush error -> retryable!
+                let err = c_wr.flush().await.unwrap_err();
+                assert!(err.is_retryable());
+                // Second flush succeeds!
+                c_wr.flush().await.unwrap();
+                let mut buf = [0u8; 32];
+                let n = s_rd.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"tls-retry-write");
+            })
+            .unwrap();
+
+        // 2. Inject one-shot retryable error on read path -> retry must deliver exact payload!
+        tr.spawner
+            .try_block_on(async {
+                s_wr.write_all(b"tls-retry-read").await.unwrap();
+                s_wr.flush().await.unwrap();
+
+                fail_read.store(true, Ordering::Release);
+                let mut buf = [0u8; 32];
+                let err = c_rd.read(&mut buf).await.unwrap_err();
+                assert!(err.is_retryable());
+                let n = c_rd.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"tls-retry-read");
+            })
+            .unwrap();
     }
 }

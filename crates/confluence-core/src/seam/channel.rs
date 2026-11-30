@@ -248,8 +248,8 @@ impl ChannelCaps {
 
     /// Creates capabilities for a channel backed by a live [`MtuWatch`].
     #[must_use]
-    pub fn dynamic(base_mtu: u16, reliable_underlay: bool, mtu_watch: MtuWatch) -> Self {
-        let effective_mtu = mtu_watch.current();
+    pub fn dynamic(base_mtu: u16, reliable_underlay: bool, mut mtu_watch: MtuWatch) -> Self {
+        let effective_mtu = mtu_watch.sample();
         Self {
             effective_mtu,
             base_mtu,
@@ -279,17 +279,20 @@ impl ChannelCaps {
         self.reliable_underlay
     }
 
-    /// Returns a cloned [`MtuWatch`] observing live effective MTU updates for this channel.
+    /// Returns a cloned [`MtuWatch`] synchronized to the current effective MTU and observing live
+    /// effective MTU updates for this channel.
     #[must_use]
     pub fn mtu_watch(&self) -> MtuWatch {
-        self.mtu_watch.clone()
+        let mut watch = self.mtu_watch.clone();
+        let _ = watch.sample();
+        watch
     }
 
     /// Derives wrapped capabilities subtracting `extra` wrapper framing overhead.
     #[must_use]
     pub fn with_overhead(&self, extra: u16) -> Self {
-        let mtu_watch = self.mtu_watch.with_overhead(extra);
-        let effective_mtu = mtu_watch.current();
+        let mut mtu_watch = self.mtu_watch.with_overhead(extra);
+        let effective_mtu = mtu_watch.sample();
         Self {
             effective_mtu,
             base_mtu: self.base_mtu,
@@ -301,8 +304,8 @@ impl ChannelCaps {
     /// Derives wrapped capabilities capping the effective MTU at `max`.
     #[must_use]
     pub fn with_cap(&self, max: u16) -> Self {
-        let mtu_watch = self.mtu_watch.with_cap(max);
-        let effective_mtu = mtu_watch.current();
+        let mut mtu_watch = self.mtu_watch.with_cap(max);
+        let effective_mtu = mtu_watch.sample();
         Self {
             effective_mtu,
             base_mtu: self.base_mtu,
@@ -1455,5 +1458,43 @@ mod tests {
         let dg_l_ref = Arc::clone(&dg_l);
         let _ = spawner.try_block_on(dg_l_ref.accept_link()).unwrap().unwrap();
         assert_eq!(dg_l.accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn regression_cf01_channel_caps_dynamic_and_mtu_watch_sync_cursor() {
+        let spawner = TestSpawner::new();
+
+        // Case 1: `ChannelCaps::dynamic` constructed from a pre-advanced `MtuWatch` (1232 -> 1400).
+        let (tx1, pre_advanced) = MtuWatch::channel(1232);
+        tx1.set(1400);
+        let caps1 = ChannelCaps::dynamic(1400, false, pre_advanced);
+        assert_eq!(caps1.mtu(), 1400);
+
+        // Must NOT fire spuriously while MTU stays at 1400.
+        let mut w1_stay = caps1.mtu_watch();
+        assert_eq!(spawner.try_block_on(w1_stay.changed()), None);
+
+        // Dropping 1400 -> 1232 BEFORE polling `changed()` MUST resolve `Some(1232)`.
+        let mut w1_drop = caps1.mtu_watch();
+        tx1.set(1232);
+        assert_eq!(spawner.try_block_on(w1_drop.changed()), Some(Some(1232)));
+        assert_eq!(spawner.try_block_on(w1_stay.changed()), Some(Some(1232)));
+
+        // Case 2: Existing `ChannelCaps` constructed at 1232, then PMTU moves 1232 -> 1400.
+        let (tx2, watch2) = MtuWatch::channel(1232);
+        let caps2 = ChannelCaps::dynamic(1232, false, watch2);
+        tx2.set(1400);
+        let caps2_cloned = caps2.clone();
+        assert_eq!(caps2_cloned.mtu(), 1400);
+
+        // Consumer calling `caps.mtu_watch()` at 1400 must NOT get a spurious wakeup while at 1400.
+        let mut w2_stay = caps2_cloned.mtu_watch();
+        assert_eq!(spawner.try_block_on(w2_stay.changed()), None);
+
+        // Dropping 1400 -> 1232 BEFORE polling `changed()` MUST NOT be suppressed!
+        let mut w2_drop = caps2_cloned.mtu_watch();
+        tx2.set(1232);
+        assert_eq!(spawner.try_block_on(w2_drop.changed()), Some(Some(1232)));
+        assert_eq!(spawner.try_block_on(w2_stay.changed()), Some(Some(1232)));
     }
 }

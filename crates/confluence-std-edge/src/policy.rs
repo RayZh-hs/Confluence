@@ -163,9 +163,9 @@ impl fmt::Debug for AuthWatchGuard {
 /// fails (e.g., claim downgrade or revocation), `on_abort(err)` is invoked immediately so the
 /// owning flow aborts without waiting for the next data packet.
 ///
-/// Also invokes `on_abort(CoreError::Closed)` if `auth.changed().await` returns `false` while
-/// the watcher has not been cancelled by [`AuthWatchGuard`] (signaling that Core terminated or
-/// expired the owning lease).
+/// Exits cleanly without invoking `on_abort` when `auth.changed().await` returns `false` (once
+/// Core closes the owning session, letting Core's bridge supervisor drain clean half-close data
+/// or abort immediately on fatal/revoked/expired errors) or when cancelled via [`AuthWatchGuard`].
 pub fn spawn_auth_watcher<F>(
     spawner: &dyn TaskSpawner,
     mut auth: SessionAuth,
@@ -201,11 +201,6 @@ where
             };
 
             if !changed {
-                if !task_cancel.is_triggered() {
-                    if let Some(cb) = on_abort.take() {
-                        cb(CoreError::Closed);
-                    }
-                }
                 return;
             }
 
@@ -468,4 +463,37 @@ where
     Fut: Future<Output = Result<E2eDatagram, CoreError>> + Send + 'static,
 {
     Arc::new(DatagramDialerFn(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use confluence_core::ScopeKeypair;
+    use confluence_core::auth::AuthExtensions;
+    use confluence_core::testing::TestRuntime;
+
+    #[test]
+    fn se04_spawn_auth_watcher_does_not_abort_when_auth_channel_closes_cleanly() {
+        let tr = TestRuntime::new();
+        // Standalone `SessionAuth::new` has no active renewal sender, so `auth.changed().await`
+        // resolves immediately to `false` (matching clean session closure).
+        let auth = SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::empty());
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_cb = Arc::clone(&aborted);
+
+        let _guard = spawn_auth_watcher(
+            tr.runtime.spawner.as_ref(),
+            auth,
+            policy_hook(|_| Ok(())),
+            move |_err| {
+                aborted_cb.store(true, Ordering::Release);
+            },
+        );
+
+        tr.spawner.drive_until_idle();
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "spawn_auth_watcher must exit cleanly without invoking on_abort when SessionAuth::changed() returns false"
+        );
+    }
 }

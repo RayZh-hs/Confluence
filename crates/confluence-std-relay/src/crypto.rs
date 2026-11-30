@@ -541,7 +541,7 @@ impl RelayNoiseInitiator {
     /// Completes the single forward-secret `Noise_IK` Msg 2 step for either `RELAY_REGISTER_OK`
     /// (`0x04`) or `RELAY_ERR` (`0x0B`).
     fn decrypt_msg2(
-        self,
+        &self,
         e_r_bytes: &[u8; 32],
         ct_with_tag: &[u8],
     ) -> Result<(Zeroizing<Vec<u8>>, RelaySessionKeys), RelayError> {
@@ -565,9 +565,64 @@ impl RelayNoiseInitiator {
         Ok((pt, keys))
     }
 
+    /// Non-consuming verification of `RELAY_REGISTER_OK (0x04)` or `RELAY_ERR (0x0B)` returning
+    /// `None` if `frame` fails length or Noise Msg 2 AEAD authentication (so forged UDP packets
+    /// can be silently dropped without aborting an in-flight handshake).
+    #[cfg(feature = "datagram")]
+    pub(crate) fn try_open_reply(
+        &self,
+        frame: &[u8],
+    ) -> Option<Result<(RegisterOkPayload, RelaySessionKeys), RelayError>> {
+        if frame.is_empty() {
+            return None;
+        }
+        match frame[0] {
+            RELAY_REGISTER_OK => {
+                if frame.len() != RELAY_REGISTER_OK_LEN {
+                    return None;
+                }
+                let e_r: &[u8; 32] = frame[1..1 + RELAY_MSG2_EPHEMERAL_LEN].try_into().ok()?;
+                let ct = &frame[1 + RELAY_MSG2_EPHEMERAL_LEN..];
+                let (pt, keys) = self.decrypt_msg2(e_r, ct).ok()?;
+                if pt.len() != RELAY_OK_PLAINTEXT_LEN {
+                    return Some(Err(RelayError::Malformed));
+                }
+                let lease_ttl_ms = u64::from_be_bytes(pt[0..8].try_into().ok()?);
+                let session_token = u64::from_be_bytes(pt[8..16].try_into().ok()?);
+                let binding_id = u32::from_be_bytes(pt[16..20].try_into().ok()?);
+                Some(Ok((
+                    RegisterOkPayload {
+                        lease_ttl_ms,
+                        session_token,
+                        binding_id,
+                    },
+                    keys,
+                )))
+            }
+            RELAY_ERR => {
+                if frame.len() != RELAY_ERR_LEN {
+                    return None;
+                }
+                let e_r: &[u8; 32] = frame[1..1 + RELAY_MSG2_EPHEMERAL_LEN].try_into().ok()?;
+                let ct = &frame[1 + RELAY_MSG2_EPHEMERAL_LEN..];
+                let (pt, _) = self.decrypt_msg2(e_r, ct).ok()?;
+                if pt.len() != RELAY_ERR_PLAINTEXT_LEN {
+                    return Some(Err(RelayError::Malformed));
+                }
+                let code = u16::from_be_bytes([pt[0], pt[1]]);
+                let arg = u16::from_be_bytes([pt[2], pt[3]]);
+                match wire_err::decode(code, arg) {
+                    Ok(err) => Some(Err(err)),
+                    Err(malformed) => Some(Err(malformed)),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Verifies and decrypts `RELAY_REGISTER_OK (0x04)` (`69 B`) or `RELAY_ERR (0x0B)` (`53 B`).
     pub fn open_reply(
-        self,
+        &self,
         frame: &[u8],
     ) -> Result<(RegisterOkPayload, RelaySessionKeys), RelayError> {
         if frame.is_empty() {
@@ -787,12 +842,19 @@ impl RelayCookieProtector {
     }
 
     fn maybe_rotate(&self, now: MonotonicTime, guard: &mut CookieSecrets) {
-        if now.saturating_duration_since(guard.rotated_at) >= self.rotation_interval {
-            let mut next = Zeroizing::new([0u8; 32]);
-            OsRng.fill_bytes(&mut *next);
-            guard.previous = Some(core::mem::replace(&mut guard.current, next));
-            guard.rotated_at = now;
+        let elapsed = now.saturating_duration_since(guard.rotated_at);
+        if elapsed < self.rotation_interval {
+            return;
         }
+        let mut next = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *next);
+        if elapsed >= self.rotation_interval.saturating_mul(2) {
+            guard.previous = None;
+            guard.current = next;
+        } else {
+            guard.previous = Some(core::mem::replace(&mut guard.current, next));
+        }
+        guard.rotated_at = now;
     }
 
     fn cookie_for_secret(
@@ -1059,5 +1121,73 @@ mod tests {
         assert!(replay.check_and_insert(&ephem, MonotonicTime::ZERO));
         assert!(!replay.check_and_insert(&ephem, MonotonicTime::from_nanos(1_000)));
         assert!(replay.check_and_insert(&ephem, MonotonicTime::from_nanos(62_000_000_000)));
+    }
+
+    #[test]
+    fn sp12_cookie_rotation_rejects_stale_secret_after_idle_jump() {
+        let relay = RelayKeypair::generate();
+        let interval = Duration::from_secs(120);
+        let protector = RelayCookieProtector::new(&relay, interval, MonotonicTime::ZERO);
+
+        let tag = [0x33u8; 16];
+        let mac1 = compute_mac1(&relay.public_key(), b"reg-body");
+        let challenge = protector
+            .issue_challenge(&tag, &mac1, MonotonicTime::ZERO)
+            .unwrap();
+        let cookie = unseal_cookie_challenge(&relay.public_key(), &mac1, &challenge).unwrap();
+        let mac2 = compute_mac2(&cookie, b"reg-body-with-mac1");
+
+        // At t = 0: valid.
+        assert!(protector.verify_mac2(&tag, b"reg-body-with-mac1", &mac2, MonotonicTime::ZERO));
+
+        // After 1 * rotation_interval: grace period via `previous` still accepts.
+        let t1 = MonotonicTime::ZERO.saturating_add(interval);
+        assert!(protector.verify_mac2(&tag, b"reg-body-with-mac1", &mac2, t1));
+
+        // Issue a fresh cookie at t1, then jump 3 * rotation_interval without intermediate traffic:
+        // stale secret MUST NOT be promoted into `previous`!
+        let challenge2 = protector.issue_challenge(&tag, &mac1, t1).unwrap();
+        let cookie2 = unseal_cookie_challenge(&relay.public_key(), &mac1, &challenge2).unwrap();
+        let mac2_t1 = compute_mac2(&cookie2, b"reg-body-with-mac1");
+        assert!(protector.verify_mac2(&tag, b"reg-body-with-mac1", &mac2_t1, t1));
+
+        let t_idle = t1.saturating_add(interval.saturating_mul(3));
+        assert!(
+            !protector.verify_mac2(&tag, b"reg-body-with-mac1", &mac2_t1, t_idle),
+            "cookie issued 3*rotation_interval ago must be rejected after idle period"
+        );
+        assert!(
+            !protector.verify_mac2(&tag, b"reg-body-with-mac1", &mac2, t_idle),
+            "older cookie must also be rejected"
+        );
+    }
+
+    #[test]
+    fn sp10_open_reply_non_consuming_survives_forged_packets() {
+        let relay = RelayKeypair::generate();
+        let client = RelayKeypair::generate();
+
+        let (init, msg1) =
+            RelayNoiseInitiator::build_msg1(&client, &relay.public_key(), b"hello").unwrap();
+        let (resp, _, _, _) = RelayNoiseResponder::open_msg1(&relay, &msg1).unwrap();
+
+        // Forged packets fail without consuming `init`.
+        assert!(init.open_reply(&[RELAY_REGISTER_OK]).is_err());
+        assert!(init.open_reply(&[RELAY_ERR]).is_err());
+        let mut forged_ok = [0xAAu8; RELAY_REGISTER_OK_LEN];
+        forged_ok[0] = RELAY_REGISTER_OK;
+        assert!(init.open_reply(&forged_ok).is_err());
+
+        // Genuine reply still succeeds afterwards!
+        let (reply_wire, _) = resp
+            .seal_ok_reply(RegisterOkPayload {
+                lease_ttl_ms: 30_000,
+                session_token: 77,
+                binding_id: 9,
+            })
+            .unwrap();
+        let (ok, _) = init.open_reply(&reply_wire).unwrap();
+        assert_eq!(ok.session_token, 77);
+        assert_eq!(ok.binding_id, 9);
     }
 }

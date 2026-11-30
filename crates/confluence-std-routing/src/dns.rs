@@ -308,6 +308,46 @@ where
         path.first_locator = chosen.to_string().into_bytes();
         Ok(path)
     }
+
+    async fn resolve_with_feedback(&self, path: ExplicitPath) -> Result<ExplicitPath, CoreError> {
+        let path_id = path.id;
+        let mut guard = PendingPathGuard::new(&self.inner, path_id);
+        let res = self.resolve_path_locator(path).await;
+        guard.disarm();
+        if let Err(ref err) = res {
+            self.inner
+                .report_outcome(path_id, PathOutcome::Failed(err.clone()));
+        }
+        res
+    }
+}
+
+/// RAII cancellation guard ensuring an inner `path_id` is never leaked if a DNS resolution future
+/// is dropped mid-await (e.g. under `scope.setup_timeout()`).
+struct PendingPathGuard<'a, P: PathSource> {
+    inner: &'a P,
+    path_id: Option<u64>,
+}
+
+impl<'a, P: PathSource> PendingPathGuard<'a, P> {
+    const fn new(inner: &'a P, path_id: u64) -> Self {
+        Self {
+            inner,
+            path_id: Some(path_id),
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.path_id = None;
+    }
+}
+
+impl<P: PathSource> Drop for PendingPathGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some(id) = self.path_id.take() {
+            self.inner.report_outcome(id, PathOutcome::Closed);
+        }
+    }
 }
 
 fn parse_host_port(input: &str) -> Result<(&str, u16), CoreError> {
@@ -347,7 +387,7 @@ where
     ) -> BoxFuture<'a, Result<ExplicitPath, CoreError>> {
         Box::pin(async move {
             let path = self.inner.resolve_path(peer, endpoint, plane).await?;
-            self.resolve_path_locator(path).await
+            self.resolve_with_feedback(path).await
         })
     }
 
@@ -363,7 +403,7 @@ where
                 .inner
                 .resolve_path_with_min_mtu(peer, endpoint, plane, min_mtu)
                 .await?;
-            self.resolve_path_locator(path).await
+            self.resolve_with_feedback(path).await
         })
     }
 

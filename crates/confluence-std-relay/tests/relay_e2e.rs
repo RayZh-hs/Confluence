@@ -12,8 +12,9 @@ mod runtime_agnostic_tests {
         SessionAuth, revocation_channel,
     };
     use confluence_core::channel::{
-        BoxedStream, ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, IntoStreamHalves,
-        MtuWatch, StreamCarrier, StreamListener, StreamReadExt, StreamWriteExt, TrySendError,
+        BoxedStream, ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, DatagramListener,
+        IntoStreamHalves, MtuWatch, StreamCarrier, StreamListener, StreamReadExt, StreamWriteExt,
+        TrySendError,
     };
     use confluence_core::constants::STREAM_CHUNK;
     use confluence_core::handler::{DatagramEndpointHandler, StreamEndpointHandler};
@@ -1373,6 +1374,1715 @@ mod runtime_agnostic_tests {
         probe_pool.shutdown();
         pool.shutdown();
         ok_relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-02 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp02_stream_standby_burst_sweep_renewal_preserves_active_and_explicit_revokes() {
+        /// StreamCarrier wrapper that can pause outbound standby replenishment dials.
+        struct GatedPipeCarrier {
+            inner: PipeStreamCarrier,
+            paused: Arc<AtomicBool>,
+        }
+        impl StreamCarrier for GatedPipeCarrier {
+            type Stream = confluence_std_util::queue::PipeStream;
+
+            fn caps(&self) -> ChannelCaps {
+                self.inner.caps()
+            }
+
+            async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+                if self.paused.load(Ordering::Acquire) {
+                    return Err(CoreError::TargetUnreachable);
+                }
+                self.inner.dial_stream(locator).await
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let (rev_tx, rev_rx) = revocation_channel(64);
+        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
+            .build();
+        let r_node = Node::builder(tr.runtime.clone()).build();
+        r_node.add_scope(Arc::clone(&r_scope)).unwrap();
+
+        let mut cfg = RelayServerConfig::default().with_max_standby_per_target(2);
+        cfg.sweep_interval = Duration::from_millis(100);
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(10))))
+            .with_config(cfg)
+            .build()
+            .unwrap();
+        relay.add_revocation_stream(rev_rx);
+        let _pg = relay.publish_on_scope(&r_scope).unwrap();
+
+        let (core_st_c, core_st_l, _) = memory_stream_channel(STREAM_CHUNK as u16);
+        let (relay_st_c, relay_st_l) = pipe_stream_channel();
+        let rn = Arc::clone(&r_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rn.serve_stream_listener(core_st_l).await;
+        }));
+        let rs = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs.serve_stream_listener(relay_st_l).await;
+        }));
+
+        // Destination B with target_standby = 1 and a gated carrier.
+        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
+            .build();
+        let b_node = Node::builder(tr.runtime.clone()).build();
+        b_node.add_scope(Arc::clone(&b_scope)).unwrap();
+        let _ep = b_scope
+            .publish_stream_endpoint("echo", Arc::new(EchoStreamEndpoint { tr: tr.clone() }))
+            .unwrap();
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let b_kp = RelayKeypair::generate();
+        let b_carrier = Arc::new(GatedPipeCarrier {
+            inner: relay_st_c.clone(),
+            paused: Arc::clone(&paused),
+        });
+        let b_pool = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::clone(&b_carrier),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    b_kp.clone(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target_standby(1)
+                .with_backoff(Duration::from_millis(50), Duration::from_millis(50))
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let b_pool_serve = b_pool.clone();
+        let bn = Arc::clone(&b_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = bn.serve_stream_listener(b_pool_serve).await;
+        }));
+
+        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        a_scope.register_stream_carrier("st", core_st_c).unwrap();
+        let transit_name = format!("relay/{}", b_kp.scope_kid());
+        let make_path = || {
+            ExplicitPath::direct(1, "st", b"r".to_vec()).with_hops(vec![HopSpec::new(
+                r_scope.public_key(),
+                transit_name.clone(),
+            )])
+        };
+
+        // Pause replenishment BEFORE activating the 1 standby so the pool stays temporarily empty!
+        paused.store(true, Ordering::Release);
+
+        let mut st1 = tr
+            .spawner
+            .try_block_on(a_scope.dial_stream_via(b_scope.public_key(), "echo", make_path()))
+            .unwrap()
+            .unwrap();
+
+        // Confirm active session 1 works.
+        tr.spawner
+            .try_block_on(async {
+                st1.write_all(b"ping-1").await.unwrap();
+                let mut buf = [0u8; 6];
+                st1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping-1");
+            })
+            .unwrap();
+        assert_eq!(relay.stats().active_standby_streams, 0);
+        assert_eq!(relay.stats().active_stream_targets, 1);
+
+        // (a) Concurrent second dial fails TargetUnreachable (wrapped in HopRejected by Core)
+        // while active session 1 stays alive!
+        let dial2 = tr
+            .spawner
+            .try_block_on(a_scope.dial_stream_via(b_scope.public_key(), "echo", make_path()))
+            .unwrap();
+        assert!(
+            match &dial2 {
+                Err(CoreError::TargetUnreachable) => true,
+                Err(CoreError::HopRejected { reason, .. }) => {
+                    **reason == CoreError::TargetUnreachable
+                }
+                _ => false,
+            },
+            "second dial with empty standby pool must fail TargetUnreachable, got {:?}",
+            dial2.err()
+        );
+        assert_eq!(relay.stats().target_revocations_total, 0);
+
+        // Ownership must ALSO remain protected while standbys is temporarily empty!
+        let hijack = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(relay_st_c.clone()),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target(b_kp.scope_kid().to_string())
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap();
+        assert_eq!(hijack.err(), Some(RelayError::OwnershipConflict));
+
+        // Active session 1 MUST still echo cleanly!
+        tr.spawner
+            .try_block_on(async {
+                st1.write_all(b"ping-2").await.unwrap();
+                let mut buf = [0u8; 6];
+                st1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping-2");
+            })
+            .unwrap();
+
+        // (b) Advancing past sweep_interval while standbys is empty keeps active session 1 alive!
+        tr.clock.advance(Duration::from_millis(500));
+        tr.spawner.drive_until_idle();
+        assert_eq!(relay.stats().target_revocations_total, 0);
+        tr.spawner
+            .try_block_on(async {
+                st1.write_all(b"ping-3").await.unwrap();
+                let mut buf = [0u8; 6];
+                st1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping-3");
+            })
+            .unwrap();
+
+        // (c) Replenish standby, then advance past 80% TTL to trigger make-before-break renewal ->
+        // active session 1 MUST stay alive with zero revocations!
+        paused.store(false, Ordering::Release);
+        tr.clock.advance(Duration::from_millis(100));
+        tr.spawner.drive_until_idle();
+        assert_eq!(relay.stats().active_standby_streams, 1);
+        let before_renew = b_pool.stats().reg_successes;
+        tr.clock.advance(Duration::from_millis(8_500));
+        tr.spawner.drive_until_idle();
+        assert!(
+            b_pool.stats().reg_successes > before_renew,
+            "make-before-break standby renewal must succeed"
+        );
+        assert_eq!(relay.stats().target_revocations_total, 0);
+        tr.spawner
+            .try_block_on(async {
+                st1.write_all(b"ping-4").await.unwrap();
+                let mut buf = [0u8; 6];
+                st1.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping-4");
+            })
+            .unwrap();
+
+        // (d1) Explicit RELAY_DEREGISTER via pool.deregister() DOES revoke active session 1!
+        tr.spawner.try_block_on(b_pool.deregister()).unwrap().unwrap();
+        tr.spawner.drive_until_idle();
+        assert!(relay.stats().target_revocations_total >= 1);
+        let after_dereg = tr.spawner.try_block_on(async {
+            let mut buf = [0u8; 4];
+            st1.read(&mut buf).await
+        });
+        assert!(
+            matches!(after_dereg, Some(Err(_) | Ok(0))),
+            "explicit RELAY_DEREGISTER must revoke active session"
+        );
+
+        // (d2) Explicit Authorizer Revocation DOES revoke an active session!
+        let b_pool2 = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(relay_st_c.clone()),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    b_kp.clone(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let bn2 = Arc::clone(&b_node);
+        let bp2 = b_pool2.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = bn2.serve_stream_listener(bp2).await;
+        }));
+        let mut st2 = tr
+            .spawner
+            .try_block_on(a_scope.dial_stream_via(b_scope.public_key(), "echo", make_path()))
+            .unwrap()
+            .unwrap();
+        rev_tx.send(confluence_core::auth::Revocation::Transit(
+            transit_name.clone(),
+        ));
+        tr.spawner.drive_until_idle();
+        let after_rev = tr.spawner.try_block_on(async {
+            let mut buf = [0u8; 4];
+            st2.read(&mut buf).await
+        });
+        assert!(
+            matches!(after_rev, Some(Err(_) | Ok(0))),
+            "Revocation::Transit must revoke active session"
+        );
+        b_pool2.shutdown();
+
+        // (d3) Full presence_expires_at expiry DOES revoke an active session!
+        let b_pool3 = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(relay_st_c),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    b_kp,
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let bn3 = Arc::clone(&b_node);
+        let bp3 = b_pool3.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = bn3.serve_stream_listener(bp3).await;
+        }));
+        let mut st3 = tr
+            .spawner
+            .try_block_on(a_scope.dial_stream_via(b_scope.public_key(), "echo", make_path()))
+            .unwrap()
+            .unwrap();
+        // Abruptly shut down client (without deregister) -> session survives until presence_expires_at!
+        b_pool3.shutdown();
+        tr.spawner.drive_until_idle();
+        tr.spawner
+            .try_block_on(async {
+                st3.write_all(b"still-up").await.unwrap();
+                let mut buf = [0u8; 8];
+                st3.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"still-up");
+            })
+            .unwrap();
+        // Now advance past full 10s presence TTL + sweep interval -> revoked!
+        tr.clock.advance(Duration::from_secs(11));
+        tr.spawner.drive_until_idle();
+        let after_exp = tr.spawner.try_block_on(async {
+            let mut buf = [0u8; 4];
+            st3.read(&mut buf).await
+        });
+        assert!(
+            matches!(after_exp, Some(Err(_) | Ok(0))),
+            "full presence expiry must revoke active session"
+        );
+
+        // Also verify PassiveStreamTransit::open drops expired StandbySlot SessionGuards OUTSIDE locks!
+        struct ReentrantGuard {
+            relay: Arc<RelayServer>,
+            ran: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantGuard {
+            fn drop(&mut self) {
+                // Re-entrantly locks `tables` via `bind_stream_revoker` / `shutdown`; would
+                // deadlock if dropped while holding `tables.lock()`!
+                self.relay.shutdown();
+                self.ran.store(true, Ordering::Release);
+            }
+        }
+        struct GuardAuthorizer {
+            relay: parking_lot::Mutex<Option<Arc<RelayServer>>>,
+            ran: Arc<AtomicBool>,
+        }
+        impl Authorizer for GuardAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                let r = self.relay.lock().clone().unwrap();
+                let ran = Arc::clone(&self.ran);
+                Box::pin(async move {
+                    Ok(Lease::new(Duration::from_secs(1))
+                        .with_guard(ReentrantGuard { relay: r, ran }))
+                })
+            }
+        }
+        let guard_ran = Arc::new(AtomicBool::new(false));
+        let guard_auth = Arc::new(GuardAuthorizer {
+            relay: parking_lot::Mutex::new(None),
+            ran: Arc::clone(&guard_ran),
+        });
+        let cfg_g = RelayServerConfig {
+            sweep_interval: Duration::from_secs(60), // don't let sweep drop it before open()
+            ..Default::default()
+        };
+        let relay_g = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::clone(&guard_auth) as Arc<dyn Authorizer>)
+            .with_config(cfg_g)
+            .build()
+            .unwrap();
+        *guard_auth.relay.lock() = Some(Arc::clone(&relay_g));
+        let (g_c, g_l) = pipe_stream_channel();
+        let rg = Arc::clone(&relay_g);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rg.serve_stream_listener(g_l).await;
+        }));
+        let g_pool = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(g_c),
+                PassiveStreamPoolConfig::new(
+                    b"g",
+                    relay_g.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("guard-target")
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        // Expire slot without triggering sweep, then call open() -> drops guard outside lock without deadlock!
+        tr.clock.advance(Duration::from_secs(2));
+        let open_res = tr
+            .spawner
+            .try_block_on(confluence_core::handler::StreamTransitHandler::open(
+                &*relay_g.stream_transit_handler(),
+                "guard-target",
+                SessionAuth::new(relay_g.public_key(), Default::default()),
+            ))
+            .unwrap();
+        assert!(matches!(open_res, Err(CoreError::TargetUnreachable)));
+        assert!(
+            guard_ran.load(Ordering::Acquire),
+            "expired standby SessionGuard must drop outside tables.lock()"
+        );
+        g_pool.shutdown();
+        relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-03 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp03_spoofed_mac1_invalid_msg1_flood_engages_under_load_and_challenges() {
+        let tr = TestRuntime::new();
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .with_config(RelayServerConfig::default().with_max_pending_regs(32))
+            .build()
+            .unwrap();
+
+        let pair = MemoryDatagramPair::with_source_tags(1500, [0x44; 16], [0x55; 16]);
+        relay.attach_datagram_link(pair.a);
+
+        // Craft spoofed RELAY_HELLO frames with VALID `mac1` and garbage `msg1`.
+        let make_spoofed = |seed: u8| {
+            let mut frame = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+            let mut msg1 = vec![seed; 140];
+            msg1[31] &= 0x7F; // canonical-looking e_i
+            frame.extend_from_slice(&msg1);
+            let mac1 = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &frame);
+            frame.extend_from_slice(&mac1);
+            frame
+        };
+
+        // Flood 40 spoofed valid-mac1/invalid-msg1 packets sequentially (driving tasks between
+        // packets so pending_regs stays <= 1): failure-rate pressure must engage under_load and
+        // emit stateless RELAY_CHALLENGE cookies!
+        let mut received_challenges = 0usize;
+        for i in 0..40u8 {
+            let pkt = PacketBuf::from_payload(&make_spoofed(i.wrapping_add(1)));
+            tr.spawner.try_block_on(pair.b.send(pkt)).unwrap().unwrap();
+            tr.spawner.drive_until_idle();
+            while let Poll::Ready(Ok(reply)) = pair
+                .b
+                .poll_recv(&mut Context::from_waker(Waker::noop()))
+            {
+                if confluence_std_relay::wire::parse_challenge(reply.payload()).is_ok() {
+                    received_challenges += 1;
+                }
+            }
+        }
+        assert!(
+            relay.stats().cookie_challenges_total > 0 && received_challenges > 0,
+            "spoofed valid-mac1/invalid-msg1 flood must engage under_load and emit RELAY_CHALLENGE"
+        );
+
+        // Verify hold-off cooldown clears under_load after quiet window (> 6s).
+        tr.clock.advance(Duration::from_secs(7));
+        tr.spawner.drive_until_idle();
+        let before_challenges = relay.stats().cookie_challenges_total;
+        let legit_kp = RelayKeypair::generate();
+        let pt = confluence_std_relay::wire::encode_reg_plaintext(
+            tr.runtime.wall_time_ms(),
+            confluence_core::Plane::Datagram,
+            0,
+            "post-cooldown",
+            b"",
+            [1u8; 16],
+        )
+        .unwrap();
+        let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            &legit_kp,
+            &relay.public_key(),
+            &pt,
+        )
+        .unwrap();
+        let mut hello = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+        hello.extend_from_slice(&msg1);
+        let mac1 = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &hello);
+        hello.extend_from_slice(&mac1);
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&hello)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let rep = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        assert!(init.open_reply(rep.payload()).is_ok());
+        assert_eq!(
+            relay.stats().cookie_challenges_total,
+            before_challenges,
+            "under_load must clear after hold-off cooldown"
+        );
+
+        relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-07 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp07_datagram_link_poll_send_ready_wakes_on_registration_and_close() {
+        let tr = TestRuntime::new();
+        let relay_kp = RelayKeypair::generate();
+        let client_kp = RelayKeypair::generate();
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+
+        // Part 1: Start Degraded BEFORE server is listening -> send_ready() must park and wake on registration!
+        let dg_link = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(dg_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay_kp.public_key(),
+                    client_kp.clone(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_startup(RelayStartup::Degraded)
+                .with_reg_timeout(Duration::from_millis(200))
+                .with_backoff(Duration::from_millis(50), Duration::from_millis(100)),
+            ))
+            .unwrap()
+            .unwrap();
+
+        let ready_done = Arc::new(parking_lot::Mutex::new(None::<Result<(), CoreError>>));
+        let ready_done_task = Arc::clone(&ready_done);
+        let dg_link_task = Arc::clone(&dg_link);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let res = dg_link_task.send_ready().await;
+            *ready_done_task.lock() = Some(res);
+        }));
+
+        tr.spawner.drive_until_idle();
+        assert!(
+            ready_done.lock().is_none(),
+            "poll_send_ready must stay Pending while inner_link or binding is absent (no WouldBlock spin!)"
+        );
+
+        // Start server and advance clock so registration completes -> parked send_ready() MUST wake!
+        let relay = RelayServer::builder(relay_kp.clone(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .build()
+            .unwrap();
+        let rs = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs.serve_datagram_listener(dg_l).await;
+        }));
+        tr.clock.advance(Duration::from_millis(300));
+        tr.spawner.drive_until_idle();
+        tr.clock.advance(Duration::from_millis(150));
+        tr.spawner.drive_until_idle();
+
+        assert_eq!(
+            *ready_done.lock(),
+            Some(Ok(())),
+            "parked send_ready() must wake and return Ok(()) once registered"
+        );
+        // Immediately calling try_send after send_ready() must succeed (zero WouldBlock!).
+        assert!(dg_link.try_send(PacketBuf::from_payload(b"ok")).is_ok());
+
+        // Part 2: Parked send_ready() on a Degraded link wakes with Err(Closed) on link.close()!
+        let (dg_c2, _dg_l2, _) = memory_datagram_channel(1400);
+        let dg_link2 = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(dg_c2),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay_kp.public_key(),
+                    client_kp,
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_startup(RelayStartup::Degraded),
+            ))
+            .unwrap()
+            .unwrap();
+        let closed_done = Arc::new(parking_lot::Mutex::new(None::<Result<(), CoreError>>));
+        let closed_done_task = Arc::clone(&closed_done);
+        let dg_link2_task = Arc::clone(&dg_link2);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let res = dg_link2_task.send_ready().await;
+            *closed_done_task.lock() = Some(res);
+        }));
+        tr.spawner.drive_until_idle();
+        assert!(closed_done.lock().is_none());
+
+        dg_link2.close();
+        tr.spawner.drive_until_idle();
+        assert_eq!(
+            *closed_done.lock(),
+            Some(Err(CoreError::Closed)),
+            "link.close() must wake parked send_ready() with Err(CoreError::Closed)"
+        );
+
+        dg_link.close();
+        relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-08 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp08_concurrent_dg_reg_ctrl_seq_reset_stable_session_id_and_post_shutdown() {
+        use core::future::poll_fn;
+        use confluence_core::SessionId;
+
+        struct DropFlag(Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        // Gate that holds authorizer futures until manually released so two initial regs race!
+        struct GatedAuthorizer {
+            released: Arc<AtomicBool>,
+            wakers: Arc<parking_lot::Mutex<Vec<Waker>>>,
+            records: Arc<parking_lot::Mutex<Vec<(bool, SessionId)>>>,
+            session_guards_dropped: Arc<AtomicUsize>,
+            ttl: Duration,
+        }
+        impl GatedAuthorizer {
+            fn release(&self) {
+                self.released.store(true, Ordering::Release);
+                let ws = core::mem::take(&mut *self.wakers.lock());
+                for w in ws {
+                    w.wake();
+                }
+            }
+        }
+        impl Authorizer for GatedAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                self.records.lock().push((req.is_renewal, req.session_id));
+                let released = Arc::clone(&self.released);
+                let wakers = Arc::clone(&self.wakers);
+                let dropped = Arc::clone(&self.session_guards_dropped);
+                let ttl = self.ttl;
+                Box::pin(async move {
+                    poll_fn(|cx| {
+                        if released.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            wakers.lock().push(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    Ok(Lease::new(ttl).with_guard(DropFlag(dropped)))
+                })
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let auth = Arc::new(GatedAuthorizer {
+            released: Arc::new(AtomicBool::new(false)),
+            wakers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            records: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            session_guards_dropped: Arc::new(AtomicUsize::new(0)),
+            ttl: Duration::from_secs(10),
+        });
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::clone(&auth) as Arc<dyn Authorizer>)
+            .build()
+            .unwrap();
+
+        let pair = MemoryDatagramPair::pair(1400);
+        relay.attach_datagram_link(pair.a);
+        let client_kp = RelayKeypair::generate();
+
+        let send_hello = |target: &str, nonce: u8| {
+            let pt = confluence_std_relay::wire::encode_reg_plaintext(
+                tr.runtime.wall_time_ms(),
+                confluence_core::Plane::Datagram,
+                0,
+                target,
+                b"",
+                [nonce; 16],
+            )
+            .unwrap();
+            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+                &client_kp,
+                &relay.public_key(),
+                &pt,
+            )
+            .unwrap();
+            let mut hello = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+            hello.extend_from_slice(&msg1);
+            let mac1 = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &hello);
+            hello.extend_from_slice(&mac1);
+            (init, hello)
+        };
+
+        // (a) Fire TWO concurrent initial registrations for "race-dg" while authorizer is held!
+        let (init1, hello1) = send_hello("race-dg", 1);
+        let (init2, hello2) = send_hello("race-dg", 2);
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&hello1)))
+            .unwrap()
+            .unwrap();
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&hello2)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        assert_eq!(auth.records.lock().len(), 2);
+
+        // Release both concurrent initial setups!
+        auth.release();
+        tr.spawner.drive_until_idle();
+
+        let rep1 = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        let rep2 = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        // Match replies to initiators regardless of task poll ordering; last reply committed last!
+        let (_ok1, _keys1, ok_last, keys_last) =
+            if let Ok((o1, k1)) = init1.open_reply(rep1.payload()) {
+                let (o2, k2) = init2.open_reply(rep2.payload()).unwrap();
+                (o1, k1, o2, k2)
+            } else {
+                let (o1, k1) = init2.open_reply(rep1.payload()).unwrap();
+                let (o2, k2) = init1.open_reply(rep2.payload()).unwrap();
+                (o1, k1, o2, k2)
+            };
+
+        // Replaced initial setup's duplicate SessionGuard must have been dropped (1 dropped, 1 alive)!
+        assert_eq!(
+            auth.session_guards_dropped.load(Ordering::Acquire),
+            1,
+            "concurrent initial setup must replace and drop duplicate SessionGuard"
+        );
+
+        // Verify the latest committed `(session_token, binding_id)` works for BOTH keepalives and forwarding!
+        let ka_mac = confluence_std_relay::crypto::compute_keepalive_mac(
+            &keys_last.ctrl_key,
+            ok_last.session_token,
+            5,
+            false,
+        );
+        let ka_wire =
+            confluence_std_relay::wire::encode_keepalive(ok_last.session_token, 5, &ka_mac);
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&ka_wire)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let ka_ack = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        let (ack_tok, ack_seq, ack_mac) =
+            confluence_std_relay::wire::parse_keepalive(ka_ack.payload()).unwrap();
+        assert_eq!(ack_tok, ok_last.session_token);
+        assert_eq!(ack_seq, 5);
+        assert!(confluence_std_relay::crypto::verify_keepalive_mac(
+            &keys_last.ctrl_key,
+            ack_tok,
+            ack_seq,
+            true,
+            &ack_mac
+        ));
+
+        let mux = tr
+            .spawner
+            .try_block_on(confluence_core::handler::DatagramTransitHandler::open(
+                &*relay.datagram_transit_handler(),
+                "race-dg",
+                SessionAuth::new(client_kp.public_key(), Default::default()),
+            ))
+            .unwrap()
+            .unwrap();
+        let mut fwd = PacketBuf::from_payload(b"bidir-check");
+        confluence_std_relay::prepend_dg_forward_header(&mut fwd, ok_last.binding_id).unwrap();
+        tr.spawner.try_block_on(pair.b.send(fwd)).unwrap().unwrap();
+        tr.spawner.drive_until_idle();
+        let got_at_mux = tr.spawner.try_block_on(mux.recv()).unwrap().unwrap();
+        assert_eq!(got_at_mux.payload(), b"bidir-check");
+
+        // (b) Restarted client re-registering before lease expiry resets `last_ctrl_seq = 0`, so
+        // fresh `seq = 1` keepalive and `seq = 2` RELAY_DG_BIND succeed immediately!
+        let (init3, hello3) = send_hello("race-dg", 3);
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&hello3)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let rep3 = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        let (ok3, keys3) = init3.open_reply(rep3.payload()).unwrap();
+
+        let ka1_mac = confluence_std_relay::crypto::compute_keepalive_mac(
+            &keys3.ctrl_key,
+            ok3.session_token,
+            1,
+            false,
+        );
+        let ka1 = confluence_std_relay::wire::encode_keepalive(ok3.session_token, 1, &ka1_mac);
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&ka1)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let ka1_ack = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        assert_eq!(
+            confluence_std_relay::wire::parse_keepalive(ka1_ack.payload())
+                .unwrap()
+                .1,
+            1
+        );
+
+        let bind2_mac = confluence_std_relay::crypto::compute_dg_bind_mac(
+            &keys3.ctrl_key,
+            ok3.session_token,
+            ok3.binding_id,
+            2,
+            false,
+        );
+        let bind2 = confluence_std_relay::wire::encode_dg_bind(
+            ok3.session_token,
+            ok3.binding_id,
+            2,
+            &bind2_mac,
+        );
+        tr.spawner
+            .try_block_on(pair.b.send(PacketBuf::from_payload(&bind2)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let bind2_ack = tr.spawner.try_block_on(pair.b.recv()).unwrap().unwrap();
+        assert_eq!(
+            confluence_std_relay::wire::parse_dg_bind(bind2_ack.payload())
+                .unwrap()
+                .2,
+            2
+        );
+
+        // (c) Renewal reuses the EXACT same SessionId!
+        auth.records.lock().clear();
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        let rs = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs.serve_datagram_listener(dg_l).await;
+        }));
+        let dg_client = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(dg_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("stable-sid")
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        tr.clock.advance(Duration::from_millis(8_500));
+        tr.spawner.drive_until_idle();
+        {
+            let recs = auth.records.lock();
+            assert!(recs.len() >= 2, "expected initial + renewal auth records");
+            assert!(!recs[0].0, "first call must have is_renewal = false");
+            assert!(recs[1].0, "renewal call must have is_renewal = true");
+            assert_eq!(
+                recs[0].1, recs[1].1,
+                "datagram renewal MUST reuse the exact same SessionId"
+            );
+        }
+        dg_client.close();
+
+        // (d) Post-shutdown in-flight registration MUST NOT commit into tables or leak guards!
+        let auth_sd = Arc::new(GatedAuthorizer {
+            released: Arc::new(AtomicBool::new(false)),
+            wakers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            records: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            session_guards_dropped: Arc::new(AtomicUsize::new(0)),
+            ttl: Duration::from_secs(60),
+        });
+        let relay_sd = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::clone(&auth_sd) as Arc<dyn Authorizer>)
+            .build()
+            .unwrap();
+        let sd_pair = MemoryDatagramPair::pair(1400);
+        relay_sd.attach_datagram_link(sd_pair.a);
+        let sd_pt = confluence_std_relay::wire::encode_reg_plaintext(
+            tr.runtime.wall_time_ms(),
+            confluence_core::Plane::Datagram,
+            0,
+            "post-sd",
+            b"",
+            [9u8; 16],
+        )
+        .unwrap();
+        let (_, sd_msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            &client_kp,
+            &relay_sd.public_key(),
+            &sd_pt,
+        )
+        .unwrap();
+        let mut sd_hello = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+        sd_hello.extend_from_slice(&sd_msg1);
+        let sd_mac1 = confluence_std_relay::crypto::compute_mac1(&relay_sd.public_key(), &sd_hello);
+        sd_hello.extend_from_slice(&sd_mac1);
+        tr.spawner
+            .try_block_on(sd_pair.b.send(PacketBuf::from_payload(&sd_hello)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        relay_sd.shutdown();
+        auth_sd.release();
+        tr.spawner.drive_until_idle();
+        assert_eq!(relay_sd.stats().active_datagram_targets, 0);
+        assert_eq!(relay_sd.stats().active_stream_targets, 0);
+
+        relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-09 Regression Test (Runtime-Agnostic Parts)
+    // =========================================================================
+
+    #[test]
+    fn sp09_direct_zero_overhead_negotiation_rereg_and_no_hijack() {
+        let tr = TestRuntime::new();
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .with_config(RelayServerConfig::default().with_dg_mode(RelayDgMode::DirectZeroOverhead))
+            .build()
+            .unwrap();
+
+        // (a) Multiplexed client against DirectZeroOverhead server negotiates Multiplexed cleanly!
+        let (mux_c, mux_l, _) = memory_datagram_channel(1400);
+        let r1 = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = r1.serve_datagram_listener(mux_l).await;
+        }));
+        let mux_client = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(mux_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("mux-on-direct-srv")
+                .with_dg_mode(RelayDgMode::Multiplexed)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let srv_mux = tr
+            .spawner
+            .try_block_on(confluence_core::handler::DatagramTransitHandler::open(
+                &*relay.datagram_transit_handler(),
+                "mux-on-direct-srv",
+                SessionAuth::new(relay.public_key(), Default::default()),
+            ))
+            .unwrap()
+            .unwrap();
+        // Server -> Client and Client -> Server roundtrip!
+        tr.spawner
+            .try_block_on(srv_mux.send(PacketBuf::from_payload(b"\x20from-srv")))
+            .unwrap()
+            .unwrap();
+        let got_c = tr.spawner.try_block_on(mux_client.recv()).unwrap().unwrap();
+        assert_eq!(got_c.payload(), b"\x20from-srv");
+        tr.spawner
+            .try_block_on(mux_client.send(PacketBuf::from_payload(b"\x20from-cli")))
+            .unwrap()
+            .unwrap();
+        let got_s = tr.spawner.try_block_on(srv_mux.recv()).unwrap().unwrap();
+        assert_eq!(got_s.payload(), b"\x20from-cli");
+        mux_client.close();
+
+        // Helper to register a DirectZeroOverhead target on a given MemoryDatagramPair.
+        let register_direct = |kp: &RelayKeypair, target: &str, pair_b: &confluence_core::testing::MemoryDatagramLink, nonce: u8| {
+            let pt = confluence_std_relay::wire::encode_reg_plaintext(
+                tr.runtime.wall_time_ms(),
+                confluence_core::Plane::Datagram,
+                confluence_std_relay::RELAY_FLAG_DIRECT_DG,
+                target,
+                b"",
+                [nonce; 16],
+            )
+            .unwrap();
+            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+                kp,
+                &relay.public_key(),
+                &pt,
+            )
+            .unwrap();
+            let mut hello = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+            hello.extend_from_slice(&msg1);
+            let mac1 = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &hello);
+            hello.extend_from_slice(&mac1);
+            tr.spawner
+                .try_block_on(pair_b.send(PacketBuf::from_payload(&hello)))
+                .unwrap()
+                .unwrap();
+            tr.spawner.drive_until_idle();
+            let rep = tr.spawner.try_block_on(pair_b.recv()).unwrap().unwrap();
+            init.open_reply(rep.payload())
+        };
+
+        // (c) DirectZeroOverhead re-registration on a brand-new DatagramLink updates direct_links!
+        let kp1 = RelayKeypair::generate();
+        let pair1 = MemoryDatagramPair::pair(1400);
+        let pair2 = MemoryDatagramPair::pair(1400);
+        relay.attach_datagram_link(pair1.a);
+        relay.attach_datagram_link(pair2.a);
+
+        assert!(register_direct(&kp1, "direct-re", &pair1.b, 1).is_ok());
+        // Re-register same target on pair2!
+        assert!(register_direct(&kp1, "direct-re", &pair2.b, 2).is_ok());
+
+        let srv_direct = tr
+            .spawner
+            .try_block_on(confluence_core::handler::DatagramTransitHandler::open(
+                &*relay.datagram_transit_handler(),
+                "direct-re",
+                SessionAuth::new(kp1.public_key(), Default::default()),
+            ))
+            .unwrap()
+            .unwrap();
+        // Send raw Core frame (0x20...) from pair2.b -> arrives at srv_direct!
+        tr.spawner
+            .try_block_on(pair2.b.send(PacketBuf::from_payload(b"\x20on-new-link")))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let got_direct = tr.spawner.try_block_on(srv_direct.recv()).unwrap().unwrap();
+        assert_eq!(got_direct.payload(), b"\x20on-new-link");
+
+        // Server -> Client delivers on pair2.b!
+        tr.spawner
+            .try_block_on(srv_direct.send(PacketBuf::from_payload(b"\x20reply-new-link")))
+            .unwrap()
+            .unwrap();
+        let got_pair2 = tr.spawner.try_block_on(pair2.b.recv()).unwrap().unwrap();
+        assert_eq!(got_pair2.payload(), b"\x20reply-new-link");
+
+        // (d) Second target on the SAME direct link cannot hijack the first!
+        let kp2 = RelayKeypair::generate();
+        let hijack_diff_owner = register_direct(&kp2, "hijack-t2", &pair2.b, 3);
+        assert_eq!(hijack_diff_owner.err(), Some(RelayError::OwnershipConflict));
+        let hijack_same_owner = register_direct(&kp1, "hijack-t3", &pair2.b, 4);
+        assert_eq!(hijack_same_owner.err(), Some(RelayError::Denied));
+
+        // Original target "direct-re" MUST continue forwarding cleanly on pair2!
+        tr.spawner
+            .try_block_on(pair2.b.send(PacketBuf::from_payload(b"\x20still-mine")))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let got_still = tr.spawner.try_block_on(srv_direct.recv()).unwrap().unwrap();
+        assert_eq!(got_still.payload(), b"\x20still-mine");
+
+        relay.shutdown();
+    }
+
+    // =========================================================================
+    // SP-10 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp10_spoofed_udp_defense_rebind_cancel_revoke_circuit_and_strict_stream_unblock() {
+        let tr = TestRuntime::new();
+
+        // (a) Forged [0x04], [0x0B], [0x04; 69], [0x0B; 53], [0x02; 57] BEFORE genuine
+        // RELAY_REGISTER_OK must be silently ignored and registration MUST succeed!
+        let fake_relay_kp = RelayKeypair::generate();
+        let client_kp = RelayKeypair::generate();
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        let srv_kp = fake_relay_kp.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let link = dg_l.accept_link().await.unwrap();
+            let hello = link.recv().await.unwrap();
+            let parsed =
+                confluence_std_relay::wire::parse_datagram_reg_frame(hello.payload()).unwrap();
+            let (resp, _, _, _) =
+                confluence_std_relay::RelayNoiseResponder::open_msg1(&srv_kp, parsed.msg1).unwrap();
+
+            // Inject 5 forged/spoofed packets BEFORE genuine RELAY_REGISTER_OK!
+            link.send(PacketBuf::from_payload(&[confluence_std_relay::RELAY_REGISTER_OK]))
+                .await
+                .unwrap();
+            link.send(PacketBuf::from_payload(&[confluence_std_relay::RELAY_ERR]))
+                .await
+                .unwrap();
+            let mut forged_ok = [0xAAu8; confluence_std_relay::RELAY_REGISTER_OK_LEN];
+            forged_ok[0] = confluence_std_relay::RELAY_REGISTER_OK;
+            link.send(PacketBuf::from_payload(&forged_ok)).await.unwrap();
+            let mut forged_err = [0xBBu8; confluence_std_relay::RELAY_ERR_LEN];
+            forged_err[0] = confluence_std_relay::RELAY_ERR;
+            link.send(PacketBuf::from_payload(&forged_err))
+                .await
+                .unwrap();
+            let mut forged_ch = [0xCCu8; confluence_std_relay::RELAY_CHALLENGE_LEN];
+            forged_ch[0] = confluence_std_relay::RELAY_CHALLENGE;
+            link.send(PacketBuf::from_payload(&forged_ch)).await.unwrap();
+
+            // Now send genuine authenticated RELAY_REGISTER_OK!
+            let (ok_wire, _) = resp
+                .seal_ok_reply(confluence_std_relay::RegisterOkPayload {
+                    lease_ttl_ms: 60_000,
+                    session_token: 42,
+                    binding_id: 7,
+                })
+                .unwrap();
+            link.send(PacketBuf::from_payload(&ok_wire)).await.unwrap();
+        }));
+
+        let dg_client = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(dg_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    fake_relay_kp.public_key(),
+                    client_kp.clone(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(dg_client.stats().registered);
+        assert_eq!(dg_client.binding_id(), Some(7));
+        dg_client.close();
+
+        // (b) rebind_link cancels old RX pump AND recovers promptly on NatRebindPolicy::RevokeCircuit!
+        let relay_rc = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .with_config(
+                RelayServerConfig::default().with_nat_rebind_policy(NatRebindPolicy::RevokeCircuit),
+            )
+            .build()
+            .unwrap();
+
+        let pair1 = MemoryDatagramPair::pair(1400);
+        relay_rc.attach_datagram_link(pair1.a);
+        let old_link_arc: Arc<dyn DatagramLink> = Arc::new(pair1.b);
+        let old_link_weak = Arc::downgrade(&old_link_arc);
+
+        struct SingleLinkCarrier(parking_lot::Mutex<Option<Arc<dyn DatagramLink>>>);
+        impl DatagramCarrier for SingleLinkCarrier {
+            type Link = Arc<dyn DatagramLink>;
+            fn caps(&self) -> ChannelCaps {
+                ChannelCaps::fixed(1400, false)
+            }
+            async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+                self.0.lock().take().ok_or(CoreError::Closed)
+            }
+        }
+        let carrier = Arc::new(SingleLinkCarrier(parking_lot::Mutex::new(Some(
+            old_link_arc,
+        ))));
+        let rc_client = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                carrier,
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay_rc.public_key(),
+                    client_kp.clone(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_reg_timeout(Duration::from_millis(200))
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(rc_client.stats().registered);
+        assert!(old_link_weak.upgrade().is_some());
+
+        // Rebind onto pair2 while server enforces RevokeCircuit (drops binding, sends no ack).
+        let pair2 = MemoryDatagramPair::pair(1400);
+        relay_rc.attach_datagram_link(pair2.a);
+        let rebind_res_slot = Arc::new(parking_lot::Mutex::new(None));
+        let rebind_slot_t = Arc::clone(&rebind_res_slot);
+        let rc_c_t = Arc::clone(&rc_client);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let res = rc_c_t.rebind_link(Arc::new(pair2.b)).await;
+            *rebind_slot_t.lock() = Some(res);
+        }));
+        tr.spawner.drive_until_idle();
+        // Old RX pump must have been cancelled immediately and dropped its Arc to old_link!
+        assert!(
+            old_link_weak.upgrade().is_none(),
+            "rebind_link must cancel old RX pump and release old DatagramLink Arc"
+        );
+        // Advance just past reg_timeout (250 ms << 60 s lease): rebind times out, and client loop
+        // MUST immediately wake and re-register over pair2 without sleeping out the 60 s lease!
+        tr.clock.advance(Duration::from_millis(250));
+        tr.spawner.drive_until_idle();
+        assert_eq!(*rebind_res_slot.lock(), Some(Err(RelayError::Timeout)));
+        assert!(
+            rc_client.stats().registered,
+            "client must promptly re-register after RevokeCircuit timeout"
+        );
+        assert!(rc_client.stats().reg_successes >= 2);
+        rc_client.close();
+        relay_rc.shutdown();
+
+        // (c) Post-startup Strict PassiveStreamPool terminal policy denial unblocks accept() with Closed!
+        let allow_flag = Arc::new(AtomicBool::new(true));
+        struct FlipAuthorizer(Arc<AtomicBool>);
+        impl Authorizer for FlipAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                let ok = self.0.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if ok {
+                        Ok(Lease::new(Duration::from_secs(10)))
+                    } else {
+                        Err(AuthDenied::Denied)
+                    }
+                })
+            }
+        }
+        let relay_st = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(FlipAuthorizer(Arc::clone(&allow_flag))))
+            .build()
+            .unwrap();
+        let (st_c, st_l) = pipe_stream_channel();
+        let rst = Arc::clone(&relay_st);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rst.serve_stream_listener(st_l).await;
+        }));
+        let pool = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(st_c),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay_st.public_key(),
+                    client_kp,
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+
+        let accept_out = Arc::new(parking_lot::Mutex::new(None::<Result<BoxedStream, CoreError>>));
+        let accept_out_t = Arc::clone(&accept_out);
+        let pool_t = pool.clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let res = pool_t.accept().await;
+            *accept_out_t.lock() = Some(res);
+        }));
+        tr.spawner.drive_until_idle();
+        assert!(accept_out.lock().is_none());
+
+        // Flip authorizer to Deny and advance to renewal -> worker hits Denied, shuts down pool,
+        // and unblocks parked accept() with Err(CoreError::Closed)!
+        allow_flag.store(false, Ordering::Release);
+        tr.clock.advance(Duration::from_millis(8_500));
+        tr.spawner.drive_until_idle();
+        assert!(
+            matches!(&*accept_out.lock(), Some(Err(CoreError::Closed))),
+            "post-startup Strict terminal denial must unblock accept() with CoreError::Closed"
+        );
+        relay_st.shutdown();
+    }
+
+    // =========================================================================
+    // SP-11 Regression Test
+    // =========================================================================
+
+    #[test]
+    fn sp11_prefix_revocation_target_prefix_is_refresh_name_max_and_no_false_ok() {
+        use core::future::poll_fn;
+        use confluence_core::auth::{CredentialProvider, CredentialRequest, Revocation};
+        use confluence_core::{Credential, Plane, TargetRef};
+
+        let tr = TestRuntime::new();
+
+        // (a) Prefix-wide Revocation::Transit("relay/") revokes ALL; unrelated names revoke NONE!
+        let (rev_tx, rev_rx) = revocation_channel(64);
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .build()
+            .unwrap();
+        relay.add_revocation_stream(rev_rx);
+        let (st_c, st_l) = pipe_stream_channel();
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        let rs1 = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs1.serve_stream_listener(st_l).await;
+        }));
+        let rs2 = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs2.serve_datagram_listener(dg_l).await;
+        }));
+        let st_c = Arc::new(st_c);
+        let dg_c = Arc::new(dg_c);
+
+        let st_alice = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::clone(&st_c),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("alice")
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let st_bob = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::clone(&st_c),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("bob")
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let dg_alice = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::clone(&dg_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("alice")
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let dg_bob = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::clone(&dg_c),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::new(EmptyCredentials),
+                    tr.runtime.clone(),
+                )
+                .with_target("bob")
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay.stats().active_stream_targets, 2);
+        assert_eq!(relay.stats().active_datagram_targets, 2);
+
+        // Unrelated transit revocations must NOT revoke "relay/alice" or "relay/bob"!
+        rev_tx.send(Revocation::Transit("alice".to_owned()));
+        rev_tx.send(Revocation::Transit("other/alice".to_owned()));
+        tr.spawner.drive_until_idle();
+        assert_eq!(relay.stats().active_stream_targets, 2);
+        assert_eq!(relay.stats().active_datagram_targets, 2);
+
+        // Prefix-wide Revocation::Transit("relay/") MUST revoke ALL stream & datagram targets!
+        // Shut down client pools right before sending revocation so clients don't immediately re-register.
+        st_alice.shutdown();
+        st_bob.shutdown();
+        dg_alice.close();
+        dg_bob.close();
+        rev_tx.send(Revocation::Transit("relay/".to_owned()));
+        tr.spawner.drive_until_idle();
+        assert_eq!(relay.stats().active_stream_targets, 0);
+        assert_eq!(relay.stats().active_datagram_targets, 0);
+
+        // (b) Prefix-scoped CredentialProvider matching `TargetRef::Transit { name: "relay/...", .. }`
+        // AND Stream renewal passes `is_refresh = true` + `prior`!
+        type CredCall = (Plane, String, bool, Vec<u8>);
+        struct PrefixRecordingCreds {
+            expected_verifier: PublicKey,
+            expected_prefix: String,
+            calls: parking_lot::Mutex<Vec<CredCall>>,
+        }
+        impl CredentialProvider for PrefixRecordingCreds {
+            fn credential<'a>(
+                &'a self,
+                req: CredentialRequest<'a>,
+            ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+                let res = match req.target {
+                    TargetRef::Transit { name, plane }
+                        if req.verifier == self.expected_verifier
+                            && name.starts_with(&self.expected_prefix) =>
+                    {
+                        self.calls.lock().push((
+                            plane,
+                            name.to_owned(),
+                            req.is_refresh,
+                            req.prior.to_vec(),
+                        ));
+                        let tok = if req.is_refresh {
+                            b"cred-v2".as_slice()
+                        } else {
+                            b"cred-v1".as_slice()
+                        };
+                        Credential::from_slice(tok)
+                    }
+                    _ => Err(CoreError::Denied),
+                };
+                Box::pin(async move { res })
+            }
+        }
+
+        let relay_cred = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(10))))
+            .build()
+            .unwrap();
+        let (st_c2, st_l2) = pipe_stream_channel();
+        let (dg_c2, dg_l2, _) = memory_datagram_channel(1400);
+        let rc1 = Arc::clone(&relay_cred);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rc1.serve_stream_listener(st_l2).await;
+        }));
+        let rc2 = Arc::clone(&relay_cred);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rc2.serve_datagram_listener(dg_l2).await;
+        }));
+
+        let creds = Arc::new(PrefixRecordingCreds {
+            expected_verifier: relay_cred.public_key(),
+            expected_prefix: "relay/".to_owned(),
+            calls: parking_lot::Mutex::new(Vec::new()),
+        });
+        let st_p = tr
+            .spawner
+            .try_block_on(PassiveStreamPool::start(
+                Arc::new(st_c2),
+                PassiveStreamPoolConfig::new(
+                    b"r",
+                    relay_cred.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::clone(&creds) as Arc<dyn CredentialProvider>,
+                    tr.runtime.clone(),
+                )
+                .with_target("prefixed-st")
+                .with_target_standby(1)
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        let dg_p = tr
+            .spawner
+            .try_block_on(RelayClientDatagramLink::start(
+                Arc::new(dg_c2),
+                RelayClientDatagramConfig::new(
+                    b"r",
+                    relay_cred.public_key(),
+                    RelayKeypair::generate(),
+                    Arc::clone(&creds) as Arc<dyn CredentialProvider>,
+                    tr.runtime.clone(),
+                )
+                .with_target("prefixed-dg")
+                .with_startup(RelayStartup::Strict),
+            ))
+            .unwrap()
+            .unwrap();
+        // Advance past renewal (8.5s) -> Stream renewal must pass is_refresh = true and prior = "cred-v1"!
+        tr.clock.advance(Duration::from_millis(8_500));
+        tr.spawner.drive_until_idle();
+        {
+            let calls = creds.calls.lock();
+            assert!(
+                calls.iter().any(|(pl, name, refresh, prior)| {
+                    *pl == Plane::Stream && name == "relay/prefixed-st" && !refresh && prior.is_empty()
+                }),
+                "initial stream cred must request relay/prefixed-st with is_refresh=false"
+            );
+            assert!(
+                calls.iter().any(|(pl, name, refresh, prior)| {
+                    *pl == Plane::Stream
+                        && name == "relay/prefixed-st"
+                        && *refresh
+                        && prior == b"cred-v1"
+                }),
+                "stream renewal must pass is_refresh=true and prior=cred-v1"
+            );
+            assert!(
+                calls.iter().any(|(pl, name, _, _)| {
+                    *pl == Plane::Datagram && name == "relay/prefixed-dg"
+                }),
+                "datagram cred must request relay/prefixed-dg"
+            );
+        }
+        st_p.shutdown();
+        dg_p.close();
+        relay_cred.shutdown();
+
+        // (c) transit_prefix.len() + target.len() > 255 rejected on BOTH Stream & Datagram!
+        let long_target = "x".repeat(250); // "relay/" (6) + 250 = 256 > 255
+        let kp_long = RelayKeypair::generate();
+
+        // Stream plane:
+        let (mut cli_st, srv_st) = ByteRingPipe::pair(4096);
+        relay.accept_stream(srv_st);
+        let pt_st = confluence_std_relay::wire::encode_reg_plaintext(
+            tr.runtime.wall_time_ms(),
+            Plane::Stream,
+            0,
+            &long_target,
+            b"",
+            [3u8; 16],
+        )
+        .unwrap();
+        let (init_st, msg1_st) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            &kp_long,
+            &relay.public_key(),
+            &pt_st,
+        )
+        .unwrap();
+        let mut mac1_in = vec![confluence_std_relay::RELAY_STREAM_CLAIM, 0u8];
+        mac1_in.extend_from_slice(&msg1_st);
+        let mac1_st = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &mac1_in);
+        let body_len = 1 + msg1_st.len() + mac1_st.len();
+        let mut st_wire = Vec::new();
+        st_wire.push(confluence_std_relay::RELAY_STREAM_CLAIM);
+        st_wire.extend_from_slice(&(body_len as u16).to_be_bytes());
+        st_wire.push(0u8);
+        st_wire.extend_from_slice(&msg1_st);
+        st_wire.extend_from_slice(&mac1_st);
+        tr.spawner
+            .try_block_on(cli_st.write_all(&st_wire))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let mut st_reply = [0u8; confluence_std_relay::RELAY_ERR_LEN];
+        tr.spawner
+            .try_block_on(cli_st.read_exact(&mut st_reply))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_reply[0], confluence_std_relay::RELAY_ERR);
+        assert!(init_st.open_reply(&st_reply).is_err());
+
+        // Datagram plane:
+        let dg_long_pair = MemoryDatagramPair::pair(1500);
+        relay.attach_datagram_link(dg_long_pair.a);
+        let pt_dg = confluence_std_relay::wire::encode_reg_plaintext(
+            tr.runtime.wall_time_ms(),
+            Plane::Datagram,
+            0,
+            &long_target,
+            b"",
+            [4u8; 16],
+        )
+        .unwrap();
+        let (init_dg, msg1_dg) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            &kp_long,
+            &relay.public_key(),
+            &pt_dg,
+        )
+        .unwrap();
+        let mut dg_wire = vec![confluence_std_relay::RELAY_HELLO, 0u8];
+        dg_wire.extend_from_slice(&msg1_dg);
+        let mac1_dg = confluence_std_relay::crypto::compute_mac1(&relay.public_key(), &dg_wire);
+        dg_wire.extend_from_slice(&mac1_dg);
+        tr.spawner
+            .try_block_on(dg_long_pair.b.send(PacketBuf::from_payload(&dg_wire)))
+            .unwrap()
+            .unwrap();
+        tr.spawner.drive_until_idle();
+        let dg_reply = tr
+            .spawner
+            .try_block_on(dg_long_pair.b.recv())
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg_reply.payload()[0], confluence_std_relay::RELAY_ERR);
+        assert!(init_dg.open_reply(dg_reply.payload()).is_err());
+
+        // (d) Losing concurrent RELAY_STREAM_CLAIM receives RELAY_ERR, NEVER false-positive OK!
+        struct BarrierAuth {
+            released: Arc<AtomicBool>,
+            wakers: Arc<parking_lot::Mutex<Vec<Waker>>>,
+        }
+        impl Authorizer for BarrierAuth {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                let released = Arc::clone(&self.released);
+                let wakers = Arc::clone(&self.wakers);
+                Box::pin(async move {
+                    poll_fn(|cx| {
+                        if released.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            wakers.lock().push(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    Ok(Lease::new(Duration::from_secs(60)))
+                })
+            }
+        }
+        let b_rel = Arc::new(AtomicBool::new(false));
+        let b_wakers = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let relay_race = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(BarrierAuth {
+                released: Arc::clone(&b_rel),
+                wakers: Arc::clone(&b_wakers),
+            }))
+            .with_config(RelayServerConfig::default().with_max_standby_per_target(1))
+            .build()
+            .unwrap();
+
+        let kp_a = RelayKeypair::generate();
+        let kp_b = RelayKeypair::generate();
+        let build_claim = |kp: &RelayKeypair, target: &str, nonce: u8| {
+            let pt = confluence_std_relay::wire::encode_reg_plaintext(
+                tr.runtime.wall_time_ms(),
+                Plane::Stream,
+                0,
+                target,
+                b"",
+                [nonce; 16],
+            )
+            .unwrap();
+            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+                kp,
+                &relay_race.public_key(),
+                &pt,
+            )
+            .unwrap();
+            let mut m1 = vec![confluence_std_relay::RELAY_STREAM_CLAIM, 0u8];
+            m1.extend_from_slice(&msg1);
+            let mac1 = confluence_std_relay::crypto::compute_mac1(&relay_race.public_key(), &m1);
+            let body_len = 1 + msg1.len() + mac1.len();
+            let mut wire = Vec::new();
+            wire.push(confluence_std_relay::RELAY_STREAM_CLAIM);
+            wire.extend_from_slice(&(body_len as u16).to_be_bytes());
+            wire.push(0u8);
+            wire.extend_from_slice(&msg1);
+            wire.extend_from_slice(&mac1);
+            (init, wire)
+        };
+
+        let (mut c1, s1) = ByteRingPipe::pair(4096);
+        let (mut c2, s2) = ByteRingPipe::pair(4096);
+        relay_race.accept_stream(s1);
+        relay_race.accept_stream(s2);
+        let (init_1, wire_1) = build_claim(&kp_a, "contested", 1);
+        let (init_2, wire_2) = build_claim(&kp_b, "contested", 2);
+        tr.spawner.try_block_on(c1.write_all(&wire_1)).unwrap().unwrap();
+        tr.spawner.try_block_on(c2.write_all(&wire_2)).unwrap().unwrap();
+        tr.spawner.drive_until_idle();
+
+        // Release both concurrent stream registrations simultaneously!
+        b_rel.store(true, Ordering::Release);
+        for w in core::mem::take(&mut *b_wakers.lock()) {
+            w.wake();
+        }
+        tr.spawner.drive_until_idle();
+
+        let read_reply = |stream: &mut confluence_std_util::queue::PipeStream,
+                          init: &confluence_std_relay::RelayNoiseInitiator| {
+            let mut first = [0u8; 1];
+            tr.spawner.try_block_on(stream.read_exact(&mut first)).unwrap().unwrap();
+            let len = if first[0] == confluence_std_relay::RELAY_REGISTER_OK {
+                confluence_std_relay::RELAY_REGISTER_OK_LEN
+            } else {
+                assert_eq!(first[0], confluence_std_relay::RELAY_ERR);
+                confluence_std_relay::RELAY_ERR_LEN
+            };
+            let mut buf = vec![0u8; len];
+            buf[0] = first[0];
+            tr.spawner
+                .try_block_on(stream.read_exact(&mut buf[1..]))
+                .unwrap()
+                .unwrap();
+            init.open_reply(&buf)
+        };
+
+        let r1 = read_reply(&mut c1, &init_1);
+        let r2 = read_reply(&mut c2, &init_2);
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent racer must get OK and the loser must get RELAY_ERR (never false-positive OK)"
+        );
+        let loser_err = r1.err().or_else(|| r2.err()).unwrap();
+        assert_eq!(loser_err, RelayError::OwnershipConflict);
+
+        relay_race.shutdown();
+        relay.shutdown();
     }
 
     #[test]
@@ -2750,6 +4460,86 @@ mod net_loopback_tests {
         b_udp1.shutdown();
         b_udp2.shutdown();
         a_udp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sp09_and_sp12_udp_mux_caps_overhead_and_direct_zero_overhead_rejection() {
+        let rt = tokio_runtime(tokio::runtime::Handle::current());
+        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer))
+            .with_config(
+                confluence_std_relay::RelayServerConfig::default()
+                    .with_dg_mode(confluence_std_relay::RelayDgMode::DirectZeroOverhead),
+            )
+            .build()
+            .unwrap();
+
+        let srv_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let srv_udp = UdpSocketMux::from_socket(srv_sock, UdpConfig::default(), rt.clone()).unwrap();
+        relay.attach_udp_mux(&srv_udp).unwrap();
+
+        let cli_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_udp = UdpSocketMux::from_socket(cli_sock, UdpConfig::default(), rt.clone()).unwrap();
+        let cli_sub = Arc::new(client_udp_sub_mux(&cli_udp).unwrap());
+        let srv_loc = format_socket_addr_locator(srv_addr);
+
+        // SP-09 (b): DirectZeroOverhead over attach_udp_mux MUST be rejected cleanly (Denied)!
+        let direct_res = confluence_std_relay::RelayClientDatagramLink::start(
+            Arc::clone(&cli_sub),
+            RelayClientDatagramConfig::new(
+                srv_loc.clone(),
+                relay.public_key(),
+                RelayKeypair::generate(),
+                Arc::new(EmptyCredentials),
+                rt.clone(),
+            )
+            .with_dg_mode(confluence_std_relay::RelayDgMode::DirectZeroOverhead)
+            .with_startup(RelayStartup::Strict),
+        )
+        .await;
+        assert_eq!(
+            direct_res.err(),
+            Some(confluence_std_relay::RelayError::Denied),
+            "DirectZeroOverhead over UdpSocketMux 0xFF extension must be rejected cleanly"
+        );
+
+        // SP-12: Multiplexed client over attach_udp_mux succeeds, and server RelayMuxLink::caps().mtu()
+        // equals DATAGRAM_MTU - 9 (0xFF extension header) - 5 (RELAY_DG_FORWARD header) = 1218!
+        let mux_kp = RelayKeypair::generate();
+        let mux_cli = confluence_std_relay::RelayClientDatagramLink::start(
+            cli_sub,
+            RelayClientDatagramConfig::new(
+                srv_loc,
+                relay.public_key(),
+                mux_kp.clone(),
+                Arc::new(EmptyCredentials),
+                rt.clone(),
+            )
+            .with_target("udp-caps-check")
+            .with_dg_mode(confluence_std_relay::RelayDgMode::Multiplexed)
+            .with_startup(RelayStartup::Strict),
+        )
+        .await
+        .unwrap();
+
+        let srv_link = confluence_core::handler::DatagramTransitHandler::open(
+            &*relay.datagram_transit_handler(),
+            "udp-caps-check",
+            SessionAuth::new(mux_kp.public_key(), Default::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            srv_link.caps().mtu(),
+            confluence_core::constants::DATAGRAM_MTU - 9 - 5,
+            "RelayMuxLink::caps().mtu() over attach_udp_mux must equal DATAGRAM_MTU - 9 - 5 = 1218"
+        );
+
+        mux_cli.deregister().await.unwrap();
+        relay.shutdown();
+        srv_udp.shutdown();
+        cli_udp.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

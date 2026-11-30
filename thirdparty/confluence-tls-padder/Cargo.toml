@@ -1,0 +1,38 @@
+[package]
+name = "confluence-tls-padder"
+description = "User-side Seam 4 TLS-detecting stream padding engine for Confluence (opcode-level PaddedWriteSink and standalone framed fallback)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace marker until wired into the root workspace Cargo.toml.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[features]
+default = []
+serde = ["dep:serde"]
+tokio = ["dep:tokio"]
+
+[dependencies]
+confluence-core = { path = "../../crates/confluence-core", default-features = false }
+futures-io = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", optional = true, features = ["derive"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+confluence-core = { path = "../../crates/confluence-core", default-features = false, features = ["test-support"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }

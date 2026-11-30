@@ -1,0 +1,711 @@
+//! Opcode-level TLS-detecting padded stream wrappers (`TlsPaddedStream`, `TlsPaddedRead`,
+//! `TlsPaddedWrite`) over [`StreamRead`] + [`PaddedWriteSink`].
+//!
+//! Because Core's opcode-level `e2e::ST_PAD` (PR-0012) strips padding transparently after
+//! E2E decryption, `TlsPaddedStream` requires **zero Destination-side framing wrapper** on
+//! reads and splits with zero shared mutexes into independent `Unpin` read and write halves.
+
+use core::fmt;
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use std::io;
+
+use confluence_core::CoreError;
+use confluence_core::channel::{
+    ChannelCaps, IntoStreamHalves, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+};
+
+use crate::detector::{DetectionState, PadderEngine, TLS_RECORD_HEADER_LEN, WritePlan};
+use crate::error::core_error_to_io;
+use crate::policy::{PadderConfig, PadderStats};
+use crate::rng::{OsPadRng, PadRng};
+use crate::sink::PaddedWriteSink;
+
+// ---------------------------------------------------------------------------
+// TlsPaddedRead<R>
+// ---------------------------------------------------------------------------
+
+/// Independent `Unpin` read half of a [`TlsPaddedStream`].
+///
+/// In opcode-level `PaddedWriteSink` mode (`e2e::ST_PAD`), Core strips padding before
+/// delivering plaintext, so `TlsPaddedRead` is a zero-overhead passthrough adapter
+/// implementing Core's [`StreamRead`], runtime-agnostic [`futures_io::AsyncRead`], and
+/// (under `feature = "tokio"`) [`tokio::io::AsyncRead`].
+pub struct TlsPaddedRead<R> {
+    inner: R,
+}
+
+impl<R> TlsPaddedRead<R> {
+    /// Wraps a read half.
+    #[must_use]
+    pub const fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    /// Unwraps and returns the inner read half.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
+    /// Returns a shared reference to the inner read half.
+    #[must_use]
+    pub const fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the inner read half.
+    #[must_use]
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+}
+
+impl<R: StreamRead> TlsPaddedRead<R> {
+    /// Asynchronously reads available plaintext bytes into `buf`, returning `Ok(0)` on clean EOF.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, CoreError> {
+        StreamReadExt::read(self, buf).await
+    }
+
+    /// Asynchronously reads exact `buf.len()` bytes.
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), CoreError> {
+        StreamReadExt::read_exact(self, buf).await
+    }
+
+    /// Runtime-agnostic poll read mapping [`CoreError`] via [`core_error_to_io`].
+    pub fn poll_read_io(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner)
+            .poll_read(cx, buf)
+            .map_err(core_error_to_io)
+    }
+}
+
+impl<R: StreamRead> StreamRead for TlsPaddedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<R: StreamRead> futures_io::AsyncRead for TlsPaddedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_read_io(cx, buf)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<R: StreamRead> tokio::io::AsyncRead for TlsPaddedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let unfilled = buf.initialize_unfilled();
+        match Pin::new(&mut self.inner).poll_read(cx, unfilled) {
+            Poll::Ready(Ok(n)) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(core_error_to_io(err))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<R: fmt::Debug> fmt::Debug for TlsPaddedRead<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsPaddedRead")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsPaddedWrite<W, G>
+// ---------------------------------------------------------------------------
+
+/// Independent `Unpin` write half of a [`TlsPaddedStream`].
+///
+/// Inspects outgoing plaintext application writes for TLS records (or applies `FirstN` /
+/// `Disabled` policy) and emits atomic `(data, pad_len)` writes through [`PaddedWriteSink`]
+/// while strictly upholding the Single-Write Atomicity Invariant
+/// (`data.len() + pad_len + sink.pad_overhead() <= sink.max_write_size()`).
+pub struct TlsPaddedWrite<W, G: PadRng = OsPadRng> {
+    sink: W,
+    engine: PadderEngine<G>,
+    /// Leftover buffered probe bytes being drained on flush/shutdown or after partial sink write.
+    probe_drain: [u8; TLS_RECORD_HEADER_LEN],
+    probe_drain_pos: usize,
+    probe_drain_len: usize,
+    /// Reusable scratch buffer used only when coalescing `< 5 B` buffered probe bytes with the
+    /// completing write. Never allocates on steady-state or normal `>= 5 B` first writes.
+    coalesce_scratch: Vec<u8>,
+}
+
+impl<W: PaddedWriteSink> TlsPaddedWrite<W, OsPadRng> {
+    /// Creates a new `TlsPaddedWrite` backed by the OS CSPRNG ([`OsPadRng`]).
+    #[must_use]
+    pub fn new(sink: W, config: PadderConfig) -> Self {
+        Self::with_rng(sink, config, OsPadRng)
+    }
+}
+
+impl<W: PaddedWriteSink, G: PadRng> TlsPaddedWrite<W, G> {
+    /// Creates a new `TlsPaddedWrite` with an explicit [`PadRng`] (e.g., [`crate::SeededPadRng`]).
+    #[must_use]
+    pub fn with_rng(sink: W, config: PadderConfig, rng: G) -> Self {
+        Self {
+            sink,
+            engine: PadderEngine::new(&config, rng),
+            probe_drain: [0u8; TLS_RECORD_HEADER_LEN],
+            probe_drain_pos: 0,
+            probe_drain_len: 0,
+            coalesce_scratch: Vec::new(),
+        }
+    }
+
+    /// Unwraps and returns the underlying [`PaddedWriteSink`].
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.sink
+    }
+
+    /// Returns a shared reference to the underlying [`PaddedWriteSink`].
+    #[must_use]
+    pub const fn get_ref(&self) -> &W {
+        &self.sink
+    }
+
+    /// Returns a mutable reference to the underlying [`PaddedWriteSink`].
+    #[must_use]
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.sink
+    }
+
+    /// Returns the maximum single-record write size reported by the underlying sink.
+    #[must_use]
+    pub fn max_write_size(&self) -> usize {
+        self.sink.max_write_size()
+    }
+
+    /// Returns the current detection/padding state.
+    #[must_use]
+    pub const fn state(&self) -> DetectionState {
+        self.engine.state()
+    }
+
+    /// Returns `true` once this write half has permanently switched to 0-byte passthrough.
+    #[must_use]
+    pub const fn is_passthrough(&self) -> bool {
+        self.engine.is_passthrough()
+    }
+
+    /// Returns a snapshot of padding telemetry for this write half.
+    #[must_use]
+    pub const fn stats(&self) -> PadderStats {
+        self.engine.stats()
+    }
+
+    /// Asynchronously writes some prefix of `buf`.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError> {
+        StreamWriteExt::write(self, buf).await
+    }
+
+    /// Asynchronously writes all bytes in `buf`.
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError> {
+        StreamWriteExt::write_all(self, buf).await
+    }
+
+    /// Asynchronously flushes any buffered `< 5 B` probe bytes and flushes the underlying sink.
+    pub async fn flush(&mut self) -> Result<(), CoreError> {
+        StreamWriteExt::flush(self).await
+    }
+
+    /// Asynchronously drains buffered probe bytes and half-closes the underlying sink cleanly.
+    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
+        StreamWriteExt::shutdown(self).await
+    }
+
+    /// Runtime-agnostic poll write mapping [`CoreError`] via [`core_error_to_io`].
+    pub fn poll_write_io(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(self).poll_write(cx, buf).map_err(core_error_to_io)
+    }
+
+    /// Runtime-agnostic poll flush mapping [`CoreError`] via [`core_error_to_io`].
+    pub fn poll_flush_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_flush(cx).map_err(core_error_to_io)
+    }
+
+    /// Runtime-agnostic poll shutdown mapping [`CoreError`] via [`core_error_to_io`].
+    pub fn poll_shutdown_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_shutdown(cx).map_err(core_error_to_io)
+    }
+
+    fn poll_drain_probe(&mut self, cx: &mut Context<'_>, count_as_app_bytes: bool) -> Poll<Result<(), CoreError>> {
+        while self.probe_drain_pos < self.probe_drain_len {
+            let rem = &self.probe_drain[self.probe_drain_pos..self.probe_drain_len];
+            let n = ready!(Pin::new(&mut self.sink).poll_write_padded(cx, rem, 0))?;
+            if n == 0 {
+                return Poll::Ready(Err(CoreError::UnexpectedEof));
+            }
+            let n = n.min(rem.len());
+            self.probe_drain_pos += n;
+            if count_as_app_bytes {
+                self.engine.record_flushed_probe_bytes(n);
+            }
+        }
+        self.probe_drain_pos = 0;
+        self.probe_drain_len = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_flush_buffered_for_control(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        if self.probe_drain_pos == self.probe_drain_len && self.engine.probe_len() > 0 {
+            let (buf, len, _) = self.engine.take_probe_for_flush();
+            self.probe_drain = buf;
+            self.probe_drain_pos = 0;
+            self.probe_drain_len = len;
+        }
+        self.poll_drain_probe(cx, true)
+    }
+}
+
+impl<W: PaddedWriteSink, G: PadRng> StreamWrite for TlsPaddedWrite<W, G> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        loop {
+            // Drain any leftover probe prefix bytes from an earlier partial sink write first.
+            if this.probe_drain_pos < this.probe_drain_len {
+                match this.poll_drain_probe(cx, false) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+
+            let max_write = this.sink.max_write_size();
+            if max_write == 0 {
+                return Poll::Ready(Err(CoreError::InvalidParameter));
+            }
+            let pad_overhead = this.sink.pad_overhead();
+
+            match this.engine.plan_write(buf, max_write, pad_overhead, false) {
+                WritePlan::BufferProbe { take } => {
+                    this.engine.push_probe_bytes(&buf[..take]);
+                    return Poll::Ready(Ok(take));
+                }
+                WritePlan::Emit {
+                    from_buf,
+                    pad_len,
+                    commit,
+                    ..
+                } => {
+                    let probe_len = this.engine.probe_len();
+                    if probe_len == 0 {
+                        // Zero-copy fast path.
+                        let slice = &buf[..from_buf];
+                        let n = ready!(Pin::new(&mut this.sink).poll_write_padded(
+                            cx, slice, pad_len
+                        ))?;
+                        if n == 0 {
+                            return Poll::Ready(Ok(0));
+                        }
+                        let n = n.min(from_buf);
+                        let partial = (n < from_buf).then_some(&slice[..n]);
+                        this.engine.commit_emit(n, pad_len, commit, partial);
+                        return Poll::Ready(Ok(n));
+                    }
+
+                    // Coalesce buffered `< 5 B` probe prefix + completing slice into ONE atomic write,
+                    // capping to `max_write` even on extreme tiny-MTU sinks (`max_write <= 4`).
+                    let probe_take = probe_len.min(max_write);
+                    let buf_take = from_buf.min(max_write.saturating_sub(probe_take));
+                    this.coalesce_scratch.clear();
+                    this.coalesce_scratch
+                        .extend_from_slice(&this.engine.probe_bytes()[..probe_take]);
+                    this.coalesce_scratch.extend_from_slice(&buf[..buf_take]);
+
+                    let total_len = this.coalesce_scratch.len();
+                    let n = ready!(Pin::new(&mut this.sink).poll_write_padded(
+                        cx,
+                        &this.coalesce_scratch,
+                        pad_len
+                    ))?;
+                    if n == 0 {
+                        return Poll::Ready(Ok(0));
+                    }
+                    let n = n.min(total_len);
+
+                    if n < probe_len {
+                        // Sink accepted only part of the buffered probe prefix; stash remainder
+                        // in `probe_drain` (zero caller bytes retained!) and continue draining.
+                        let rem_len = probe_len - n;
+                        this.probe_drain[..rem_len]
+                            .copy_from_slice(&this.engine.probe_bytes()[n..probe_len]);
+                        this.probe_drain_pos = 0;
+                        this.probe_drain_len = rem_len;
+                        this.engine.commit_emit(
+                            n,
+                            pad_len,
+                            commit,
+                            Some(&this.coalesce_scratch[..n]),
+                        );
+                        continue;
+                    }
+
+                    let partial = (n < total_len).then_some(&this.coalesce_scratch[..n]);
+                    this.engine.commit_emit(n, pad_len, commit, partial);
+                    let accepted_from_buf = n - probe_len;
+                    if accepted_from_buf > 0 {
+                        return Poll::Ready(Ok(accepted_from_buf));
+                    }
+                    // Sink accepted all buffered probe bytes and 0 bytes from `buf`; loop once to write `buf`.
+                }
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        let this = self.get_mut();
+        ready!(this.poll_flush_buffered_for_control(cx))?;
+        Pin::new(&mut this.sink).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        let this = self.get_mut();
+        ready!(this.poll_flush_buffered_for_control(cx))?;
+        Pin::new(&mut this.sink).poll_shutdown(cx)
+    }
+}
+
+impl<W: PaddedWriteSink, G: PadRng> futures_io::AsyncWrite for TlsPaddedWrite<W, G> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_io(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_io(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_shutdown_io(cx)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<W: PaddedWriteSink, G: PadRng> tokio::io::AsyncWrite for TlsPaddedWrite<W, G> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_io(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_io(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_shutdown_io(cx)
+    }
+}
+
+impl<W: fmt::Debug, G: PadRng> fmt::Debug for TlsPaddedWrite<W, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsPaddedWrite")
+            .field("sink", &self.sink)
+            .field("state", &self.engine.state())
+            .field("stats", &self.engine.stats())
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsPaddedStream<R, W, G>
+// ---------------------------------------------------------------------------
+
+/// Bidirectional TLS-detecting padded stream over [`StreamRead`] + [`PaddedWriteSink`].
+///
+/// Splits with zero shared mutexes via [`Self::split`] (or [`IntoStreamHalves::into_halves`])
+/// into independent `Unpin` [`TlsPaddedRead`] and [`TlsPaddedWrite`] halves.
+pub struct TlsPaddedStream<R, W, G: PadRng = OsPadRng> {
+    read: TlsPaddedRead<R>,
+    write: TlsPaddedWrite<W, G>,
+    caps: ChannelCaps,
+    source_tag: [u8; 16],
+}
+
+impl<R: StreamRead, W: PaddedWriteSink> TlsPaddedStream<R, W, OsPadRng> {
+    /// Wraps any [`IntoStreamHalves`] stream whose write half implements [`PaddedWriteSink`]
+    /// using [`OsPadRng`].
+    #[must_use]
+    pub fn new<S>(stream: S, config: PadderConfig) -> Self
+    where
+        S: IntoStreamHalves<Read = R, Write = W>,
+    {
+        Self::new_with_rng(stream, config, OsPadRng)
+    }
+
+    /// Wraps separate `read` and `write` halves using [`OsPadRng`].
+    #[must_use]
+    pub fn from_halves(read: R, write: W, config: PadderConfig) -> Self {
+        Self::from_halves_with_rng(read, write, config, OsPadRng)
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> TlsPaddedStream<R, W, G> {
+    /// Wraps any [`IntoStreamHalves`] stream whose write half implements [`PaddedWriteSink`]
+    /// with an explicit [`PadRng`].
+    #[must_use]
+    pub fn new_with_rng<S>(stream: S, config: PadderConfig, rng: G) -> Self
+    where
+        S: IntoStreamHalves<Read = R, Write = W>,
+    {
+        let caps = stream.caps();
+        let source_tag = stream.source_tag();
+        let (read, write) = stream.into_halves();
+        Self {
+            read: TlsPaddedRead::new(read),
+            write: TlsPaddedWrite::with_rng(write, config, rng),
+            caps,
+            source_tag,
+        }
+    }
+
+    /// Wraps separate `read` and `write` halves with an explicit [`PadRng`].
+    #[must_use]
+    pub fn from_halves_with_rng(read: R, write: W, config: PadderConfig, rng: G) -> Self {
+        let mtu = write.max_write_size().min(usize::from(u16::MAX)) as u16;
+        Self {
+            read: TlsPaddedRead::new(read),
+            write: TlsPaddedWrite::with_rng(write, config, rng),
+            caps: ChannelCaps::fixed(mtu, true),
+            source_tag: [0u8; 16],
+        }
+    }
+
+    /// Splits into independent concurrent `Unpin` read and write halves (zero shared mutexes).
+    #[must_use]
+    pub fn split(self) -> (TlsPaddedRead<R>, TlsPaddedWrite<W, G>) {
+        (self.read, self.write)
+    }
+
+    /// Returns a shared reference to the read half.
+    #[must_use]
+    pub const fn read_ref(&self) -> &TlsPaddedRead<R> {
+        &self.read
+    }
+
+    /// Returns a mutable reference to the read half.
+    #[must_use]
+    pub fn read_mut(&mut self) -> &mut TlsPaddedRead<R> {
+        &mut self.read
+    }
+
+    /// Returns a shared reference to the write half.
+    #[must_use]
+    pub const fn write_ref(&self) -> &TlsPaddedWrite<W, G> {
+        &self.write
+    }
+
+    /// Returns a mutable reference to the write half.
+    #[must_use]
+    pub fn write_mut(&mut self) -> &mut TlsPaddedWrite<W, G> {
+        &mut self.write
+    }
+
+    /// Returns the current detection/padding state of the outbound write half.
+    #[must_use]
+    pub const fn state(&self) -> DetectionState {
+        self.write.state()
+    }
+
+    /// Returns `true` once the outbound write half has entered permanent 0-byte passthrough.
+    #[must_use]
+    pub const fn is_passthrough(&self) -> bool {
+        self.write.is_passthrough()
+    }
+
+    /// Returns outbound padding telemetry.
+    #[must_use]
+    pub const fn stats(&self) -> PadderStats {
+        self.write.stats()
+    }
+
+    /// Asynchronously reads available bytes into `buf`, returning `Ok(0)` on clean EOF.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, CoreError> {
+        self.read.read(buf).await
+    }
+
+    /// Asynchronously reads exact `buf.len()` bytes.
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), CoreError> {
+        self.read.read_exact(buf).await
+    }
+
+    /// Asynchronously writes some prefix of `buf`.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError> {
+        self.write.write(buf).await
+    }
+
+    /// Asynchronously writes all bytes in `buf`.
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError> {
+        self.write.write_all(buf).await
+    }
+
+    /// Asynchronously flushes any buffered probe bytes and flushes the underlying sink.
+    pub async fn flush(&mut self) -> Result<(), CoreError> {
+        self.write.flush().await
+    }
+
+    /// Asynchronously half-closes the outbound write direction cleanly.
+    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
+        self.write.shutdown().await
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> StreamRead for TlsPaddedStream<R, W, G> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> StreamWrite for TlsPaddedStream<R, W, G> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        Pin::new(&mut self.write).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> IntoStreamHalves for TlsPaddedStream<R, W, G> {
+    type Read = TlsPaddedRead<R>;
+    type Write = TlsPaddedWrite<W, G>;
+
+    fn caps(&self) -> ChannelCaps {
+        self.caps.clone()
+    }
+
+    fn source_tag(&self) -> [u8; 16] {
+        self.source_tag
+    }
+
+    fn into_halves(self) -> (Self::Read, Self::Write) {
+        self.split()
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> futures_io::AsyncRead
+    for TlsPaddedStream<R, W, G>
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.read.poll_read_io(cx, buf)
+    }
+}
+
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> futures_io::AsyncWrite
+    for TlsPaddedStream<R, W, G>
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write.poll_write_io(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write.poll_flush_io(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write.poll_shutdown_io(cx)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> tokio::io::AsyncRead
+    for TlsPaddedStream<R, W, G>
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.read), cx, buf)
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<R: StreamRead, W: PaddedWriteSink, G: PadRng> tokio::io::AsyncWrite
+    for TlsPaddedStream<R, W, G>
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write.poll_write_io(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write.poll_flush_io(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write.poll_shutdown_io(cx)
+    }
+}
+
+impl<R: fmt::Debug, W: fmt::Debug, G: PadRng> fmt::Debug for TlsPaddedStream<R, W, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsPaddedStream")
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .finish()
+    }
+}

@@ -1030,3 +1030,310 @@ async fn udp_dual_stack_ipv4_mapped_canonicalization_and_econnrefused_survival()
     resilient_mux.shutdown();
     resilient_mux.wait_stopped().await;
 }
+
+// ---------------------------------------------------------------------------
+// SU-02: Linux Loopback Oversize EMSGSIZE Isolation Between Distinct Peers
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn su_02_linux_loopback_peer_a_oversize_emsgsize_does_not_kill_peer_b() {
+    let tokio_rt = TokioRuntime::from_current();
+    let rt = tokio_rt.runtime();
+
+    let mux = UdpSocketMux::bind_opaque(
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig::default()
+            .with_base_mtu(u16::MAX)
+            .with_mtu_mode(UdpMtuMode::InterfaceCeiling)
+            .with_enable_df(true)
+            .with_enable_recverr(true),
+        rt,
+        |wire| !wire.is_empty(),
+    )
+    .await
+    .unwrap();
+
+    let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let link_a = mux
+        .open_link(&format_socket_addr_locator(peer_a.local_addr().unwrap()))
+        .await
+        .unwrap();
+    let link_b = mux
+        .open_link(&format_socket_addr_locator(peer_b.local_addr().unwrap()))
+        .await
+        .unwrap();
+
+    // Send a genuinely oversize IPv4 UDP datagram (> 65507 B max IPv4 UDP payload) to Peer A,
+    // triggering a real OS `EMSGSIZE` error on the shared socket.
+    let oversize_err = link_a
+        .send(PacketBuf::from_payload(&vec![0xABu8; 65_510]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(oversize_err, CoreError::MtuTooSmall(_)),
+        "expected genuine oversize send to Peer A to report MtuTooSmall, got {:?}",
+        oversize_err
+    );
+
+    // Immediately send a small 64 B datagram to Peer B over the exact same shared UDP socket:
+    // MUST succeed without emitting `MtuTooSmall`!
+    link_b
+        .send(PacketBuf::from_payload(&[0xCDu8; 64]))
+        .await
+        .expect("Peer A's EMSGSIZE must never poison Peer B's small packet send");
+
+    let mut rx_buf = [0u8; 128];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_b.recv_from(&mut rx_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&rx_buf[..n], &[0xCDu8; 64]);
+
+    mux.shutdown();
+    mux.wait_stopped().await;
+}
+
+// ---------------------------------------------------------------------------
+// SU-03: Shared Outbound/Inbound `UdpPeerLink` Survival, Re-Accept & Prompt Stop
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn su_03_shared_outbound_inbound_udp_link_no_deadlock_no_wedge_prompt_stop() {
+    use std::sync::atomic::AtomicBool;
+
+    use confluence_core::testing::VirtualClock;
+
+    struct ToggleAuthorizer {
+        allow: Arc<AtomicBool>,
+    }
+
+    impl Authorizer for ToggleAuthorizer {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let allowed = self.allow.load(Ordering::Acquire);
+            Box::pin(async move {
+                if allowed {
+                    Ok(Lease::new(Duration::from_secs(60)))
+                } else {
+                    Err(AuthDenied::Denied)
+                }
+            })
+        }
+    }
+
+    // Drive real Tokio loopback UDP sockets with a deterministic `VirtualClock` so we can
+    // advance past `provisional_ttl` deterministically without wall-clock flakiness.
+    let tokio_rt = TokioRuntime::from_current();
+    let vclock = VirtualClock::new();
+    let rt = Runtime::new(
+        Arc::clone(&vclock) as Arc<dyn confluence_core::runtime::Clock>,
+        Arc::clone(&tokio_rt.runtime().spawner),
+    );
+
+    let limits = UdpIngressLimits {
+        max_peers: 64,
+        max_provisional_peers: 32,
+        per_peer_queue_cap: 32,
+        provisional_ttl: Duration::from_secs(10),
+        idle_ttl: Duration::from_secs(120),
+    };
+
+    // Node A: shared outbound + inbound `UdpSocketMux` with `serve_on_node`, initially denying
+    // inbound dials so Peer B's first reverse `SETUP_FWD` is rejected.
+    let allow_inbound_a = Arc::new(AtomicBool::new(false));
+    let node_a = Node::builder(rt.clone()).build();
+    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        .with_authorizer(Arc::new(ToggleAuthorizer {
+            allow: Arc::clone(&allow_inbound_a),
+        }))
+        .build();
+    let _ep_a = scope_a
+        .publish_datagram_endpoint(
+            "dg-echo",
+            DATAGRAM_MIN_MTU,
+            Arc::new(DatagramEchoEndpoint {
+                runtime: rt.clone(),
+            }),
+        )
+        .unwrap();
+    node_a.add_scope(Arc::clone(&scope_a)).unwrap();
+
+    let mux_a = Arc::new(
+        UdpSocketMux::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig::default().with_limits(limits),
+            rt.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let addr_a = mux_a.local_addr();
+    scope_a
+        .register_datagram_carrier("udp", Arc::clone(&mux_a))
+        .unwrap();
+    let serve_handle_a = mux_a.serve_on_node(Arc::clone(&node_a));
+
+    // Node B: allows inbound dials from A and can also dial A back over its shared `mux_b`.
+    let node_b = Node::builder(rt.clone()).build();
+    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        .with_authorizer(Arc::new(AllowAll))
+        .build();
+    let _ep_b = scope_b
+        .publish_datagram_endpoint(
+            "dg-echo",
+            DATAGRAM_MIN_MTU,
+            Arc::new(DatagramEchoEndpoint {
+                runtime: rt.clone(),
+            }),
+        )
+        .unwrap();
+    node_b.add_scope(Arc::clone(&scope_b)).unwrap();
+
+    let mux_b = Arc::new(
+        UdpSocketMux::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig::default().with_limits(limits),
+            rt.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let addr_b = mux_b.local_addr();
+    scope_b
+        .register_datagram_carrier("udp", Arc::clone(&mux_b))
+        .unwrap();
+    let serve_handle_b = mux_b.serve_on_node(Arc::clone(&node_b));
+
+    // 1. Open active outbound `E2eDatagram` A -> B over shared `mux_a`.
+    let path_ab_1 = ExplicitPath::direct(1, "udp", format_socket_addr_locator(addr_b));
+    let sess_ab_1 = tokio::time::timeout(
+        Duration::from_secs(2),
+        scope_a.dial_datagram_via(scope_b.public_key(), "dg-echo", DATAGRAM_MIN_MTU, path_ab_1),
+    )
+    .await
+    .unwrap()
+    .expect("initial outbound dial A->B must succeed");
+    sess_ab_1
+        .send_wait(PacketBuf::from_payload(b"outbound-initial"))
+        .await
+        .unwrap();
+    let echo1 = tokio::time::timeout(Duration::from_secs(2), sess_ab_1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo1.payload(), b"outbound-initial");
+
+    // 2. While `sess_ab_1` is active (`outbound_refs >= 1` on Node A's shared link to B),
+    //    trigger a rejected inbound `SETUP_FWD` from B -> A.
+    let path_ba_rej = ExplicitPath::direct(2, "udp", format_socket_addr_locator(addr_a));
+    let rejected_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        scope_b.dial_datagram_via(
+            scope_a.public_key(),
+            "dg-echo",
+            DATAGRAM_MIN_MTU,
+            path_ba_rej,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rejected_res.err(),
+        Some(CoreError::Denied),
+        "B->A dial while allow_inbound_a=false must be denied"
+    );
+
+    // 3. Advance virtual clock past `provisional_ttl` (`10 s`) so Node A's janitor sweeps the
+    //    rejected `TrackedIngress` and detaches inbound ownership on the shared link.
+    for _ in 0..15 {
+        vclock.advance(Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 4(a). Active outbound session A -> B MUST stay alive after provisional_ttl sweep!
+    sess_ab_1
+        .send_wait(PacketBuf::from_payload(b"still-alive-after-sweep"))
+        .await
+        .unwrap();
+    let echo2 = tokio::time::timeout(Duration::from_secs(2), sess_ab_1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo2.payload(), b"still-alive-after-sweep");
+
+    // 4(b). A second outbound dial A -> B MUST succeed immediately WITHOUT deadlocking on
+    //       `st.retiring` or hitting `Timeout` (even with zero virtual clock advancement)!
+    let path_ab_2 = ExplicitPath::direct(3, "udp", format_socket_addr_locator(addr_b));
+    let sess_ab_2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        scope_a.dial_datagram_via(scope_b.public_key(), "dg-echo", DATAGRAM_MIN_MTU, path_ab_2),
+    )
+    .await
+    .expect("second outbound dial A->B must not deadlock in open_link")
+    .expect("second outbound dial A->B must succeed without Timeout");
+    sess_ab_2
+        .send_wait(PacketBuf::from_payload(b"second-outbound"))
+        .await
+        .unwrap();
+    let echo3 = tokio::time::timeout(Duration::from_secs(2), sess_ab_2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo3.payload(), b"second-outbound");
+
+    // 4(c). Enable inbound authorization on A: a legitimate inbound dial B -> A MUST succeed
+    //       (proving `entry.inbound_accepted` was reset to `false` when inbound was detached)!
+    allow_inbound_a.store(true, Ordering::Release);
+    let path_ba_ok = ExplicitPath::direct(4, "udp", format_socket_addr_locator(addr_a));
+    let sess_ba = tokio::time::timeout(
+        Duration::from_secs(2),
+        scope_b.dial_datagram_via(
+            scope_a.public_key(),
+            "dg-echo",
+            DATAGRAM_MIN_MTU,
+            path_ba_ok,
+        ),
+    )
+    .await
+    .expect("legitimate inbound dial B->A must complete promptly")
+    .expect("legitimate inbound dial B->A must not stay wedged after prior rejection sweep");
+    sess_ba
+        .send_wait(PacketBuf::from_payload(b"legitimate-inbound"))
+        .await
+        .unwrap();
+    let echo4 = tokio::time::timeout(Duration::from_secs(2), sess_ba.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo4.payload(), b"legitimate-inbound");
+
+    // 4(d). `serve_handle_a.stop()` + `wait_stopped()` MUST complete promptly even while both
+    //       outbound sessions (`sess_ab_1`, `sess_ab_2`) remain active, AND outbound traffic must
+    //       continue working!
+    serve_handle_a.stop();
+    tokio::time::timeout(Duration::from_secs(2), serve_handle_a.wait_stopped())
+        .await
+        .expect("serve_handle_a.stop() must complete promptly while outbound traffic is active");
+
+    sess_ab_1
+        .send_wait(PacketBuf::from_payload(b"alive-after-serve-stop"))
+        .await
+        .unwrap();
+    let echo5 = tokio::time::timeout(Duration::from_secs(2), sess_ab_1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo5.payload(), b"alive-after-serve-stop");
+
+    sess_ab_1.close();
+    sess_ab_2.close();
+    sess_ba.close();
+    serve_handle_b.stop();
+    tokio::time::timeout(Duration::from_secs(2), serve_handle_b.wait_stopped())
+        .await
+        .unwrap();
+    mux_a.shutdown();
+    mux_b.shutdown();
+    mux_a.wait_stopped().await;
+    mux_b.wait_stopped().await;
+}

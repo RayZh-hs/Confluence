@@ -1,6 +1,7 @@
 //! Safe key management helpers for [`ScopeKeypair`] persistence and zero-secret logging.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,15 @@ use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
 use crate::error::PolicyError;
+
+/// Upper bound in bytes read from a persisted keyfile (matches pre-allocated buffer capacity so
+/// `read_to_string` performs zero heap reallocations).
+const MAX_KEYFILE_BYTES: usize = 256;
+
+/// Maximum retries when allocating a unique sibling temp file for atomic key persistence.
+const MAX_TMP_CREATE_ATTEMPTS: usize = 64;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Pluggable persistence backend for [`ScopeKeypair`] identity material.
 ///
@@ -125,9 +135,11 @@ impl FileKeyStore {
             Err(err) => return Err(PolicyError::Io(err)),
         };
 
-        let mut buf = Zeroizing::new(String::new());
+        // Pre-allocate full bounded capacity so `read_to_string` never reallocates and frees
+        // unzeroized plaintext key prefixes on the heap.
+        let mut buf = Zeroizing::new(String::with_capacity(MAX_KEYFILE_BYTES));
         // Bound read size to avoid unbounded allocation on malformed files.
-        let mut limited = (&mut file).take(256);
+        let mut limited = (&mut file).take(MAX_KEYFILE_BYTES as u64);
         limited.read_to_string(&mut buf)?;
         let kp = ScopeKeypair::from_secret_hex(buf.as_str())
             .map_err(|_| PolicyError::KeyStore("invalid secret hex in keyfile".into()))?;
@@ -135,32 +147,86 @@ impl FileKeyStore {
     }
 
     fn write_locked(&self, keypair: &ScopeKeypair) -> Result<(), PolicyError> {
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                fs::create_dir_all(p)?;
+                p
+            }
+            _ => Path::new("."),
+        };
 
         let hex = keypair.to_secret_hex();
         let mut line = Zeroizing::new(String::with_capacity(hex.len() + 1));
         line.push_str(hex.as_str());
         line.push('\n');
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let pid = std::process::id();
+        let (mut file, tmp_path) = {
+            let mut created = None;
+            let mut last_err = None;
+            for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
+                let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let candidate = parent.join(format!(".tmp.{pid}.{seq}"));
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((f, candidate));
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(PolicyError::Io(err)),
+                }
+            }
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(PolicyError::Io(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            "failed to allocate unique temporary key file",
+                        )
+                    })));
+                }
+            }
+        };
+
+        let write_res = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Enforce 0600 on the open FD before writing any secret key bytes.
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(line.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        // Close FD before renaming and zeroize the plaintext buffer promptly.
+        drop(file);
+        drop(line);
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PolicyError::Io(err));
         }
 
-        let mut file = opts.open(&self.path)?;
-        file.write_all(line.as_bytes())?;
-        file.sync_all()?;
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PolicyError::Io(err));
+        }
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&self.path, perms)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
 
         tracing::debug!(
@@ -253,6 +319,91 @@ mod tests {
 
         let dbg = format!("{store:?}");
         assert!(!dbg.contains(kp1.to_secret_hex().as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sp06_file_key_store_atomic_0600_replace_and_no_stray_temps() {
+        let unique = format!(
+            "confluence-keystore-sp06-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scope.key");
+
+        // Pre-create a permissive 0644 file at the destination path.
+        fs::write(&path, b"stale-permissive-file\n").unwrap();
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+            meta.ino()
+        };
+
+        let store = FileKeyStore::new(&path);
+        let kp1 = ScopeKeypair::generate();
+        store.save(&kp1).unwrap();
+
+        #[cfg(unix)]
+        let ino_after_first = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_ne!(
+                meta.ino(),
+                orig_ino,
+                "save must atomically replace via rename rather than truncating in place"
+            );
+            meta.ino()
+        };
+
+        let loaded1 = store.load().unwrap().unwrap();
+        assert_eq!(loaded1.public_key(), kp1.public_key());
+        assert_eq!(loaded1.to_secret_hex().as_str(), kp1.to_secret_hex().as_str());
+
+        // Second save must also atomically replace and preserve round-trip fidelity.
+        let kp2 = ScopeKeypair::generate();
+        store.save(&kp2).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_ne!(meta.ino(), ino_after_first);
+        }
+        let loaded2 = store.load().unwrap().unwrap();
+        assert_eq!(loaded2.public_key(), kp2.public_key());
+
+        // Verify no stray temp files remain in the directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("scope.key")]);
+
+        // Verify failed rename cleans up its sibling temp file.
+        let dir_target = dir.join("cannot_overwrite_dir");
+        fs::create_dir(&dir_target).unwrap();
+        let bad_store = FileKeyStore::new(&dir_target);
+        assert!(bad_store.save(&kp2).is_err());
+        let mut entries_after_err: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        entries_after_err.sort();
+        assert_eq!(
+            entries_after_err,
+            vec![
+                std::ffi::OsString::from("cannot_overwrite_dir"),
+                std::ffi::OsString::from("scope.key"),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

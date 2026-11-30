@@ -143,6 +143,10 @@ pub(crate) fn bind_tcp_listener(
 
 /// Applies TCP keepalive (`SO_KEEPALIVE` + idle time) to a connected [`tokio::net::TcpStream`].
 ///
+/// Sub-second idle durations (including [`Duration::ZERO`]) are clamped up to `1 s` so kernels
+/// encoding `TCP_KEEPIDLE` / `TCP_KEEPALIVE` in positive whole seconds never reject the option
+/// with `EINVAL`.
+///
 /// When `keepalive` is `None`, explicitly clears `SO_KEEPALIVE` so wrapped sockets do not
 /// inherit prior keepalive configuration.
 #[cfg(feature = "tcp")]
@@ -153,7 +157,8 @@ pub(crate) fn configure_tcp_keepalive(
     let sock_ref = SockRef::from(stream);
     match keepalive {
         Some(idle) => {
-            let params = TcpKeepalive::new().with_time(idle);
+            let clamped_idle = idle.max(Duration::from_secs(1));
+            let params = TcpKeepalive::new().with_time(clamped_idle);
             if let Err(err) = sock_ref.set_tcp_keepalive(&params) {
                 if err.kind() != io::ErrorKind::Unsupported {
                     return Err(err);
@@ -630,6 +635,135 @@ fn ip_mtu_to_udp_payload(ip_mtu: u32, is_ipv4: bool) -> Option<u16> {
     Some(u16::try_from(payload).unwrap_or(u16::MAX))
 }
 
+/// Control-message buffer aligned to `align_of::<libc::cmsghdr>()` so `libc::CMSG_FIRSTHDR` /
+/// `libc::CMSG_NXTHDR` never dereference an unaligned `cmsghdr` pointer.
+#[cfg(all(feature = "udp", any(target_os = "linux", target_os = "android")))]
+#[repr(C)]
+struct CmsgBuf<const N: usize> {
+    _align: [libc::cmsghdr; 0],
+    bytes: [u8; N],
+}
+
+#[cfg(all(feature = "udp", any(target_os = "linux", target_os = "android")))]
+impl<const N: usize> CmsgBuf<N> {
+    const fn zeroed() -> Self {
+        Self {
+            _align: [],
+            bytes: [0u8; N],
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr()
+    }
+
+    const fn len(&self) -> usize {
+        N
+    }
+}
+
+#[cfg(all(feature = "udp", any(target_os = "linux", target_os = "android")))]
+#[allow(unsafe_code)]
+fn parse_errqueue_cmsgs(msg: &libc::msghdr, ctrl_buf_len: usize) -> Option<u16> {
+    if msg.msg_control.is_null() {
+        return None;
+    }
+    #[allow(clippy::useless_conversion)]
+    let raw_controllen = usize::try_from(msg.msg_controllen).unwrap_or(0);
+    let ctrl_len = raw_controllen.min(ctrl_buf_len);
+    let cmsghdr_size = core::mem::size_of::<libc::cmsghdr>();
+    let cmsghdr_align = core::mem::align_of::<libc::cmsghdr>();
+    let ctrl_start = msg.msg_control as usize;
+    if ctrl_len < cmsghdr_size || (ctrl_start % cmsghdr_align) != 0 {
+        return None;
+    }
+    let ctrl_end = ctrl_start.checked_add(ctrl_len)?;
+
+    // Build a clamped local `msghdr` copy so `CMSG_FIRSTHDR` / `CMSG_NXTHDR` strictly observe
+    // `ctrl_len <= ctrl_buf_len` even under `MSG_CTRUNC` or kernel truncation.
+    // SAFETY: `libc::msghdr` is a plain C POD struct where all-zero is a valid initial state
+    // before setting explicit control buffer pointer and bounded length.
+    let mut bounded_msg: libc::msghdr = unsafe { core::mem::zeroed() };
+    bounded_msg.msg_control = msg.msg_control;
+    #[allow(clippy::useless_conversion)]
+    {
+        bounded_msg.msg_controllen = ctrl_len.try_into().unwrap_or(0);
+    }
+
+    let mut extracted: Option<u16> = None;
+    // SAFETY: `bounded_msg.msg_control` is non-null, aligned to `align_of::<libc::cmsghdr>()`,
+    // and points to at least `ctrl_len` readable bytes initialized by `recvmsg`.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&bounded_msg) };
+    while !cmsg.is_null() {
+        let cmsg_addr = cmsg as usize;
+        if (cmsg_addr % cmsghdr_align) != 0
+            || cmsg_addr < ctrl_start
+            || cmsg_addr
+                .checked_add(cmsghdr_size)
+                .is_none_or(|hdr_end| hdr_end > ctrl_end)
+        {
+            break;
+        }
+
+        // SAFETY: `cmsg` is verified aligned to `align_of::<libc::cmsghdr>()` and
+        // `[cmsg_addr, cmsg_addr + size_of::<cmsghdr>())` lies strictly within
+        // `[ctrl_start, ctrl_end)`.
+        let hdr = unsafe { core::ptr::read(cmsg) };
+        #[allow(clippy::useless_conversion)]
+        let cmsg_len = usize::try_from(hdr.cmsg_len).unwrap_or(0);
+        if cmsg_len < cmsghdr_size {
+            break;
+        }
+        let cmsg_end = cmsg_addr.saturating_add(cmsg_len).min(ctrl_end);
+
+        let is_v4_err = hdr.cmsg_level == libc::IPPROTO_IP && hdr.cmsg_type == libc::IP_RECVERR;
+        let is_v6_err = hdr.cmsg_level == libc::IPPROTO_IPV6 && hdr.cmsg_type == libc::IPV6_RECVERR;
+        if is_v4_err || is_v6_err {
+            // SAFETY: `cmsg` is a verified aligned `cmsghdr` inside `[ctrl_start, ctrl_end)`.
+            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+            let data_addr = data_ptr as usize;
+            let ee_size = core::mem::size_of::<libc::sock_extended_err>();
+            if data_addr >= cmsg_addr
+                && data_addr
+                    .checked_add(ee_size)
+                    .is_some_and(|ee_end| ee_end <= cmsg_end)
+            {
+                // SAFETY: `cmsg_end <= ctrl_end` and
+                // `data_addr + size_of::<sock_extended_err>() <= cmsg_end` prove all bytes of
+                // `sock_extended_err` lie strictly within both the cmsg's `cmsg_len` and
+                // `ctrl_buf[..ctrl_len]`; `read_unaligned` avoids alignment assumptions on
+                // `CMSG_DATA`.
+                let ee =
+                    unsafe { core::ptr::read_unaligned(data_ptr.cast::<libc::sock_extended_err>()) };
+                if ee.ee_errno == (libc::EMSGSIZE as u32) && ee.ee_info > 0 {
+                    if let Some(payload_mtu) = ip_mtu_to_udp_payload(ee.ee_info, is_v4_err) {
+                        extracted = Some(match extracted {
+                            Some(prev) => prev.min(payload_mtu),
+                            None => payload_mtu,
+                        });
+                    }
+                }
+            }
+        }
+
+        // If this cmsg was truncated past `ctrl_end` (e.g. `MSG_CTRUNC`), no further cmsg can
+        // fit within `[ctrl_start, ctrl_end)`.
+        if cmsg_len > ctrl_end.saturating_sub(cmsg_addr) {
+            break;
+        }
+
+        // SAFETY: `bounded_msg` bounds `[ctrl_start, ctrl_end)`, and `cmsg` is aligned and
+        // strictly in-bounds with `cmsghdr_size <= cmsg_len <= ctrl_end - cmsg_addr`.
+        let next = unsafe { libc::CMSG_NXTHDR(&bounded_msg, cmsg) };
+        if !next.is_null() && (next as usize) <= cmsg_addr {
+            break;
+        }
+        cmsg = next;
+    }
+
+    extracted
+}
+
 /// Drains pending Linux `MSG_ERRQUEUE` entries on `socket` (bounded to avoid livelock) so
 /// transient ICMP errors (`ECONNREFUSED`, `EHOSTUNREACH`, etc.) do not keep epoll error
 /// notifications asserted.
@@ -646,19 +780,22 @@ pub(crate) fn drain_udp_errqueue(socket: &UdpSocket) {
                 iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
                 iov_len: data_buf.len(),
             };
-            let mut ctrl_buf = [0u8; 256];
+            let mut ctrl_buf = CmsgBuf::<256>::zeroed();
             // SAFETY: `libc::msghdr` is a plain C POD struct where all-zero is a valid initial
             // representation before setting explicit buffer pointers and lengths.
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
             msg.msg_iov = core::ptr::from_mut(&mut iov);
             msg.msg_iovlen = 1;
             msg.msg_control = ctrl_buf.as_mut_ptr().cast::<libc::c_void>();
-            msg.msg_controllen = ctrl_buf.len();
+            #[allow(clippy::useless_conversion)]
+            {
+                msg.msg_controllen = ctrl_buf.len().try_into().unwrap_or(0);
+            }
 
             // SAFETY:
             // - `fd` is a valid open UDP socket file descriptor borrowed from a live `UdpSocket`.
-            // - `msg` references stack-allocated writable `iov` and `ctrl_buf` valid for the
-            //   entire synchronous non-blocking `recvmsg(..., MSG_ERRQUEUE | MSG_DONTWAIT)` call.
+            // - `msg` references stack-allocated writable `iov` and `cmsghdr`-aligned `ctrl_buf`
+            //   valid for the entire synchronous non-blocking `recvmsg(..., MSG_ERRQUEUE | MSG_DONTWAIT)` call.
             let rc =
                 unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) };
             rc >= 0
@@ -709,7 +846,7 @@ pub(crate) fn extract_udp_path_mtu(socket: &UdpSocket, peer_addr: SocketAddr) ->
                 iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
                 iov_len: data_buf.len(),
             };
-            let mut ctrl_buf = [0u8; 512];
+            let mut ctrl_buf = CmsgBuf::<512>::zeroed();
             // SAFETY: `sockaddr_storage` and `msghdr` are plain C POD structs where zeroing is valid.
             let mut name: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
@@ -720,12 +857,16 @@ pub(crate) fn extract_udp_path_mtu(socket: &UdpSocket, peer_addr: SocketAddr) ->
             msg.msg_iov = core::ptr::from_mut(&mut iov);
             msg.msg_iovlen = 1;
             msg.msg_control = ctrl_buf.as_mut_ptr().cast::<libc::c_void>();
-            msg.msg_controllen = ctrl_buf.len();
+            #[allow(clippy::useless_conversion)]
+            {
+                msg.msg_controllen = ctrl_buf.len().try_into().unwrap_or(0);
+            }
 
             // SAFETY:
             // - `fd` is a valid open UDP socket file descriptor borrowed from a live `UdpSocket`.
-            // - `msg` points to valid, writable stack buffers (`name`, `iov`, `ctrl_buf`) sized
-            //   accurately for the duration of the synchronous non-blocking `recvmsg` call.
+            // - `msg` points to valid, writable stack buffers (`name`, `iov`, `cmsghdr`-aligned
+            //   `ctrl_buf`) sized accurately for the duration of the synchronous non-blocking
+            //   `recvmsg` call.
             let rc =
                 unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) };
             if rc < 0 {
@@ -742,50 +883,7 @@ pub(crate) fn extract_udp_path_mtu(socket: &UdpSocket, peer_addr: SocketAddr) ->
                 }
             }
 
-            let mut extracted: Option<u16> = None;
-            // SAFETY: `msg` was just populated by `recvmsg` over `ctrl_buf`; `CMSG_FIRSTHDR` and
-            // `CMSG_NXTHDR` walk strictly within `msg.msg_control[..msg.msg_controllen]`.
-            let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-            while !cmsg.is_null() {
-                // SAFETY: `cmsg` is non-null and points to a valid kernel-written `cmsghdr`
-                // inside `ctrl_buf`.
-                let hdr = unsafe { core::ptr::read_unaligned(cmsg) };
-                let is_v4_err =
-                    hdr.cmsg_level == libc::IPPROTO_IP && hdr.cmsg_type == libc::IP_RECVERR;
-                let is_v6_err =
-                    hdr.cmsg_level == libc::IPPROTO_IPV6 && hdr.cmsg_type == libc::IPV6_RECVERR;
-                if is_v4_err || is_v6_err {
-                    // SAFETY: `cmsg` is a valid control message header inside `ctrl_buf`.
-                    let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
-                    let data_offset = (data_ptr as usize).saturating_sub(cmsg as usize);
-                    #[allow(clippy::useless_conversion)]
-                    let cmsg_len = usize::try_from(hdr.cmsg_len).unwrap_or(0);
-                    if cmsg_len
-                        >= data_offset
-                            .saturating_add(core::mem::size_of::<libc::sock_extended_err>())
-                    {
-                        // SAFETY: `cmsg_len` guarantees at least `size_of::<sock_extended_err>()`
-                        // initialized bytes starting at `data_ptr`; `read_unaligned` avoids any
-                        // alignment assumption.
-                        let ee = unsafe {
-                            core::ptr::read_unaligned(data_ptr.cast::<libc::sock_extended_err>())
-                        };
-                        if ee.ee_errno == (libc::EMSGSIZE as u32) && ee.ee_info > 0 {
-                            if let Some(payload_mtu) = ip_mtu_to_udp_payload(ee.ee_info, is_v4_err)
-                            {
-                                extracted = Some(match extracted {
-                                    Some(prev) => prev.min(payload_mtu),
-                                    None => payload_mtu,
-                                });
-                            }
-                        }
-                    }
-                }
-                // SAFETY: `cmsg` is a valid pointer returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR` for `msg`.
-                cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
-            }
-
-            Some(extracted)
+            Some(parse_errqueue_cmsgs(&msg, ctrl_buf.len()))
         }
 
         for _ in 0..MAX_ERRQUEUE_DRAIN_PER_CALL {
@@ -953,5 +1051,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "tcp")]
+    #[tokio::test]
+    async fn su_05_configure_tcp_keepalive_clamps_zero_and_subsecond_durations() {
+        let listener = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), None, 16).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TokioTcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        // Zero and sub-second keepalive idle durations must clamp up to 1 s and never fail with
+        // EINVAL on OS kernels that encode TCP_KEEPIDLE/TCP_KEEPALIVE in positive whole seconds.
+        configure_tcp_keepalive(&server, Some(Duration::ZERO)).unwrap();
+        configure_tcp_keepalive(&server, Some(Duration::from_millis(250))).unwrap();
+        configure_tcp_keepalive(&server, Some(Duration::from_secs(15))).unwrap();
+        configure_tcp_keepalive(&server, None).unwrap();
+        drop(client);
+    }
+
+    #[cfg(all(feature = "udp", any(target_os = "linux", target_os = "android")))]
+    #[allow(unsafe_code)]
+    #[tokio::test]
+    async fn su_01_cmsg_buf_alignment_and_errqueue_parsing_safety() {
+        let align = core::mem::align_of::<libc::cmsghdr>();
+        assert!(core::mem::align_of::<CmsgBuf<256>>() >= align);
+        assert!(core::mem::align_of::<CmsgBuf<512>>() >= align);
+        assert_eq!(core::mem::offset_of!(CmsgBuf<256>, bytes), 0);
+        assert_eq!(core::mem::offset_of!(CmsgBuf<512>, bytes), 0);
+
+        // Stack-allocate alongside odd-sized variables to catch alignment regressions on stack.
+        let _pad1: u8 = 1;
+        let mut buf256 = CmsgBuf::<256>::zeroed();
+        let _pad2: [u8; 3] = [2, 3, 4];
+        let mut buf512 = CmsgBuf::<512>::zeroed();
+        assert_eq!((buf256.as_mut_ptr() as usize) % align, 0);
+        assert_eq!((buf512.as_mut_ptr() as usize) % align, 0);
+
+        // Build two chained cmsgs in `buf512`: an unrelated first cmsg followed by a valid IPv4
+        // `IP_RECVERR` `EMSGSIZE` entry so both `CMSG_FIRSTHDR` and `CMSG_NXTHDR` execute under
+        // debug alignment checks.
+        let ee_len_u32 = u32::try_from(core::mem::size_of::<libc::sock_extended_err>()).unwrap();
+        // SAFETY: `CMSG_SPACE` and `CMSG_LEN` are pure arithmetic ABI macros in `libc`.
+        let cmsg1_space = unsafe { libc::CMSG_SPACE(4) } as usize;
+        let cmsg1_len = unsafe { libc::CMSG_LEN(4) } as usize;
+        let cmsg2_space = unsafe { libc::CMSG_SPACE(ee_len_u32) } as usize;
+        let cmsg2_len = unsafe { libc::CMSG_LEN(ee_len_u32) } as usize;
+        assert!(cmsg1_space + cmsg2_space <= buf512.len());
+
+        // SAFETY: `libc::msghdr` and `libc::sock_extended_err` are plain C POD structs.
+        let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+        msg.msg_control = buf512.as_mut_ptr().cast::<libc::c_void>();
+        #[allow(clippy::useless_conversion)]
+        {
+            msg.msg_controllen = (cmsg1_space + cmsg2_space).try_into().unwrap();
+        }
+
+        // SAFETY: `buf512` is `cmsghdr`-aligned and sized for both control messages.
+        let first = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        assert!(!first.is_null());
+        assert_eq!((first as usize) % align, 0);
+        unsafe {
+            #[allow(clippy::useless_conversion)]
+            {
+                (*first).cmsg_len = cmsg1_len.try_into().unwrap();
+            }
+            (*first).cmsg_level = libc::SOL_SOCKET;
+            (*first).cmsg_type = libc::SO_ERROR;
+        }
+
+        // SAFETY: `first` is initialized inside `msg.msg_control[..msg.msg_controllen]`.
+        let second = unsafe { libc::CMSG_NXTHDR(&msg, first) };
+        assert!(!second.is_null());
+        assert_eq!((second as usize) % align, 0);
+        unsafe {
+            #[allow(clippy::useless_conversion)]
+            {
+                (*second).cmsg_len = cmsg2_len.try_into().unwrap();
+            }
+            (*second).cmsg_level = libc::IPPROTO_IP;
+            (*second).cmsg_type = libc::IP_RECVERR;
+            let mut ee: libc::sock_extended_err = core::mem::zeroed();
+            ee.ee_errno = libc::EMSGSIZE as u32;
+            ee.ee_info = 1280;
+            core::ptr::write_unaligned(
+                libc::CMSG_DATA(second).cast::<libc::sock_extended_err>(),
+                ee,
+            );
+        }
+
+        // Valid chained cmsg yields 1280 - 28 = 1252 UDP payload MTU.
+        assert_eq!(parse_errqueue_cmsgs(&msg, buf512.len()), Some(1252));
+
+        // Truncated `msg_controllen` (simulating `MSG_CTRUNC` mid-`sock_extended_err`) must return
+        // `None` safely without reading past `msg_controllen`.
+        #[allow(clippy::useless_conversion)]
+        {
+            msg.msg_controllen = (cmsg1_space + cmsg2_len - 4).try_into().unwrap();
+        }
+        assert_eq!(parse_errqueue_cmsgs(&msg, buf512.len()), None);
+
+        // Truncated `cmsg_len` shorter than `sock_extended_err` must also return `None` safely.
+        #[allow(clippy::useless_conversion)]
+        {
+            msg.msg_controllen = (cmsg1_space + cmsg2_space).try_into().unwrap();
+            unsafe {
+                (*second).cmsg_len = (core::mem::size_of::<libc::cmsghdr>() + 4)
+                    .try_into()
+                    .unwrap();
+            }
+        }
+        assert_eq!(parse_errqueue_cmsgs(&msg, buf512.len()), None);
+
+        // Exercise real kernel `MSG_ERRQUEUE` population (`ECONNREFUSED` via loopback closed port)
+        // through `extract_udp_path_mtu` and `drain_udp_errqueue` with zero alignment UB.
+        let closed_port = {
+            let tmp = bind_udp_socket("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            tmp.local_addr().unwrap()
+        };
+        let sock = bind_udp_socket("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let local = sock.local_addr().unwrap();
+        configure_udp_df(&sock, local).unwrap();
+        configure_udp_recverr(&sock, local).unwrap();
+        let _ = sock.try_send_to(b"probe", closed_port);
+        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        // Real `IP_RECVERR` (`ECONNREFUSED`) entry walked safely; not `EMSGSIZE` so returns `None`.
+        assert_eq!(extract_udp_path_mtu(&sock, closed_port), None);
+        let _ = sock.try_send_to(b"probe2", closed_port);
+        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        drain_udp_errqueue(&sock);
     }
 }

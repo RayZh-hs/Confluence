@@ -979,6 +979,171 @@ unknown_field = 123
         assert!(!disp.contains("LEAK_TEST_SECRET_999"));
         assert!(!dbg.contains("LEAK_TEST_SECRET_999"));
     }
+
+    #[test]
+    fn sp05_acl_reload_reordering_deny_ahead_of_allow_emits_revocations() {
+        let tr = TestRuntime::new();
+        let alice = PublicKey::from_bytes([0xA1u8; 32]);
+        let bob = PublicKey::from_bytes([0xB2u8; 32]);
+        let ep = TargetMatch::stream_endpoint("echo");
+
+        // 1. Swapping [Allow(alice, ep), Deny(alice, ep)] -> [Deny(alice, ep), Allow(alice, ep)]
+        //    must emit Revocation::Peer(alice).
+        let acl = AclAuthorizer::new(
+            AclTable::new(vec![
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::deny(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        let mut rx = acl.revocation_stream();
+
+        let alice_req = AuthRequest::new(
+            alice,
+            TargetRef::Endpoint {
+                name: "echo",
+                plane: Plane::Stream,
+            },
+            &[],
+            false,
+            SessionId::next(),
+            PublicationId::next(),
+        );
+        assert!(
+            tr.spawner
+                .try_block_on(acl.authorize(alice_req))
+                .unwrap()
+                .is_ok()
+        );
+
+        acl.reload(
+            AclTable::new(vec![
+                AclRule::deny(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            tr.spawner.try_block_on(rx.recv()),
+            Some(Ok(Revocation::Peer(alice)))
+        );
+        assert_eq!(tr.spawner.try_block_on(rx.recv()), None);
+        assert_eq!(
+            tr.spawner
+                .try_block_on(acl.authorize(alice_req))
+                .unwrap()
+                .unwrap_err(),
+            AuthDenied::Denied
+        );
+
+        // Identical reload must NOT emit spurious revocations.
+        acl.reload(
+            AclTable::new(vec![
+                AclRule::deny(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(tr.spawner.try_block_on(rx.recv()), None);
+
+        // Relaxing order [Deny(alice, ep), Allow(alice, ep)] -> [Allow(alice, ep), Deny(alice, ep)]
+        // must NOT emit spurious revocations.
+        acl.reload(
+            AclTable::new(vec![
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::deny(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(tr.spawner.try_block_on(rx.recv()), None);
+
+        // 2. Swapping [Allow(alice, ep), Deny(Any, AnyEndpoint)] ->
+        //    [Deny(Any, AnyEndpoint), Allow(alice, ep)] must emit Revocation::All.
+        let acl_wild = AclAuthorizer::new(
+            AclTable::new(vec![
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::deny(PeerMatch::Any, TargetMatch::any_endpoint(None)),
+            ])
+            .unwrap(),
+        );
+        let mut rx_wild = acl_wild.revocation_stream();
+
+        acl_wild.reload(
+            AclTable::new(vec![
+                AclRule::deny(PeerMatch::Any, TargetMatch::any_endpoint(None)),
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            tr.spawner.try_block_on(rx_wild.recv()),
+            Some(Ok(Revocation::All))
+        );
+        assert_eq!(tr.spawner.try_block_on(rx_wild.recv()), None);
+
+        // Identical reload emits zero revocations.
+        acl_wild.reload(
+            AclTable::new(vec![
+                AclRule::deny(PeerMatch::Any, TargetMatch::any_endpoint(None)),
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(tr.spawner.try_block_on(rx_wild.recv()), None);
+
+        // 3. Reordering disjoint rules [Allow(alice, ep), Deny(bob, ep)] ->
+        //    [Deny(bob, ep), Allow(alice, ep)] must NOT emit spurious revocations.
+        let acl_disjoint = AclAuthorizer::new(
+            AclTable::new(vec![
+                AclRule::allow(PeerMatch::Exact(alice), ep.clone()),
+                AclRule::deny(PeerMatch::Exact(bob), ep.clone()),
+            ])
+            .unwrap(),
+        );
+        let mut rx_disjoint = acl_disjoint.revocation_stream();
+        acl_disjoint.reload(
+            AclTable::new(vec![
+                AclRule::deny(PeerMatch::Exact(bob), ep.clone()),
+                AclRule::allow(PeerMatch::Exact(alice), ep),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(tr.spawner.try_block_on(rx_disjoint.recv()), None);
+
+        // 4. Transit prefix shadowed by reordered exact transit Deny emits targeted Transit revocation.
+        let acl_transit = AclAuthorizer::new(
+            AclTable::new(vec![
+                AclRule::allow(
+                    PeerMatch::Any,
+                    TargetMatch::transit_prefix("relay/", Some(Plane::Stream)),
+                ),
+                AclRule::deny(
+                    PeerMatch::Any,
+                    TargetMatch::transit_exact("relay/bob", Some(Plane::Stream)),
+                ),
+            ])
+            .unwrap(),
+        );
+        let mut rx_transit = acl_transit.revocation_stream();
+        acl_transit.reload(
+            AclTable::new(vec![
+                AclRule::deny(
+                    PeerMatch::Any,
+                    TargetMatch::transit_exact("relay/bob", Some(Plane::Stream)),
+                ),
+                AclRule::allow(
+                    PeerMatch::Any,
+                    TargetMatch::transit_prefix("relay/", Some(Plane::Stream)),
+                ),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            tr.spawner.try_block_on(rx_transit.recv()),
+            Some(Ok(Revocation::Transit("relay/bob".into())))
+        );
+        assert_eq!(tr.spawner.try_block_on(rx_transit.recv()), None);
+    }
 }
 
 #[cfg(feature = "qos")]
@@ -1313,6 +1478,262 @@ mod qos_tests {
         tr.clock.advance(Duration::from_millis(100));
         tr.spawner.drive_until_idle();
         assert_eq!(qos.session_limiter().tracked_keys(), 0);
+        assert_eq!(qos.tier_limiter().tracked_keys(), 0);
+    }
+
+    #[test]
+    fn sp04_qos_tier_limiter_allows_same_session_renewal_at_tier_capacity() {
+        struct SimpleAllow;
+        impl Authorizer for SimpleAllow {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                Box::pin(async { Ok(Lease::new(Duration::from_secs(30))) })
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let active_tier = Arc::new(AtomicUsize::new(1));
+        let tier_c = Arc::clone(&active_tier);
+        let qos = QosAuthorizer::with_policy(
+            SimpleAllow,
+            Arc::clone(&tr.runtime.clock),
+            move |_req, _lease| {
+                let tier_id = tier_c.load(Ordering::Acquire) as u16;
+                Some(
+                    QosDecision::per_session(QosLimits::new())
+                        .with_tier_entitlement(TierEntitlement::new(tier_id, 1)),
+                )
+            },
+        );
+
+        let peer = PublicKey::from_bytes([0x44u8; 32]);
+        let sid1 = SessionId::next();
+        let sid2 = SessionId::next();
+        let pid = PublicationId::next();
+
+        let mk_req = |sid: SessionId, is_renewal: bool| {
+            AuthRequest::new(
+                peer,
+                TargetRef::Endpoint {
+                    name: "ep",
+                    plane: Plane::Stream,
+                },
+                &[],
+                is_renewal,
+                sid,
+                pid,
+            )
+        };
+
+        // 1. Initial authorization claims the sole slot in tier 1 (max_concurrent_leases = 1).
+        let lease1 = tr
+            .spawner
+            .try_block_on(qos.authorize(mk_req(sid1, false)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+        assert_eq!(qos.tier_limiter().total_active(), 1);
+
+        // 2. While lease1.lease_guards is still alive (exact Core LeaseHandle renewal window),
+        //    same-session renewal on tier 1 MUST succeed without self-blocking!
+        let lease1_renewed = tr
+            .spawner
+            .try_block_on(qos.authorize(mk_req(sid1, true)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+        assert_eq!(qos.tier_limiter().total_active(), 1);
+
+        // 3. A second distinct SessionId on tier 1 MUST be rejected with AuthDenied::Busy.
+        assert_eq!(
+            tr.spawner
+                .try_block_on(qos.authorize(mk_req(sid2, false)))
+                .unwrap()
+                .unwrap_err(),
+            AuthDenied::Busy
+        );
+
+        // 4. Retiring the prior epoch guard keeps sid1 active in tier 1 and tier 1 still full.
+        drop(lease1);
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+        assert_eq!(
+            tr.spawner
+                .try_block_on(qos.authorize(mk_req(sid2, false)))
+                .unwrap()
+                .unwrap_err(),
+            AuthDenied::Busy
+        );
+
+        // 5. Switching sid1 from tier 1 -> tier 2 (capacity 1) succeeds while prior tier 1 guard
+        //    is still held, and retiring tier 1 frees tier 1 for sid2.
+        active_tier.store(2, Ordering::Release);
+        let lease1_tier2 = tr
+            .spawner
+            .try_block_on(qos.authorize(mk_req(sid1, true)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+        assert_eq!(qos.tier_limiter().active_count(&2), 1);
+        assert_eq!(qos.tier_limiter().total_active(), 2);
+
+        // Drop retired tier 1 guard -> tier 1 drops to 0 while tier 2 stays 1.
+        drop(lease1_renewed);
+        assert_eq!(qos.tier_limiter().active_count(&1), 0);
+        assert_eq!(qos.tier_limiter().active_count(&2), 1);
+        assert_eq!(qos.tier_limiter().tracked_keys(), 1);
+
+        // Now sid2 can acquire tier 1!
+        active_tier.store(1, Ordering::Release);
+        let lease2_tier1 = tr
+            .spawner
+            .try_block_on(qos.authorize(mk_req(sid2, false)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+        assert_eq!(qos.tier_limiter().active_count(&2), 1);
+
+        // 6. Dropping all remaining guards restores capacity and tracked keys to 0.
+        drop(lease1_tier2);
+        drop(lease2_tier1);
+        assert_eq!(qos.tier_limiter().active_count(&1), 0);
+        assert_eq!(qos.tier_limiter().active_count(&2), 0);
+        assert_eq!(qos.tier_limiter().tracked_keys(), 0);
+        assert_eq!(qos.tier_limiter().total_active(), 0);
+    }
+
+    #[test]
+    fn sp04_scope_instance_in_band_renewal_succeeds_at_100_percent_tier_capacity() {
+        struct EchoEp(TestRuntime);
+        impl StreamEndpointHandler for EchoEp {
+            fn open(
+                &self,
+                _auth: confluence_core::auth::SessionAuth,
+            ) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+                let spawner = Arc::clone(&self.0.runtime.spawner);
+                Box::pin(async move {
+                    let pair = MemoryStreamPair::pair(16_384);
+                    let (mut r, mut w) = pair.b.into_halves();
+                    spawner.spawn(Box::pin(async move {
+                        let mut buf = [0u8; 32];
+                        while let Ok(n) = r.read(&mut buf).await {
+                            if n == 0 {
+                                let _ = w.shutdown().await;
+                                break;
+                            }
+                            if w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                    Ok(BoxedStream::from_stream(pair.a))
+                })
+            }
+        }
+
+        struct ShortLeaseAllow;
+        impl Authorizer for ShortLeaseAllow {
+            fn authorize<'a>(
+                &'a self,
+                _req: AuthRequest<'a>,
+            ) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+                Box::pin(async { Ok(Lease::new(Duration::from_secs(10))) })
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let renewals_seen = Arc::new(AtomicUsize::new(0));
+        let renewals_c = Arc::clone(&renewals_seen);
+
+        // Fixed tier 1 with max_concurrent_leases = 1 (100% full with a single active session).
+        let qos = Arc::new(QosAuthorizer::with_policy(
+            ShortLeaseAllow,
+            Arc::clone(&tr.runtime.clock),
+            move |req, _lease| {
+                if req.is_renewal {
+                    renewals_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(
+                    QosDecision::per_session(QosLimits::new())
+                        .with_tier_entitlement(TierEntitlement::new(1, 1)),
+                )
+            },
+        ));
+
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::clone(&qos) as Arc<dyn Authorizer>)
+            .build();
+        let _ep = dest
+            .publish_stream_endpoint("echo", Arc::new(EchoEp(tr.clone())))
+            .unwrap();
+
+        let node = Node::builder(tr.runtime.clone()).build();
+        node.add_scope(Arc::clone(&dest)).unwrap();
+        let (carrier, listener, _mtu) = memory_stream_channel(16_384);
+        origin.register_stream_carrier("mem", carrier).unwrap();
+        let node_srv = Arc::clone(&node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = node_srv.serve_stream_listener(listener).await;
+        }));
+
+        let st_holder = Arc::new(parking_lot::Mutex::new(None));
+        let st_c = Arc::clone(&st_holder);
+        let dest_pk = dest.public_key();
+        let origin_c = Arc::clone(&origin);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let path = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+            let st = origin_c
+                .dial_stream_via(dest_pk, "echo", path)
+                .await
+                .unwrap();
+            *st_c.lock() = Some(st);
+        }));
+        tr.spawner.drive_until_idle();
+        assert!(st_holder.lock().is_some());
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+
+        // Second concurrent session on tier 1 must be rejected with CoreError::Busy.
+        let second_err = Arc::new(parking_lot::Mutex::new(None));
+        let se_c = Arc::clone(&second_err);
+        let origin_c2 = Arc::clone(&origin);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let path = ExplicitPath::direct(2, "mem", b"dest".to_vec());
+            let res = origin_c2.dial_stream_via(dest_pk, "echo", path).await;
+            *se_c.lock() = Some(res.unwrap_err());
+        }));
+        tr.spawner.drive_until_idle();
+        assert_eq!(*second_err.lock(), Some(CoreError::Busy));
+
+        // Advance past 80% of 10s TTL (8.5s) -> in-band renewal on tier 1 at 100% capacity
+        // must succeed rather than self-blocking with Busy!
+        tr.clock.advance(Duration::from_millis(8_500));
+        tr.spawner.drive_until_idle();
+        assert!(
+            renewals_seen.load(Ordering::SeqCst) >= 1,
+            "expected in-band renewal to execute"
+        );
+        assert_eq!(qos.tier_limiter().active_count(&1), 1);
+
+        // Advance past original 10s lease expiry (to 12s total) -> stream must remain healthy!
+        tr.clock.advance(Duration::from_millis(3_500));
+        tr.spawner.drive_until_idle();
+        let mut st = st_holder.lock().take().unwrap();
+        let echo_ok = tr.spawner.try_block_on(async {
+            st.write_all(b"live").await?;
+            let mut buf = [0u8; 4];
+            st.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"live");
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(echo_ok, Some(Ok(())));
+
+        // Closing stream restores tier capacity to 0.
+        drop(st);
+        tr.clock.advance(Duration::from_millis(100));
+        tr.spawner.drive_until_idle();
+        assert_eq!(qos.tier_limiter().active_count(&1), 0);
         assert_eq!(qos.tier_limiter().tracked_keys(), 0);
     }
 }

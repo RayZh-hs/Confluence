@@ -1061,7 +1061,8 @@ impl AclAuthorizer {
     }
 
     /// Atomically replaces the active [`AclTable`] and emits targeted [`Revocation`] events for
-    /// any newly added `Deny` rules or removed/narrowed `Allow` rules.
+    /// any newly added `Deny` rules, reordered `Deny` rules that now shadow previously allowed
+    /// rules, or removed/narrowed `Allow` rules.
     pub fn reload(&self, new_table: AclTable) {
         let new_arc = Arc::new(new_table);
         let old_arc = {
@@ -1120,38 +1121,162 @@ impl AclAuthorizer {
     }
 }
 
+fn planes_may_overlap(a: Option<Plane>, b: Option<Plane>) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => true,
+    }
+}
+
+fn peer_may_overlap(a: PeerMatch, b: PeerMatch) -> bool {
+    match (a, b) {
+        (PeerMatch::Exact(pa), PeerMatch::Exact(pb)) => pa == pb,
+        _ => true,
+    }
+}
+
+fn target_may_overlap(a: &TargetMatch, b: &TargetMatch) -> bool {
+    match (a, b) {
+        (
+            TargetMatch::Endpoint {
+                name: na,
+                plane: pa,
+            },
+            TargetMatch::Endpoint {
+                name: nb,
+                plane: pb,
+            },
+        ) => planes_may_overlap(*pa, *pb) && na == nb,
+        (TargetMatch::Endpoint { plane: pa, .. }, TargetMatch::AnyEndpoint(pb))
+        | (TargetMatch::AnyEndpoint(pa), TargetMatch::Endpoint { plane: pb, .. })
+        | (TargetMatch::AnyEndpoint(pa), TargetMatch::AnyEndpoint(pb)) => {
+            planes_may_overlap(*pa, *pb)
+        }
+        (
+            TargetMatch::TransitExact {
+                name: na,
+                plane: pa,
+            },
+            TargetMatch::TransitExact {
+                name: nb,
+                plane: pb,
+            },
+        ) => planes_may_overlap(*pa, *pb) && na == nb,
+        (
+            TargetMatch::TransitExact { name, plane: pa },
+            TargetMatch::TransitPrefix { prefix, plane: pb },
+        )
+        | (
+            TargetMatch::TransitPrefix { prefix, plane: pa },
+            TargetMatch::TransitExact { name, plane: pb },
+        ) => {
+            planes_may_overlap(*pa, *pb)
+                && name.starts_with(prefix.as_str())
+                && name.len() > prefix.len()
+        }
+        (
+            TargetMatch::TransitPrefix {
+                prefix: pa_pfx,
+                plane: pa,
+            },
+            TargetMatch::TransitPrefix {
+                prefix: pb_pfx,
+                plane: pb,
+            },
+        ) => {
+            planes_may_overlap(*pa, *pb)
+                && (pa_pfx.starts_with(pb_pfx.as_str()) || pb_pfx.starts_with(pa_pfx.as_str()))
+        }
+        (TargetMatch::AnyTransit(pa), TargetMatch::TransitExact { plane: pb, .. })
+        | (TargetMatch::TransitExact { plane: pa, .. }, TargetMatch::AnyTransit(pb))
+        | (TargetMatch::AnyTransit(pa), TargetMatch::TransitPrefix { plane: pb, .. })
+        | (TargetMatch::TransitPrefix { plane: pa, .. }, TargetMatch::AnyTransit(pb))
+        | (TargetMatch::AnyTransit(pa), TargetMatch::AnyTransit(pb)) => {
+            planes_may_overlap(*pa, *pb)
+        }
+        _ => false,
+    }
+}
+
+fn rules_may_overlap(a: &AclRule, b: &AclRule) -> bool {
+    if !peer_may_overlap(a.peer, b.peer) || !target_may_overlap(&a.target, &b.target) {
+        return false;
+    }
+    if let (Some(pa), Some(pb)) = (a.publication_id, b.publication_id) {
+        if pa != pb {
+            return false;
+        }
+    }
+    if let (Some(ca), Some(cb)) = (&a.required_credential, &b.required_credential) {
+        if ca != cb {
+            return false;
+        }
+    }
+    true
+}
+
 fn compute_reload_revocations(old: &AclTable, new: &AclTable) -> Vec<Revocation> {
     let mut events = Vec::new();
     let mut seen = HashSet::new();
 
-    // Any newly introduced Deny rule could shadow previously allowed sessions -> emit targeted
-    // revocation (or All for wildcards).
-    for new_rule in new.rules() {
-        if new_rule.effect == AclEffect::Deny
-            && !old.rules().iter().any(|r| r.policy_equivalent(new_rule))
-        {
-            let ev = revocation_for_rule(&new_rule.peer, &new_rule.target);
-            if matches!(ev, Revocation::All) {
-                return vec![Revocation::All];
-            }
-            if seen.insert(ev.clone()) {
-                events.push(ev);
-            }
+    let mut record = |ev: Revocation| -> bool {
+        if matches!(ev, Revocation::All) {
+            return true;
+        }
+        if seen.insert(ev.clone()) {
+            events.push(ev);
+        }
+        false
+    };
+
+    // Track Deny rules in `new` that already existed in `old` as `(new_idx, earliest_old_idx)`
+    // so we can detect first-match shadowing introduced by reordering a Deny ahead of an Allow.
+    let mut existing_denies_in_new = Vec::new();
+
+    // 1. Any newly introduced Deny rule could shadow previously allowed sessions -> emit targeted
+    //    revocation (or All for wildcards).
+    for (new_idx, new_rule) in new.rules().iter().enumerate() {
+        if new_rule.effect != AclEffect::Deny {
+            continue;
+        }
+        if let Some(old_idx) = old.rules().iter().position(|r| r.policy_equivalent(new_rule)) {
+            existing_denies_in_new.push((new_idx, old_idx));
+        } else if record(revocation_for_rule(&new_rule.peer, &new_rule.target)) {
+            return vec![Revocation::All];
         }
     }
 
-    // Any previously allowed rule that is no longer present (or has been tightened) triggers
-    // targeted revocation.
-    for old_rule in old.rules() {
-        if old_rule.effect == AclEffect::Allow
-            && !new.rules().iter().any(|r| r.policy_equivalent(old_rule))
-        {
-            let ev = revocation_for_rule(&old_rule.peer, &old_rule.target);
-            if matches!(ev, Revocation::All) {
+    // 2. For every previously allowed rule:
+    //    - If it is no longer present (removed or tightened), emit targeted revocation.
+    //    - If an equivalent Allow rule remains at earliest index `new_a`, check whether any
+    //      existing overlapping Deny rule now precedes `new_a` in `new` without already
+    //      preceding this Allow rule in `old`.
+    for (old_idx, old_rule) in old.rules().iter().enumerate() {
+        if old_rule.effect != AclEffect::Allow {
+            continue;
+        }
+        let Some(new_a) = new
+            .rules()
+            .iter()
+            .position(|r| r.policy_equivalent(old_rule))
+        else {
+            if record(revocation_for_rule(&old_rule.peer, &old_rule.target)) {
                 return vec![Revocation::All];
             }
-            if seen.insert(ev.clone()) {
-                events.push(ev);
+            continue;
+        };
+
+        for &(new_d, old_d) in &existing_denies_in_new {
+            if new_d >= new_a {
+                break;
+            }
+            if old_d > old_idx {
+                let deny = &new.rules()[new_d];
+                if rules_may_overlap(deny, old_rule)
+                    && record(revocation_for_rule(&deny.peer, &deny.target))
+                {
+                    return vec![Revocation::All];
+                }
             }
         }
     }

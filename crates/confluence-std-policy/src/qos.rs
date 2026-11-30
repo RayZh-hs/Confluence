@@ -459,13 +459,32 @@ impl TrafficGate for PairedTrafficGate {
 // ConcurrencyLimiter & RAII SessionSlot / TierSlot
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct KeySlots {
+    plain: usize,
+    sessions: HashMap<(SessionId, PublicationId), usize>,
+}
+
+impl KeySlots {
+    fn active_count(&self) -> usize {
+        self.plain.saturating_add(self.sessions.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.plain == 0 && self.sessions.is_empty()
+    }
+}
+
 struct LimiterInner<K> {
     max_keys: usize,
-    counts: Mutex<HashMap<K, usize>>,
+    counts: Mutex<HashMap<K, KeySlots>>,
 }
 
 /// Bounded per-key concurrency limiter issuing RAII [`SessionSlot`] permits.
 ///
+/// Supports both plain per-key slots ([`Self::try_acquire`]) and session-aware epoch slots
+/// ([`Self::try_acquire_epoch`]), where `limit` bounds the number of distinct active
+/// `(SessionId, PublicationId)` sessions so same-key in-band renewals never self-block at capacity.
 /// Automatically removes zero-count map entries on [`SessionSlot::drop`] so memory stays bounded
 /// to currently active keys.
 pub struct ConcurrencyLimiter<K: Eq + Hash + Clone + Send + Sync + 'static> {
@@ -513,28 +532,91 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> ConcurrencyLimiter<K> {
             return Err(AuthDenied::Busy);
         }
         let mut counts = self.inner.counts.lock();
-        if let Some(current) = counts.get_mut(&key) {
-            if *current >= limit {
+        if let Some(entry) = counts.get_mut(&key) {
+            if entry.active_count() >= limit {
                 return Err(AuthDenied::Busy);
             }
-            *current += 1;
+            entry.plain = entry.plain.checked_add(1).ok_or(AuthDenied::Busy)?;
         } else {
             if counts.len() >= self.inner.max_keys {
                 return Err(AuthDenied::Busy);
             }
-            counts.insert(key.clone(), 1);
+            counts.insert(
+                key.clone(),
+                KeySlots {
+                    plain: 1,
+                    sessions: HashMap::new(),
+                },
+            );
         }
         drop(counts);
         Ok(SessionSlot {
             inner: Arc::clone(&self.inner),
             key: Some(key),
+            session: None,
         })
     }
 
-    /// Returns the number of currently active slots held for `key`.
+    /// Attempts to acquire an epoch-scoped concurrency slot for `(session_id, publication_id)`
+    /// under `key`, bounding the number of distinct active sessions in `key` by `limit`.
+    ///
+    /// If `(session_id, publication_id)` already holds an active epoch in `key`, its per-session
+    /// epoch reference count is incremented without consuming an additional slot so same-key
+    /// in-band renewals succeed at 100% capacity while Core retains the prior epoch's
+    /// [`SessionGuard`] until renewal commits.
+    ///
+    /// Fails closed with [`AuthDenied::Busy`] when `limit == 0`, when `key` has reached `limit`
+    /// distinct active sessions (and `(session_id, publication_id)` is not already active in
+    /// `key`), or when inserting a new key would exceed `max_keys`.
+    pub fn try_acquire_epoch(
+        &self,
+        key: K,
+        session_id: SessionId,
+        publication_id: PublicationId,
+        limit: usize,
+    ) -> Result<SessionSlot<K>, AuthDenied> {
+        if limit == 0 {
+            return Err(AuthDenied::Busy);
+        }
+        let session_key = (session_id, publication_id);
+        let mut counts = self.inner.counts.lock();
+        if let Some(entry) = counts.get_mut(&key) {
+            if let Some(epochs) = entry.sessions.get_mut(&session_key) {
+                *epochs = epochs.checked_add(1).ok_or(AuthDenied::Busy)?;
+            } else {
+                if entry.active_count() >= limit {
+                    return Err(AuthDenied::Busy);
+                }
+                entry.sessions.insert(session_key, 1);
+            }
+        } else {
+            if counts.len() >= self.inner.max_keys {
+                return Err(AuthDenied::Busy);
+            }
+            let mut sessions = HashMap::with_capacity(1);
+            sessions.insert(session_key, 1);
+            counts.insert(
+                key.clone(),
+                KeySlots { plain: 0, sessions },
+            );
+        }
+        drop(counts);
+        Ok(SessionSlot {
+            inner: Arc::clone(&self.inner),
+            key: Some(key),
+            session: Some(session_key),
+        })
+    }
+
+    /// Returns the number of currently active slots (distinct active sessions for epoch-scoped
+    /// keys) held for `key`.
     #[must_use]
     pub fn active_count(&self, key: &K) -> usize {
-        self.inner.counts.lock().get(key).copied().unwrap_or(0)
+        self.inner
+            .counts
+            .lock()
+            .get(key)
+            .map_or(0, KeySlots::active_count)
     }
 
     /// Returns the number of distinct keys currently tracked (zero-count entries are removed).
@@ -546,7 +628,12 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> ConcurrencyLimiter<K> {
     /// Returns the sum of active slots across all keys.
     #[must_use]
     pub fn total_active(&self) -> usize {
-        self.inner.counts.lock().values().sum()
+        self.inner
+            .counts
+            .lock()
+            .values()
+            .map(KeySlots::active_count)
+            .sum()
     }
 }
 
@@ -560,22 +647,36 @@ impl<K: Eq + Hash + Clone + Send + Sync + 'static> fmt::Debug for ConcurrencyLim
     }
 }
 
-/// RAII concurrency permit returned by [`ConcurrencyLimiter::try_acquire`].
+/// RAII concurrency permit returned by [`ConcurrencyLimiter::try_acquire`] or
+/// [`ConcurrencyLimiter::try_acquire_epoch`].
 ///
 /// Implements [`SessionGuard`] via Core's blanket impl. Dropping the slot decrements the key's
-/// active counter and removes zero-count entries immediately.
+/// (or session's epoch) active counter and removes zero-count entries immediately.
 pub struct SessionSlot<K: Eq + Hash + Clone + Send + Sync + 'static> {
     inner: Arc<LimiterInner<K>>,
     key: Option<K>,
+    session: Option<(SessionId, PublicationId)>,
 }
 
 impl<K: Eq + Hash + Clone + Send + Sync + 'static> Drop for SessionSlot<K> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             let mut counts = self.inner.counts.lock();
-            if let Some(count) = counts.get_mut(&key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(entry) = counts.get_mut(&key) {
+                match self.session.take() {
+                    Some(session_key) => {
+                        if let Some(epochs) = entry.sessions.get_mut(&session_key) {
+                            *epochs = epochs.saturating_sub(1);
+                            if *epochs == 0 {
+                                entry.sessions.remove(&session_key);
+                            }
+                        }
+                    }
+                    None => {
+                        entry.plain = entry.plain.saturating_sub(1);
+                    }
+                }
+                if entry.is_empty() {
                     counts.remove(&key);
                 }
             }
@@ -869,10 +970,15 @@ impl<A: Authorizer> Authorizer for QosAuthorizer<A> {
             // 2. Epoch-scoped tier entitlement (`Lease::with_lease_guard`), acquired on BOTH
             //    initial setup and renewal so Core swaps retired epoch permits atomically on
             //    committed renewal (and drops uncommitted ones immediately on failed renewal).
+            //    Session-aware epoch refcounting prevents same-tier renewals from self-blocking
+            //    against the session's own live prior epoch guard at 100% tier capacity.
             if let Some(tier) = decision.tier_entitlement {
-                let tier_slot = self
-                    .tier_limiter
-                    .try_acquire(tier.tier_id, tier.max_concurrent_leases)?;
+                let tier_slot = self.tier_limiter.try_acquire_epoch(
+                    tier.tier_id,
+                    fwd.session_id,
+                    fwd.publication_id,
+                    tier.max_concurrent_leases,
+                )?;
                 lease = lease.with_lease_guard(tier_slot);
             }
             if let Some(extra) = decision.extra_lease_guard {

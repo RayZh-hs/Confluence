@@ -517,16 +517,17 @@ where
         match next_accept().await {
             Ok((stream, peer_addr)) => match configure(stream, peer_addr) {
                 Ok(channel) => return Ok(channel),
-                Err(
-                    CoreError::UnexpectedEof
-                    | CoreError::WouldBlock
-                    | CoreError::CarrierFailure {
-                        transient: true, ..
-                    },
-                ) => {
+                Err(err) => {
+                    // Per-connection `setsockopt` errors on an accepted child socket (such as
+                    // macOS/BSD `EINVAL` when a client sends an immediate TCP RST before
+                    // `TCP_NODELAY` / `SO_KEEPALIVE` apply) must only drop that dead child stream
+                    // and NEVER terminate the listener loop.
+                    tracing::debug!(
+                        error_code = err.static_code(),
+                        "dropping accepted tcp child connection after per-connection socket configuration error"
+                    );
                     continue;
                 }
-                Err(err) => return Err(err),
             },
             Err(err) => match classify_tcp_accept_error(&err) {
                 TcpAcceptErrorKind::ImmediateRetry => continue,
@@ -1831,6 +1832,50 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn su_05_accept_with_retry_drops_per_connection_configure_errors_and_continues() {
+        let tr = TestRuntime::new();
+        let raw_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+
+        let _client1 = TokioTcpStream::connect(addr).await.unwrap();
+        let (stream1, peer1) = raw_listener.accept().await.unwrap();
+        let _client2 = TokioTcpStream::connect(addr).await.unwrap();
+        let (stream2, peer2) = raw_listener.accept().await.unwrap();
+
+        let mut accepted = VecDeque::from([Ok((stream1, peer1)), Ok((stream2, peer2))]);
+        let mut configure_calls = 0usize;
+
+        let clock = Arc::clone(&tr.runtime.clock);
+        let ch = accept_with_retry(
+            clock.as_ref(),
+            move || {
+                let next = accepted
+                    .pop_front()
+                    .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::InvalidInput)));
+                async move { next }
+            },
+            |stream, peer| {
+                configure_calls += 1;
+                if configure_calls == 1 {
+                    // Simulate macOS/BSD EINVAL on a fast-RST child socket.
+                    Err(CoreError::CarrierFailure {
+                        message: "tcp io error: InvalidInput".to_string(),
+                        transient: false,
+                    })
+                } else {
+                    TcpStream::from_tokio(stream, peer, &TcpConfig::default())
+                }
+            },
+        )
+        .await
+        .expect("per-connection child configure error must drop first connection and accept second");
+
+        assert_eq!(configure_calls, 2);
+        assert_eq!(ch.peer_addr(), canonicalize_addr(peer2));
+        assert_eq!(ch.source_tag(), ip_to_source_tag(peer2.ip()));
     }
 
     #[test]

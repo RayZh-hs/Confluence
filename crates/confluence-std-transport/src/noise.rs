@@ -44,12 +44,18 @@ use std::sync::{Arc, Mutex, Weak};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use confluence_core::channel::{
-    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, StreamCarrier,
-    StreamListener, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt, TrySendError,
+    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, PadFrameKind,
+    PadPolicy, StreamCarrier, StreamListener, StreamRead, StreamReadExt, StreamWrite,
+    StreamWriteExt, TrySendError,
 };
 use confluence_core::constants::STREAM_CHUNK;
 use confluence_core::runtime::{Clock, MonotonicTime, Runtime};
 use confluence_core::{CoreError, LinkId, PacketBuf, PublicKey, ScopeKeypair};
+use confluence_std_util::opcodes::{EXT_PAD_HEADER_LEN, EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
+use confluence_std_util::pad::{
+    ExtPadPolicy, ExtPadRxGuard, append_ext_pad_frame, strip_ext_datagram_pad,
+    strip_ext_datagram_pad_slice, wrap_ext_datagram_pad, wrap_ext_datagram_pad_alloc,
+};
 use confluence_std_util::time::with_clock_timeout;
 use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
@@ -58,8 +64,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::TransportError;
 use crate::sync::{
-    BoundedQueue, NotifyFlag, PermitPool, QueuePushError, WakeSignal, lock_unpoisoned,
-    sleep_or_shutdown,
+    BoundedQueue, NotifyFlag, PermitPool, QueuePushError, SharedPadPolicyOverride, WakeSignal,
+    lock_unpoisoned, sleep_or_shutdown,
 };
 
 /// Extension name used when multiplexing `NoiseLink` over a `0xFF` extension demuxer.
@@ -88,6 +94,16 @@ pub const NOISE_LINK_STREAM_OVERHEAD: u16 = 18;
 
 /// Maximum plaintext payload length per [`NoiseStream`] AEAD record.
 pub const NOISE_LINK_MAX_STREAM_PLAINTEXT: usize = STREAM_CHUNK;
+
+const _: () = {
+    assert!(NOISE_LINK_HS_INIT != EXT_PAD_OPCODE);
+    assert!(NOISE_LINK_HS_RESP != EXT_PAD_OPCODE);
+    assert!(NOISE_LINK_DATA != EXT_PAD_OPCODE);
+    assert!(NOISE_LINK_REKEY != EXT_PAD_OPCODE);
+    // Stream records start with [len:u16 BE] where len <= 16_384 (0x4000), so the first byte
+    // is strictly in 0x00..=0x40 and can never collide with EXT_PAD_OPCODE (0xFE).
+    assert!((NOISE_LINK_MAX_STREAM_PLAINTEXT >> 8) < EXT_PAD_OPCODE as usize);
+};
 
 const LINK_PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-link-v1";
 const MAC1_DERIVE_CONTEXT: &str = "confluence-link-v1-mac1";
@@ -284,11 +300,15 @@ impl NoiseOpeningPredicate {
         }
     }
 
-    /// Returns `true` iff `wire` is a well-sized `0x01` `Noise_IK` initiation packet carrying a
-    /// valid pre-DH `mac1` addressed to the configured responder public key.
+    /// Returns `true` iff `wire` is a well-sized `0x01` `Noise_IK` initiation packet (optionally
+    /// wrapped in a single-level `EXT_PAD (0xFE)` envelope) carrying a valid pre-DH `mac1`
+    /// addressed to the configured responder public key.
     #[must_use]
     pub fn matches(&self, wire: &[u8]) -> bool {
-        verify_hs_init_mac1(&self.mac1_key, wire)
+        let Ok((inner, _)) = strip_ext_datagram_pad_slice(wire, MAX_EXT_PAD_LEN) else {
+            return false;
+        };
+        verify_hs_init_mac1(&self.mac1_key, inner)
     }
 
     /// Converts this predicate into a closure suitable for Pattern A UDP listener constructors.
@@ -752,6 +772,7 @@ struct NoiseDatagramLinkInner<D: DatagramLink> {
     peer_pk: PublicKey,
     clock: Arc<dyn Clock>,
     rekey_grace_window: Duration,
+    ext_pad: Option<ExtPadPolicy>,
     tx: Mutex<TxEpoch>,
     rx: Mutex<DatagramRxState>,
     closed: AtomicBool,
@@ -762,27 +783,33 @@ struct NoiseDatagramLinkInner<D: DatagramLink> {
 ///
 /// Adds `29 B` framing overhead (`[0x03 | sid:4B | seq:8B]` + `16 B` Poly1305 tag), enforces a
 /// 64-packet sliding anti-replay window per `sid`, supports forward-secret `sid` key rotation
-/// via [`Self::rekey`], delegates `inner.link_id()` and `inner.source_tag()` unchanged, and
-/// performs nonce-safe [`TrySendError`] rollback on every inner send failure.
+/// via [`Self::rekey`], delegates `inner.link_id()`, `inner.source_tag()`, and `inner.pad_policy()`
+/// unchanged (unless overridden), and performs nonce-safe [`TrySendError`] rollback on every inner
+/// send failure.
 pub struct NoiseDatagramLink<D: DatagramLink> {
     shared: Arc<NoiseDatagramLinkInner<D>>,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
 }
 
 impl<D: DatagramLink> Clone for NoiseDatagramLink<D> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
+            pad_policy_override: self.pad_policy_override.clone(),
         }
     }
 }
 
 impl<D: DatagramLink> NoiseDatagramLink<D> {
+    #[allow(clippy::too_many_arguments)]
     fn from_keys(
         inner: D,
         peer_pk: PublicKey,
         keys: LinkSessionKeys,
         clock: Arc<dyn Clock>,
         rekey_grace_window: Duration,
+        ext_pad: Option<ExtPadPolicy>,
+        pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
         cached_hs_init: Option<([u8; 32], PacketBuf)>,
     ) -> Self {
         Self {
@@ -791,6 +818,7 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
                 peer_pk,
                 clock,
                 rekey_grace_window,
+                ext_pad,
                 tx: Mutex::new(TxEpoch {
                     sid: keys.sid,
                     key: Zeroizing::new(keys.tx),
@@ -807,7 +835,16 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
                 }),
                 closed: AtomicBool::new(false),
             }),
+            pad_policy_override,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`DatagramLink::pad_policy`] instead of
+    /// forwarding `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Returns the authenticated remote peer's static X25519 [`PublicKey`].
@@ -856,6 +893,12 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
             &key_snapshot,
             &[REKEY_KIND_KEEPALIVE],
         )?;
+        let pkt = maybe_wrap_dg_control(
+            pkt,
+            self.shared.ext_pad.as_ref(),
+            PadFrameKind::HopControl,
+            self.shared.inner.caps().mtu(),
+        );
         self.shared.inner.try_send(pkt).map_err(|e| e.error)
     }
 
@@ -883,6 +926,12 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         body[5..37].copy_from_slice(&*salt);
 
         let pkt = seal_control_frame(NOISE_LINK_REKEY, old_sid, seq, &tx.key, &*body)?;
+        let pkt = maybe_wrap_dg_control(
+            pkt,
+            self.shared.ext_pad.as_ref(),
+            PadFrameKind::HopControl,
+            self.shared.inner.caps().mtu(),
+        );
         let next_key = Zeroizing::new(derive_rekey_key(&tx.key, next_sid, &salt));
 
         // Send under current epoch before switching TX state so a WouldBlock leaves TX epoch
@@ -982,6 +1031,24 @@ fn expire_prev_epoch(rx: &mut DatagramRxState, now: MonotonicTime, grace: Durati
     }
 }
 
+fn maybe_wrap_dg_control(
+    mut pkt: PacketBuf,
+    ext_pad: Option<&ExtPadPolicy>,
+    kind: PadFrameKind,
+    inner_mtu: u16,
+) -> PacketBuf {
+    let Some(ext) = ext_pad else {
+        return pkt;
+    };
+    let Some(pad_len) = ext.next_datagram_pad_len(kind, pkt.len(), inner_mtu) else {
+        return pkt;
+    };
+    if wrap_ext_datagram_pad(&mut pkt, pad_len, inner_mtu).is_ok() {
+        return pkt;
+    }
+    wrap_ext_datagram_pad_alloc(pkt.payload(), pad_len, inner_mtu).unwrap_or(pkt)
+}
+
 fn seal_control_frame(
     opcode: u8,
     sid: u32,
@@ -1075,30 +1142,61 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
             return Err(TrySendError::new(CoreError::InvalidParameter, packet));
         }
 
+        let inner_mtu = self.shared.inner.caps().mtu();
+        let pad_len = self
+            .shared
+            .ext_pad
+            .as_ref()
+            .and_then(|ext| ext.next_datagram_pad_len(PadFrameKind::Data, packet.len(), inner_mtu));
+
+        let rollback = |mut pkt: PacketBuf, error: CoreError| -> TrySendError {
+            // Roll back framing and decrypt in place so `payload()`, `headroom()`, and
+            // `tailroom()` match the caller's exact input while `seq` remains advanced.
+            let mut rolled_tag = [0u8; TAG_LEN];
+            if let Ok(stripped_tag) = pkt.strip_tail(TAG_LEN) {
+                rolled_tag.copy_from_slice(stripped_tag);
+            }
+            let _ = pkt.strip_header(DG_HEADER_LEN);
+            let _ = cipher.decrypt_in_place_detached(
+                &nonce,
+                &hdr,
+                pkt.payload_mut(),
+                Tag::from_slice(&rolled_tag),
+            );
+            let mapped_error = match error {
+                CoreError::MtuTooSmall(m) => {
+                    CoreError::MtuTooSmall(m.saturating_sub(NOISE_LINK_DATAGRAM_OVERHEAD))
+                }
+                other => other,
+            };
+            TrySendError::new(mapped_error, pkt)
+        };
+
+        if let Some(pad_len) = pad_len {
+            if packet.headroom() >= EXT_PAD_HEADER_LEN && packet.tailroom() >= pad_len {
+                if let Ok(effective_pad) = wrap_ext_datagram_pad(&mut packet, pad_len, inner_mtu) {
+                    return match self.shared.inner.try_send(packet) {
+                        Ok(()) => Ok(()),
+                        Err(TrySendError { error, mut packet }) => {
+                            let _ = packet.strip_header(EXT_PAD_HEADER_LEN);
+                            let _ = packet.strip_tail(effective_pad);
+                            Err(rollback(packet, error))
+                        }
+                    };
+                }
+            }
+            if let Ok(padded_pkt) = wrap_ext_datagram_pad_alloc(packet.payload(), pad_len, inner_mtu)
+            {
+                return match self.shared.inner.try_send(padded_pkt) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError { error, .. }) => Err(rollback(packet, error)),
+                };
+            }
+        }
+
         match self.shared.inner.try_send(packet) {
             Ok(()) => Ok(()),
-            Err(TrySendError { error, mut packet }) => {
-                // Roll back framing and decrypt in place so `payload()`, `headroom()`, and
-                // `tailroom()` match the caller's exact input while `seq` remains advanced.
-                let mut rolled_tag = [0u8; TAG_LEN];
-                if let Ok(stripped_tag) = packet.strip_tail(TAG_LEN) {
-                    rolled_tag.copy_from_slice(stripped_tag);
-                }
-                let _ = packet.strip_header(DG_HEADER_LEN);
-                let _ = cipher.decrypt_in_place_detached(
-                    &nonce,
-                    &hdr,
-                    packet.payload_mut(),
-                    Tag::from_slice(&rolled_tag),
-                );
-                let mapped_error = match error {
-                    CoreError::MtuTooSmall(m) => {
-                        CoreError::MtuTooSmall(m.saturating_sub(NOISE_LINK_DATAGRAM_OVERHEAD))
-                    }
-                    other => other,
-                };
-                Err(TrySendError::new(mapped_error, packet))
-            }
+            Err(TrySendError { error, packet }) => Err(rollback(packet, error)),
         }
     }
 
@@ -1113,6 +1211,12 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(pkt)) => pkt,
             };
+
+            if pkt.payload().first() == Some(&EXT_PAD_OPCODE)
+                && strip_ext_datagram_pad(&mut pkt, MAX_EXT_PAD_LEN).is_err()
+            {
+                continue;
+            }
 
             let payload = pkt.payload();
             let Some(&op) = payload.first() else {
@@ -1238,6 +1342,13 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
     fn link_id(&self) -> LinkId {
         self.shared.inner.link_id()
     }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => self.shared.inner.pad_policy(),
+        }
+    }
 }
 
 impl<D: DatagramLink> fmt::Debug for NoiseDatagramLink<D> {
@@ -1290,6 +1401,8 @@ pub struct NoiseLinkDatagramCarrier<C: DatagramCarrier> {
     responder_pk: PublicKey,
     config: NoiseLinkConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
+    ext_pad: Option<ExtPadPolicy>,
     cache: Arc<Mutex<HashMap<LinkId, CachedDgSlot<C::Link>>>>,
 }
 
@@ -1301,6 +1414,8 @@ impl<C: DatagramCarrier + Clone> Clone for NoiseLinkDatagramCarrier<C> {
             responder_pk: self.responder_pk,
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
+            ext_pad: self.ext_pad.clone(),
             cache: Arc::clone(&self.cache),
         }
     }
@@ -1322,8 +1437,26 @@ impl<C: DatagramCarrier> NoiseLinkDatagramCarrier<C> {
             responder_pk,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
+            ext_pad: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by opened [`NoiseDatagramLink`]s instead of
+    /// forwarding `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` padding on `NoiseLink` Datagram handshake,
+    /// keepalive/rekey, and data packets (clamped strictly to live inner MTU).
+    #[must_use]
+    pub fn with_ext_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.ext_pad = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Borrows the underlying [`DatagramCarrier`].
@@ -1364,9 +1497,15 @@ async fn perform_dg_initiator_handshake<D: DatagramLink>(
     responder_pk: PublicKey,
     config: NoiseLinkConfig,
     clock: &dyn Clock,
+    ext_pad: Option<&ExtPadPolicy>,
 ) -> Result<LinkSessionKeys, CoreError> {
     let (hs, init_wire) = InitiatorHandshake::start(local_key, responder_pk)?;
-    let init_pkt = PacketBuf::from_payload(&init_wire);
+    let init_pkt = maybe_wrap_dg_control(
+        PacketBuf::from_payload(&init_wire),
+        ext_pad,
+        PadFrameKind::Setup,
+        inner.caps().mtu(),
+    );
 
     let fut = async {
         send_datagram_reliable(inner, init_pkt.clone()).await?;
@@ -1398,7 +1537,11 @@ async fn perform_dg_initiator_handshake<D: DatagramLink>(
                 }
                 Step::Recv(Err(err)) => return Err(err),
                 Step::Recv(Ok(pkt)) => {
-                    let bytes = pkt.payload();
+                    let Ok((bytes, _)) =
+                        strip_ext_datagram_pad_slice(pkt.payload(), MAX_EXT_PAD_LEN)
+                    else {
+                        continue;
+                    };
                     if bytes.len() == HS_RESP_WIRE_LEN && bytes[0] == NOISE_LINK_HS_RESP {
                         // Clone handshake state attempt only if needed? Noise_IK Message 2 is
                         // consumed once; validate strictly or reject invalid packet cleanly.
@@ -1442,7 +1585,10 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                         CachedDgSlot::Established(weak) => {
                             if let Some(shared) = weak.upgrade() {
                                 if !shared.closed.load(Ordering::Acquire) {
-                                    return Ok(NoiseDatagramLink { shared });
+                                    return Ok(NoiseDatagramLink {
+                                        shared,
+                                        pad_policy_override: self.pad_policy_override.clone(),
+                                    });
                                 }
                             }
                             cache.remove(&link_id);
@@ -1492,6 +1638,7 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                 self.responder_pk,
                 self.config,
                 self.runtime.clock.as_ref(),
+                self.ext_pad.as_ref(),
             )
             .await?;
 
@@ -1501,6 +1648,8 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                 keys,
                 Arc::clone(&self.runtime.clock),
                 self.config.rekey_grace_window,
+                self.ext_pad.clone(),
+                self.pad_policy_override.clone(),
                 None,
             );
 
@@ -1534,6 +1683,8 @@ struct DgListenerShared<L: DatagramListener> {
     policy: PeerKeyPolicy,
     config: NoiseLinkConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
+    ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<NoiseDatagramLink<L::Link>>>,
     permits: Arc<PermitPool>,
     shutdown: Arc<NotifyFlag>,
@@ -1578,12 +1729,30 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 policy,
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
+                ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 permits: PermitPool::new(config.max_pending_handshakes),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`NoiseDatagramLink`]s instead of
+    /// forwarding `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` padding on `NoiseLink` Datagram handshake
+    /// responses, keepalives, rekeys, and data packets (clamped strictly to live inner MTU).
+    #[must_use]
+    pub fn with_ext_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.ext_pad) = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Returns a stack-only [`NoiseOpeningPredicate`] matching `0x01` handshakes addressed to
@@ -1614,6 +1783,8 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
         let policy = self.shared.policy.clone();
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
+        let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let permits = Arc::clone(&self.shared.permits);
         let shutdown = Arc::clone(&self.shared.shutdown);
@@ -1671,6 +1842,8 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
                 let shutdown_t = Arc::clone(&shutdown);
+                let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
+                let ext_pad_t = lock_unpoisoned(&ext_pad).clone();
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let _permit = permit;
@@ -1678,13 +1851,22 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                         with_clock_timeout(clock_t.as_ref(), config.handshake_timeout, async {
                             loop {
                                 let pkt = poll_fn(|cx| link.poll_recv(cx)).await?;
-                                let wire = pkt.payload();
+                                let Ok((wire, _)) =
+                                    strip_ext_datagram_pad_slice(pkt.payload(), MAX_EXT_PAD_LEN)
+                                else {
+                                    continue;
+                                };
                                 if wire.len() == HS_INIT_WIRE_LEN && wire[0] == NOISE_LINK_HS_INIT {
                                     if let Ok((peer_pk, keys, resp_wire)) =
                                         respond_handshake(&local_key_t, &policy_t, wire)
                                     {
                                         let init_hash = *blake3::hash(wire).as_bytes();
-                                        let resp_pkt = PacketBuf::from_payload(&resp_wire);
+                                        let resp_pkt = maybe_wrap_dg_control(
+                                            PacketBuf::from_payload(&resp_wire),
+                                            ext_pad_t.as_ref(),
+                                            PadFrameKind::Setup,
+                                            link.caps().mtu(),
+                                        );
                                         send_datagram_reliable(&link, resp_pkt.clone()).await?;
                                         return Ok::<_, CoreError>((
                                             peer_pk, keys, init_hash, resp_pkt,
@@ -1703,6 +1885,8 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                                 keys,
                                 clock_t,
                                 config.rekey_grace_window,
+                                ext_pad_t,
+                                policy_override_t,
                                 Some((init_hash, resp_pkt)),
                             );
                             if let Err(QueuePushError::Full(_) | QueuePushError::Closed(_)) =
@@ -1743,7 +1927,10 @@ impl<L: DatagramListener> fmt::Debug for NoiseLinkDatagramListener<L> {
 // ---------------------------------------------------------------------------
 
 enum ReadPhase {
-    Header { buf: [u8; 2], pos: usize },
+    FirstByte,
+    RecordLenSecondByte { first: u8 },
+    ExtPadLen { buf: [u8; 2], pos: usize },
+    ExtPadDrain { rem: usize },
     Body { expected_len: usize, pos: usize },
     Plaintext { len: usize, pos: usize },
     Eof,
@@ -1755,6 +1942,7 @@ pub struct NoiseStreamRead<R: StreamRead> {
     key: Zeroizing<[u8; 32]>,
     seq: u64,
     phase: ReadPhase,
+    pad_guard: ExtPadRxGuard,
     scratch: Zeroizing<Vec<u8>>,
     failed: Option<CoreError>,
 }
@@ -1765,10 +1953,10 @@ impl<R: StreamRead> NoiseStreamRead<R> {
             inner,
             key: Zeroizing::new(rx_key),
             seq: 0,
-            phase: ReadPhase::Header {
-                buf: [0u8; 2],
-                pos: 0,
-            },
+            phase: ReadPhase::FirstByte,
+            // Handshake (`0x01`/`0x02`) was the initial real frame on this stream, so a single
+            // trailing `EXT_PAD (0xFE)` immediately after handshake is valid.
+            pad_guard: ExtPadRxGuard::after_real_frame(MAX_EXT_PAD_LEN),
             scratch: Zeroizing::new(Vec::new()),
             failed: None,
         }
@@ -1799,14 +1987,35 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                     *pos += n;
                     if *pos == *len {
                         this.scratch[..*len].zeroize();
-                        this.phase = ReadPhase::Header {
-                            buf: [0u8; 2],
-                            pos: 0,
-                        };
+                        this.phase = ReadPhase::FirstByte;
                     }
                     return Poll::Ready(Ok(n));
                 }
-                ReadPhase::Header { buf, pos } => {
+                ReadPhase::FirstByte => {
+                    let mut b = [0u8; 1];
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut b) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            this.failed = Some(err.clone());
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(0)) => {
+                            this.phase = ReadPhase::Eof;
+                            return Poll::Ready(Ok(0));
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            if b[0] == EXT_PAD_OPCODE {
+                                this.phase = ReadPhase::ExtPadLen {
+                                    buf: [0u8; 2],
+                                    pos: 0,
+                                };
+                            } else {
+                                this.phase = ReadPhase::RecordLenSecondByte { first: b[0] };
+                            }
+                        }
+                    }
+                }
+                ReadPhase::ExtPadLen { buf, pos } => {
                     while *pos < 2 {
                         match Pin::new(&mut this.inner).poll_read(cx, &mut buf[*pos..]) {
                             Poll::Pending => return Poll::Pending,
@@ -1815,21 +2024,62 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Ready(Ok(0)) => {
-                                if *pos == 0 {
-                                    this.phase = ReadPhase::Eof;
-                                    return Poll::Ready(Ok(0));
-                                }
                                 this.failed = Some(CoreError::UnexpectedEof);
                                 return Poll::Ready(Err(CoreError::UnexpectedEof));
                             }
                             Poll::Ready(Ok(n)) => *pos += n,
                         }
                     }
-                    let pt_len = usize::from(u16::from_be_bytes(*buf));
+                    let pad_len = usize::from(u16::from_be_bytes(*buf));
+                    if let Err(err) = this.pad_guard.on_ext_pad(pad_len) {
+                        this.failed = Some(err.clone());
+                        return Poll::Ready(Err(err));
+                    }
+                    if pad_len == 0 {
+                        this.phase = ReadPhase::FirstByte;
+                    } else {
+                        this.phase = ReadPhase::ExtPadDrain { rem: pad_len };
+                    }
+                }
+                ReadPhase::ExtPadDrain { rem } => {
+                    let mut sink = [0u8; 256];
+                    while *rem > 0 {
+                        let take = (*rem).min(sink.len());
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut sink[..take]) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => {
+                                this.failed = Some(err.clone());
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(0)) => {
+                                this.failed = Some(CoreError::UnexpectedEof);
+                                return Poll::Ready(Err(CoreError::UnexpectedEof));
+                            }
+                            Poll::Ready(Ok(n)) => *rem -= n,
+                        }
+                    }
+                    this.phase = ReadPhase::FirstByte;
+                }
+                ReadPhase::RecordLenSecondByte { first } => {
+                    let mut b = [0u8; 1];
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut b) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            this.failed = Some(err.clone());
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(0)) => {
+                            this.failed = Some(CoreError::UnexpectedEof);
+                            return Poll::Ready(Err(CoreError::UnexpectedEof));
+                        }
+                        Poll::Ready(Ok(_)) => {}
+                    }
+                    let pt_len = usize::from(u16::from_be_bytes([*first, b[0]]));
                     if pt_len > NOISE_LINK_MAX_STREAM_PLAINTEXT {
                         this.failed = Some(CoreError::Malformed);
                         return Poll::Ready(Err(CoreError::Malformed));
                     }
+                    this.pad_guard.on_real_frame();
                     let wire_body_len = pt_len + TAG_LEN;
                     if this.scratch.len() < wire_body_len {
                         this.scratch.resize(wire_body_len, 0);
@@ -1887,10 +2137,7 @@ impl<R: StreamRead> StreamRead for NoiseStreamRead<R> {
 
                     if pt_len == 0 {
                         // Authenticated `len == 0` keepalive record: consume transparently.
-                        this.phase = ReadPhase::Header {
-                            buf: [0u8; 2],
-                            pos: 0,
-                        };
+                        this.phase = ReadPhase::FirstByte;
                         continue;
                     }
 
@@ -1917,6 +2164,7 @@ pub struct NoiseStreamWrite<W: StreamWrite> {
     inner: W,
     key: Zeroizing<[u8; 32]>,
     seq: u64,
+    ext_pad: Option<ExtPadPolicy>,
     out_buf: Vec<u8>,
     out_pos: usize,
     shutdown: bool,
@@ -1924,11 +2172,12 @@ pub struct NoiseStreamWrite<W: StreamWrite> {
 }
 
 impl<W: StreamWrite> NoiseStreamWrite<W> {
-    fn new(inner: W, tx_key: [u8; 32]) -> Self {
+    fn new(inner: W, tx_key: [u8; 32], ext_pad: Option<ExtPadPolicy>) -> Self {
         Self {
             inner,
             key: Zeroizing::new(tx_key),
             seq: 0,
+            ext_pad,
             out_buf: Vec::new(),
             out_pos: 0,
             shutdown: false,
@@ -1956,7 +2205,11 @@ impl<W: StreamWrite> NoiseStreamWrite<W> {
         Poll::Ready(Ok(()))
     }
 
-    fn seal_record_into_out(&mut self, plaintext: &[u8]) -> Result<(), CoreError> {
+    fn seal_record_into_out(
+        &mut self,
+        plaintext: &[u8],
+        kind: PadFrameKind,
+    ) -> Result<(), CoreError> {
         let len_u16 = u16::try_from(plaintext.len()).map_err(|_| CoreError::InvalidParameter)?;
         let seq = take_seq(&mut self.seq)?;
         let aad = len_u16.to_be_bytes();
@@ -1976,6 +2229,14 @@ impl<W: StreamWrite> NoiseStreamWrite<W> {
             )
             .map_err(|_| CoreError::Authentication)?;
         self.out_buf.extend_from_slice(&tag);
+
+        if let Some(pad_len) = self
+            .ext_pad
+            .as_ref()
+            .and_then(|ext| ext.next_stream_pad_len(kind, self.out_buf.len()))
+        {
+            append_ext_pad_frame(&mut self.out_buf, pad_len)?;
+        }
         Ok(())
     }
 
@@ -1993,7 +2254,7 @@ impl<W: StreamWrite> NoiseStreamWrite<W> {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            if let Err(e) = self.seal_record_into_out(&[]) {
+            if let Err(e) = self.seal_record_into_out(&[], PadFrameKind::HopControl) {
                 self.failed = Some(e.clone());
                 return Poll::Ready(Err(e));
             }
@@ -2029,7 +2290,7 @@ impl<W: StreamWrite> StreamWrite for NoiseStreamWrite<W> {
         }
 
         let chunk_len = buf.len().min(NOISE_LINK_MAX_STREAM_PLAINTEXT);
-        if let Err(err) = this.seal_record_into_out(&buf[..chunk_len]) {
+        if let Err(err) = this.seal_record_into_out(&buf[..chunk_len], PadFrameKind::Data) {
             this.failed = Some(err.clone());
             return Poll::Ready(Err(err));
         }
@@ -2095,12 +2356,20 @@ impl<W: StreamWrite> fmt::Debug for NoiseStreamWrite<W> {
 pub struct NoiseStream<S: IntoStreamHalves> {
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     peer_pk: PublicKey,
     read: NoiseStreamRead<S::Read>,
     write: NoiseStreamWrite<S::Write>,
 }
 
 impl<S: IntoStreamHalves> NoiseStream<S> {
+    /// Overrides the Core [`PadPolicy`] reported by [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
+    }
+
     /// Returns the authenticated remote peer's static X25519 [`PublicKey`].
     #[must_use]
     pub const fn peer_public_key(&self) -> PublicKey {
@@ -2118,6 +2387,10 @@ impl<S: IntoStreamHalves> IntoStreamHalves for NoiseStream<S> {
 
     fn source_tag(&self) -> [u8; 16] {
         self.source_tag
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     fn into_halves(self) -> (Self::Read, Self::Write) {
@@ -2142,6 +2415,8 @@ pub struct NoiseLinkStreamCarrier<C: StreamCarrier> {
     responder_pk: PublicKey,
     config: NoiseLinkConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
+    ext_pad: Option<ExtPadPolicy>,
 }
 
 impl<C: StreamCarrier + Clone> Clone for NoiseLinkStreamCarrier<C> {
@@ -2152,6 +2427,8 @@ impl<C: StreamCarrier + Clone> Clone for NoiseLinkStreamCarrier<C> {
             responder_pk: self.responder_pk,
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
+            ext_pad: self.ext_pad.clone(),
         }
     }
 }
@@ -2172,7 +2449,25 @@ impl<C: StreamCarrier> NoiseLinkStreamCarrier<C> {
             responder_pk,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
+            ext_pad: None,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by dialed [`NoiseStream`]s instead of forwarding
+    /// the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `NoiseLink` Stream
+    /// handshake (`0x01`), keepalive, and data records.
+    #[must_use]
+    pub fn with_ext_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.ext_pad = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Borrows the underlying [`StreamCarrier`].
@@ -2205,14 +2500,30 @@ impl<C: StreamCarrier> StreamCarrier for NoiseLinkStreamCarrier<C> {
             .with_overhead(NOISE_LINK_STREAM_OVERHEAD)
             .with_cap(NOISE_LINK_MAX_STREAM_PLAINTEXT as u16);
         let source_tag = raw.source_tag();
+        let pad_policy = match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => raw.pad_policy(),
+        };
         let (mut rd, mut wr) = raw.into_halves();
 
         let (hs, init_wire) = InitiatorHandshake::start(&self.local_key, self.responder_pk)?;
+        let hs_pad_len = self
+            .ext_pad
+            .as_ref()
+            .and_then(|ext| ext.next_stream_pad_len(PadFrameKind::Setup, HS_INIT_WIRE_LEN));
         let keys = with_clock_timeout(
             self.runtime.clock.as_ref(),
             self.config.handshake_timeout,
             async {
-                wr.write_all(&init_wire).await?;
+                if let Some(hs_pad_len) = hs_pad_len {
+                    let mut buf =
+                        Vec::with_capacity(HS_INIT_WIRE_LEN + EXT_PAD_HEADER_LEN + hs_pad_len);
+                    buf.extend_from_slice(&init_wire);
+                    append_ext_pad_frame(&mut buf, hs_pad_len)?;
+                    wr.write_all(&buf).await?;
+                } else {
+                    wr.write_all(&init_wire).await?;
+                }
                 wr.flush().await?;
                 let mut resp_wire = [0u8; HS_RESP_WIRE_LEN];
                 rd.read_exact(&mut resp_wire).await?;
@@ -2222,10 +2533,11 @@ impl<C: StreamCarrier> StreamCarrier for NoiseLinkStreamCarrier<C> {
         .await??;
 
         let read = NoiseStreamRead::new(rd, keys.rx);
-        let write = NoiseStreamWrite::new(wr, keys.tx);
+        let write = NoiseStreamWrite::new(wr, keys.tx, self.ext_pad.clone());
         Ok(NoiseStream {
             caps,
             source_tag,
+            pad_policy,
             peer_pk: self.responder_pk,
             read,
             write,
@@ -2249,6 +2561,8 @@ struct StreamListenerShared<L: StreamListener> {
     policy: PeerKeyPolicy,
     config: NoiseLinkConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
+    ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<NoiseStream<L::Stream>>>,
     permits: Arc<PermitPool>,
     shutdown: Arc<NotifyFlag>,
@@ -2293,12 +2607,30 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 policy,
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
+                ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 permits: PermitPool::new(config.max_pending_handshakes),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`NoiseStream`]s instead of forwarding
+    /// the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `NoiseLink` Stream
+    /// handshake responses (`0x02`), keepalives, and data records.
+    #[must_use]
+    pub fn with_ext_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.ext_pad) = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Returns this listener's static X25519 [`PublicKey`].
@@ -2322,6 +2654,8 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
         let policy = self.shared.policy.clone();
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
+        let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let permits = Arc::clone(&self.shared.permits);
         let shutdown = Arc::clone(&self.shared.shutdown);
@@ -2379,6 +2713,8 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
                 let shutdown_t = Arc::clone(&shutdown);
+                let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
+                let ext_pad_t = lock_unpoisoned(&ext_pad).clone();
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let _permit = permit;
@@ -2387,6 +2723,10 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                         .with_overhead(NOISE_LINK_STREAM_OVERHEAD)
                         .with_cap(NOISE_LINK_MAX_STREAM_PLAINTEXT as u16);
                     let source_tag = raw.source_tag();
+                    let pad_policy = match policy_override_t {
+                        Some(override_policy) => override_policy,
+                        None => raw.pad_policy(),
+                    };
                     let (mut rd, mut wr) = raw.into_halves();
 
                     let res =
@@ -2395,7 +2735,19 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                             rd.read_exact(&mut init_wire).await?;
                             let (peer_pk, keys, resp_wire) =
                                 respond_handshake(&local_key_t, &policy_t, &init_wire)?;
-                            wr.write_all(&resp_wire).await?;
+                            let hs_pad_len = ext_pad_t.as_ref().and_then(|ext| {
+                                ext.next_stream_pad_len(PadFrameKind::Setup, HS_RESP_WIRE_LEN)
+                            });
+                            if let Some(hs_pad_len) = hs_pad_len {
+                                let mut buf = Vec::with_capacity(
+                                    HS_RESP_WIRE_LEN + EXT_PAD_HEADER_LEN + hs_pad_len,
+                                );
+                                buf.extend_from_slice(&resp_wire);
+                                append_ext_pad_frame(&mut buf, hs_pad_len)?;
+                                wr.write_all(&buf).await?;
+                            } else {
+                                wr.write_all(&resp_wire).await?;
+                            }
                             wr.flush().await?;
                             Ok::<_, CoreError>((peer_pk, keys))
                         })
@@ -2406,9 +2758,10 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                             let stream = NoiseStream {
                                 caps,
                                 source_tag,
+                                pad_policy,
                                 peer_pk,
                                 read: NoiseStreamRead::new(rd, keys.rx),
-                                write: NoiseStreamWrite::new(wr, keys.tx),
+                                write: NoiseStreamWrite::new(wr, keys.tx, ext_pad_t),
                             };
                             if let Err(QueuePushError::Full(_) | QueuePushError::Closed(_)) =
                                 ready_t.try_push(stream)

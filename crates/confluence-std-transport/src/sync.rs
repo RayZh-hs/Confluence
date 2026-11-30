@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Wake;
 
 use confluence_core::CoreError;
+use confluence_core::channel::PadPolicy;
 use confluence_core::runtime::Clock;
+
+pub(crate) type SharedPadPolicyOverride = Arc<Mutex<Option<Option<Arc<dyn PadPolicy>>>>>;
 
 #[cfg(feature = "mux")]
 use confluence_core::channel::{StreamRead, StreamWrite};

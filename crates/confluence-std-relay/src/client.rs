@@ -18,10 +18,13 @@ use confluence_core::LinkId;
 #[cfg(feature = "datagram")]
 use confluence_core::PacketBuf;
 use confluence_core::auth::{CredentialProvider, CredentialRequest};
-use confluence_core::channel::ChannelCaps;
+use confluence_core::channel::{ChannelCaps, PadPolicy};
+#[cfg(any(feature = "stream", feature = "datagram"))]
+use confluence_core::channel::PadFrameKind;
 #[cfg(feature = "stream")]
 use confluence_core::channel::{
-    BoxedStream, IntoStreamHalves, StreamCarrier, StreamListener, StreamReadExt, StreamWriteExt,
+    BoxedStream, IntoStreamHalves, StreamCarrier, StreamListener, StreamRead, StreamReadExt,
+    StreamWriteExt,
 };
 #[cfg(feature = "datagram")]
 use confluence_core::channel::{
@@ -32,6 +35,14 @@ use confluence_core::runtime::{BoxFuture, Runtime};
 use confluence_core::{CoreError, Credential, Plane, PublicKey, TargetRef, ValidatedName};
 #[cfg(feature = "stream")]
 use confluence_core::{Node, ScopeInstance};
+#[cfg(any(feature = "stream", feature = "datagram"))]
+use confluence_std_util::opcodes::{EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
+#[cfg(any(feature = "stream", feature = "datagram"))]
+use confluence_std_util::pad::ExtPadPolicy;
+#[cfg(feature = "stream")]
+use confluence_std_util::pad::{ExtPadRxGuard, append_ext_pad_frame};
+#[cfg(feature = "datagram")]
+use confluence_std_util::pad::{strip_ext_datagram_pad, wrap_ext_datagram_pad_alloc};
 #[cfg(feature = "datagram")]
 use confluence_std_util::queue::BoundedPacketQueue;
 use confluence_std_util::time::{ExponentialBackoff, JitterMode};
@@ -61,7 +72,8 @@ use crate::crypto::{
 use crate::error::RelayError;
 #[cfg(feature = "stream")]
 use crate::sync::{
-    BoundedItemQueue, read_exact_deadline_or_shutdown, write_all_flush_deadline_or_shutdown,
+    BoundedItemQueue, OneShotExtPadStripRead, drain_ext_pad_deadline_or_shutdown,
+    read_exact_deadline_or_shutdown, write_all_flush_deadline_or_shutdown,
 };
 use crate::sync::{
     NotifyFlag, WakeSignal, sleep_or_shutdown, sleep_until_or_shutdown, with_deadline_or_shutdown,
@@ -291,6 +303,9 @@ pub struct PassiveStreamPoolConfig {
     pub initial_backoff: Duration,
     /// Maximum exponential backoff on reconnect failures (default: `10 s`).
     pub max_backoff: Duration,
+    /// Optional [`PadPolicy`] enabling `EXT_PAD (0xFE)` trailing padding after outbound
+    /// `RELAY_STREAM_CLAIM` frames (default: `None`).
+    pub pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 #[cfg(feature = "stream")]
@@ -320,6 +335,7 @@ impl PassiveStreamPoolConfig {
             reg_timeout: DEFAULT_REG_TIMEOUT,
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
+            pad_policy: None,
         }
     }
 
@@ -373,6 +389,14 @@ impl PassiveStreamPoolConfig {
         self
     }
 
+    /// Sets [`Self::pad_policy`] enabling opt-in `EXT_PAD (0xFE)` padding on passive relay
+    /// stream control frames.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
+    }
+
     fn validate(&self) -> Result<(), RelayError> {
         if self.relay_locator.is_empty() {
             return Err(RelayError::InvalidConfig("relay_locator must not be empty"));
@@ -409,6 +433,7 @@ impl fmt::Debug for PassiveStreamPoolConfig {
 struct StreamPoolInner {
     dialer: Arc<dyn ErasedStreamDialer>,
     config: PassiveStreamPoolConfig,
+    ext_pad: Option<Arc<ExtPadPolicy>>,
     accept_queue: BoundedItemQueue<BoxedStream>,
     metrics: ClientMetrics,
     startup: StartupCoordinator,
@@ -443,9 +468,14 @@ impl PassiveStreamPool {
         let startup_timeout = config.startup_timeout;
         let clock = Arc::clone(&config.runtime.clock);
 
+        let ext_pad = config
+            .pad_policy
+            .clone()
+            .map(|p| Arc::new(ExtPadPolicy::new(p)));
         let inner = Arc::new(StreamPoolInner {
             dialer: carrier,
             config,
+            ext_pad,
             accept_queue: BoundedItemQueue::new(ACCEPT_QUEUE_CAP),
             metrics: ClientMetrics::default(),
             startup: StartupCoordinator::new(),
@@ -596,17 +626,24 @@ async fn run_stream_standby_worker(inner: Arc<StreamPoolInner>, worker_seed: u64
         }
 
         match establish_stream_standby(&inner, flags).await {
-            Ok(Some((mut read, write, caps, source_tag, wake_key, claim_nonce, ttl_ms))) => {
+            Ok(Some((
+                mut read,
+                write,
+                caps,
+                source_tag,
+                stream_pad_policy,
+                wake_key,
+                claim_nonce,
+                ttl_ms,
+            ))) => {
                 backoff.reset();
                 inner.metrics.reg_successes.fetch_add(1, Ordering::Relaxed);
                 let mut count_guard = ActiveStandbyCountGuard::new(Arc::clone(&inner));
                 count_guard.activate();
                 inner.startup.record_ready();
 
-                let renew_at = inner
-                    .config
-                    .runtime
-                    .clock
+                let clock = inner.config.runtime.clock.as_ref();
+                let renew_at = clock
                     .now()
                     .saturating_add(renewal_delay_for_ttl(ttl_ms));
 
@@ -617,21 +654,77 @@ async fn run_stream_standby_worker(inner: Arc<StreamPoolInner>, worker_seed: u64
                     ReadResult(Result<(), RelayError>),
                 }
 
-                let outcome = match crate::sync::race2(
-                    sleep_until_or_shutdown(
-                        inner.config.runtime.clock.as_ref(),
-                        renew_at,
+                // Server may have coalesced at most ONE trailing `EXT_PAD (0xFE)` frame right
+                // after `RELAY_REGISTER_OK` before `RELAY_STREAM_ACTIVATE (0x08)`.
+                let mut pad_guard = ExtPadRxGuard::after_real_frame(MAX_EXT_PAD_LEN);
+                let outcome = loop {
+                    let mut first = [0u8; 1];
+                    match crate::sync::race2(
+                        sleep_until_or_shutdown(clock, renew_at, &inner.shutdown),
+                        read.read_exact(&mut first),
+                    )
+                    .await
+                    {
+                        crate::sync::Either::Left(true) => break WaitOutcome::Shutdown,
+                        crate::sync::Either::Left(false) => break WaitOutcome::Renew,
+                        crate::sync::Either::Right(Err(e)) => {
+                            break WaitOutcome::ReadResult(Err(RelayError::Core(e)));
+                        }
+                        crate::sync::Either::Right(Ok(())) => {}
+                    }
+
+                    if first[0] == EXT_PAD_OPCODE {
+                        let deadline = clock
+                            .now()
+                            .saturating_add(inner.config.reg_timeout)
+                            .min(renew_at);
+                        let mut len_buf = [0u8; 2];
+                        if let Err(err) = read_exact_deadline_or_shutdown(
+                            &mut *read,
+                            &mut len_buf,
+                            clock,
+                            deadline,
+                            &inner.shutdown,
+                        )
+                        .await
+                        {
+                            break WaitOutcome::ReadResult(Err(err));
+                        }
+                        let pad_len = usize::from(u16::from_be_bytes(len_buf));
+                        if pad_guard.on_ext_pad(pad_len).is_err() {
+                            break WaitOutcome::ReadResult(Err(RelayError::Malformed));
+                        }
+                        if let Err(err) = drain_ext_pad_deadline_or_shutdown(
+                            &mut *read,
+                            pad_len,
+                            clock,
+                            deadline,
+                            &inner.shutdown,
+                        )
+                        .await
+                        {
+                            break WaitOutcome::ReadResult(Err(err));
+                        }
+                        continue;
+                    }
+
+                    if first[0] != RELAY_STREAM_ACTIVATE {
+                        break WaitOutcome::ReadResult(Err(RelayError::Malformed));
+                    }
+
+                    hdr[0] = first[0];
+                    let deadline = clock.now().saturating_add(inner.config.reg_timeout);
+                    match read_exact_deadline_or_shutdown(
+                        &mut *read,
+                        &mut hdr[1..],
+                        clock,
+                        deadline,
                         &inner.shutdown,
-                    ),
-                    read.read_exact(&mut hdr),
-                )
-                .await
-                {
-                    crate::sync::Either::Left(true) => WaitOutcome::Shutdown,
-                    crate::sync::Either::Left(false) => WaitOutcome::Renew,
-                    crate::sync::Either::Right(Ok(())) => WaitOutcome::ReadResult(Ok(())),
-                    crate::sync::Either::Right(Err(e)) => {
-                        WaitOutcome::ReadResult(Err(RelayError::Core(e)))
+                    )
+                    .await
+                    {
+                        Ok(()) => break WaitOutcome::ReadResult(Ok(())),
+                        Err(err) => break WaitOutcome::ReadResult(Err(err)),
                     }
                 };
 
@@ -654,7 +747,13 @@ async fn run_stream_standby_worker(inner: Arc<StreamPoolInner>, worker_seed: u64
                                 hdr[1..].try_into().unwrap_or(&[0u8; 16]),
                             )
                         {
-                            let activated = BoxedStream::from_parts(caps, source_tag, read, write);
+                            // Strip at most ONE trailing `EXT_PAD (0xFE)` coalesced after
+                            // `RELAY_STREAM_ACTIVATE` before Core reads `SETUP_FWD (0x11)`.
+                            let wrapped_read: Box<dyn StreamRead> =
+                                Box::new(OneShotExtPadStripRead::new(read, false));
+                            let activated =
+                                BoxedStream::from_parts(caps, source_tag, wrapped_read, write)
+                                    .with_pad_policy(stream_pad_policy);
                             if inner.accept_queue.try_push(activated).is_err() {
                                 inner.metrics.queue_drops.fetch_add(1, Ordering::Relaxed);
                             }
@@ -701,6 +800,7 @@ type EstablishedStreamStandby = (
     Box<dyn confluence_core::channel::StreamWrite>,
     ChannelCaps,
     [u8; 16],
+    Option<Arc<dyn PadPolicy>>,
     [u8; 32],
     [u8; 16],
     u64,
@@ -725,6 +825,7 @@ async fn establish_stream_standby(
 
     let caps = stream.caps();
     let source_tag = stream.source_tag();
+    let stream_pad_policy = stream.pad_policy();
     let (mut read, mut write) = stream.into_halves();
 
     let cred = with_deadline_or_shutdown(
@@ -774,6 +875,13 @@ async fn establish_stream_standby(
     frame.push(outer_flags);
     frame.extend_from_slice(&msg1);
     frame.extend_from_slice(&mac1);
+    if let Some(pad_len) = inner
+        .ext_pad
+        .as_ref()
+        .and_then(|ext| ext.next_stream_pad_len(PadFrameKind::Setup, frame.len()))
+    {
+        append_ext_pad_frame(&mut frame, pad_len).map_err(RelayError::Core)?;
+    }
 
     write_all_flush_deadline_or_shutdown(&mut *write, &frame, clock, deadline, &inner.shutdown)
         .await?;
@@ -823,6 +931,7 @@ async fn establish_stream_standby(
         write,
         caps,
         source_tag,
+        stream_pad_policy,
         *keys.wake_key,
         claim_nonce,
         ok_payload.lease_ttl_ms,
@@ -893,6 +1002,10 @@ pub struct RelayClientDatagramConfig {
     pub max_backoff: Duration,
     /// Bounded RX queue capacity (default: `64`).
     pub rx_queue_cap: usize,
+    /// Optional [`PadPolicy`] enabling `EXT_PAD (0xFE)` padding on outbound passive relay
+    /// datagram control frames (`RELAY_HELLO`, `RELAY_REGISTER`, `RELAY_KEEPALIVE`,
+    /// `RELAY_DEREGISTER`, `RELAY_DG_BIND`) clamped strictly to live link MTU (default: `None`).
+    pub pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 #[cfg(feature = "datagram")]
@@ -924,6 +1037,7 @@ impl RelayClientDatagramConfig {
             initial_backoff: DEFAULT_INITIAL_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
             rx_queue_cap: DEFAULT_MUX_QUEUE_CAP,
+            pad_policy: None,
         }
     }
 
@@ -981,6 +1095,14 @@ impl RelayClientDatagramConfig {
     pub const fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.initial_backoff = initial;
         self.max_backoff = max;
+        self
+    }
+
+    /// Sets [`Self::pad_policy`] enabling opt-in `EXT_PAD (0xFE)` padding on passive relay
+    /// datagram control frames.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
         self
     }
 
@@ -1050,11 +1172,25 @@ struct DgLinkInner {
     source_tag: [u8; 16],
     opener: Arc<dyn ErasedDatagramOpener>,
     config: RelayClientDatagramConfig,
+    ext_pad: Option<Arc<ExtPadPolicy>>,
     rx_queue: BoundedPacketQueue,
     state: Mutex<DgClientState>,
     metrics: ClientMetrics,
     startup: StartupCoordinator,
     shutdown: NotifyFlag,
+}
+
+#[cfg(feature = "datagram")]
+fn build_dg_control_pkt(
+    ext_pad: Option<&ExtPadPolicy>,
+    kind: PadFrameKind,
+    raw: &[u8],
+    max_mtu: u16,
+) -> PacketBuf {
+    ext_pad
+        .and_then(|ext| ext.next_datagram_pad_len(kind, raw.len(), max_mtu))
+        .and_then(|pad_len| wrap_ext_datagram_pad_alloc(raw, pad_len, max_mtu).ok())
+        .unwrap_or_else(|| PacketBuf::from_payload(raw))
 }
 
 /// NAT-behind passive datagram link implementing Core Seam 1 [`DatagramLink`].
@@ -1085,11 +1221,16 @@ impl RelayClientDatagramLink {
         let clock = Arc::clone(&config.runtime.clock);
         let queue_cap = config.rx_queue_cap;
 
+        let ext_pad = config
+            .pad_policy
+            .clone()
+            .map(|p| Arc::new(ExtPadPolicy::new(p)));
         let inner = Arc::new(DgLinkInner {
             link_id: LinkId::allocate(),
             source_tag,
             opener: carrier,
             config,
+            ext_pad,
             rx_queue: BoundedPacketQueue::new(queue_cap),
             state: Mutex::new(DgClientState {
                 inner_link: None,
@@ -1181,11 +1322,17 @@ impl RelayClientDatagramLink {
 
         let clock = Arc::clone(&self.inner.config.runtime.clock);
         let deadline = clock.now().saturating_add(self.inner.config.reg_timeout);
+        let bind_pkt = build_dg_control_pkt(
+            self.inner.ext_pad.as_deref(),
+            PadFrameKind::HopControl,
+            &frame,
+            new_inner.caps().mtu(),
+        );
         with_deadline_or_shutdown(
             clock.as_ref(),
             deadline,
             &self.inner.shutdown,
-            new_inner.send(PacketBuf::from_payload(&frame)),
+            new_inner.send(bind_pkt),
         )
         .await?
         .map_err(RelayError::Core)?;
@@ -1217,7 +1364,13 @@ impl RelayClientDatagramLink {
         if let (Some(link), Some(b)) = dereg_info {
             let mac = compute_deregister_mac(&b.keys.unreg_key, b.session_token);
             let frame = encode_deregister(b.session_token, &mac);
-            let _ = link.try_send(PacketBuf::from_payload(&frame));
+            let dereg_pkt = build_dg_control_pkt(
+                self.inner.ext_pad.as_deref(),
+                PadFrameKind::HopControl,
+                &frame,
+                link.caps().mtu(),
+            );
+            let _ = link.try_send(dereg_pkt);
         }
 
         self.close();
@@ -1320,6 +1473,15 @@ impl DatagramLink for RelayClientDatagramLink {
 
     fn link_id(&self) -> LinkId {
         self.inner.link_id
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.inner
+            .state
+            .lock()
+            .inner_link
+            .as_ref()
+            .and_then(|l| l.pad_policy())
     }
 }
 
@@ -1557,7 +1719,13 @@ async fn send_dg_keepalive(inner: &DgLinkInner) {
             encode_keepalive(binding.session_token, binding.ctrl_seq, &mac),
         )
     };
-    let _ = info.0.try_send(PacketBuf::from_payload(&info.1));
+    let ka_pkt = build_dg_control_pkt(
+        inner.ext_pad.as_deref(),
+        PadFrameKind::HopControl,
+        &info.1,
+        info.0.caps().mtu(),
+    );
+    let _ = info.0.try_send(ka_pkt);
 }
 
 #[cfg(feature = "datagram")]
@@ -1645,7 +1813,12 @@ async fn perform_dg_registration(
             st.pending_challenge_tx = Some(chal_tx);
         }
 
-        let pkt = PacketBuf::from_payload(&frame);
+        let pkt = build_dg_control_pkt(
+            inner.ext_pad.as_deref(),
+            PadFrameKind::Setup,
+            &frame,
+            link.caps().mtu(),
+        );
         with_deadline_or_shutdown(clock, deadline, &inner.shutdown, link.send(pkt))
             .await?
             .map_err(RelayError::Core)?;
@@ -1697,10 +1870,27 @@ async fn run_dg_rx_pump(inner: Arc<DgLinkInner>, link: Arc<dyn DatagramLink>) {
         match race2(inner.shutdown.wait(), link.recv()).await {
             crate::sync::Either::Left(()) => break,
             crate::sync::Either::Right(Ok(mut pkt)) => {
-                let payload = pkt.payload();
-                if payload.is_empty() {
+                if pkt.payload().is_empty() {
                     continue;
                 }
+                if pkt.payload()[0] == EXT_PAD_OPCODE {
+                    if strip_ext_datagram_pad(&mut pkt, MAX_EXT_PAD_LEN).is_err() {
+                        continue;
+                    }
+                    if !matches!(
+                        pkt.payload().first().copied(),
+                        Some(
+                            RELAY_CHALLENGE
+                                | RELAY_REGISTER_OK
+                                | RELAY_ERR
+                                | RELAY_KEEPALIVE
+                                | RELAY_DG_BIND
+                        )
+                    ) {
+                        continue;
+                    }
+                }
+                let payload = pkt.payload();
                 let b0 = payload[0];
                 match b0 {
                     RELAY_CHALLENGE => {
@@ -1852,6 +2042,23 @@ impl PassivePresenceConfig {
     #[must_use]
     pub fn with_datagram(mut self, cfg: RelayClientDatagramConfig) -> Self {
         self.datagram = Some(cfg);
+        self
+    }
+
+    /// Applies an optional [`PadPolicy`] enabling `EXT_PAD (0xFE)` padding on passive relay
+    /// control frames across all configured planes (`stream` and/or `datagram`).
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        #[cfg(feature = "stream")]
+        if let Some(ref mut cfg) = self.stream {
+            cfg.pad_policy = policy.clone();
+        }
+        #[cfg(feature = "datagram")]
+        if let Some(ref mut cfg) = self.datagram {
+            cfg.pad_policy = policy.clone();
+        }
+        #[cfg(not(any(feature = "stream", feature = "datagram")))]
+        let _ = policy;
         self
     }
 }

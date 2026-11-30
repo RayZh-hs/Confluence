@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use core::future::{Future, poll_fn};
-use core::pin::pin;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use confluence_core::CoreError;
 use confluence_core::channel::{StreamRead, StreamReadExt, StreamWrite, StreamWriteExt};
 use confluence_core::runtime::{Clock, MonotonicTime};
+use confluence_std_util::opcodes::{EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
 use parking_lot::Mutex;
 
 use crate::error::RelayError;
@@ -174,6 +175,154 @@ pub(crate) async fn write_all_flush_deadline<W: StreamWrite + ?Sized>(
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(RelayError::Core(err)),
         Err(err) => Err(err),
+    }
+}
+
+/// Drains `pad_len` bytes of an `EXT_PAD (0xFE)` payload from `reader` bounded by `deadline`
+/// and `shutdown` using a fixed stack buffer (zero heap allocations).
+pub(crate) async fn drain_ext_pad_deadline_or_shutdown<R: StreamRead + ?Sized>(
+    reader: &mut R,
+    mut pad_len: usize,
+    clock: &dyn Clock,
+    deadline: MonotonicTime,
+    shutdown: &NotifyFlag,
+) -> Result<(), RelayError> {
+    let mut sink = [0u8; 256];
+    while pad_len > 0 {
+        let step = pad_len.min(sink.len());
+        read_exact_deadline_or_shutdown(reader, &mut sink[..step], clock, deadline, shutdown)
+            .await?;
+        pad_len -= step;
+    }
+    Ok(())
+}
+
+/// Stream-read adapter placed at a relay-to-Core handoff boundary (`RELAY_STREAM_CLAIM` on the
+/// server, `RELAY_STREAM_ACTIVATE` on the client) that transparently strips at most ONE trailing
+/// `[0xFE | pad_len:u16 BE | zero_pad[pad_len]]` frame (`pad_len <= MAX_EXT_PAD_LEN = 2048`),
+/// rejects a second consecutive `0xFE` or oversized `pad_len` with [`CoreError::Malformed`], and
+/// switches to zero-overhead direct pass-through immediately upon the first Core byte.
+pub(crate) struct OneShotExtPadStripRead {
+    inner: Box<dyn StreamRead>,
+    phase: OneShotPadPhase,
+    failed: Option<CoreError>,
+}
+
+enum OneShotPadPhase {
+    InspectFirstByte { consumed_pad: bool },
+    ReadLen { buf: [u8; 2], pos: usize },
+    DrainPad { rem: usize },
+    PassThrough,
+}
+
+impl OneShotExtPadStripRead {
+    pub(crate) fn new(inner: Box<dyn StreamRead>, already_consumed_pad: bool) -> Self {
+        Self {
+            inner,
+            phase: OneShotPadPhase::InspectFirstByte {
+                consumed_pad: already_consumed_pad,
+            },
+            failed: None,
+        }
+    }
+}
+
+impl StreamRead for OneShotExtPadStripRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        let this = self.get_mut();
+        if let Some(ref err) = this.failed {
+            return Poll::Ready(Err(err.clone()));
+        }
+        if out.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        loop {
+            match &mut this.phase {
+                OneShotPadPhase::PassThrough => {
+                    return Pin::new(&mut *this.inner).poll_read(cx, out);
+                }
+                OneShotPadPhase::InspectFirstByte { consumed_pad } => {
+                    let mut b = [0u8; 1];
+                    match Pin::new(&mut *this.inner).poll_read(cx, &mut b) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            this.failed = Some(err.clone());
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(0)) => {
+                            this.phase = OneShotPadPhase::PassThrough;
+                            return Poll::Ready(Ok(0));
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            if b[0] == EXT_PAD_OPCODE {
+                                if *consumed_pad {
+                                    this.failed = Some(CoreError::Malformed);
+                                    return Poll::Ready(Err(CoreError::Malformed));
+                                }
+                                this.phase = OneShotPadPhase::ReadLen {
+                                    buf: [0u8; 2],
+                                    pos: 0,
+                                };
+                            } else {
+                                out[0] = b[0];
+                                this.phase = OneShotPadPhase::PassThrough;
+                                return Poll::Ready(Ok(1));
+                            }
+                        }
+                    }
+                }
+                OneShotPadPhase::ReadLen { buf, pos } => {
+                    while *pos < 2 {
+                        match Pin::new(&mut *this.inner).poll_read(cx, &mut buf[*pos..]) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => {
+                                this.failed = Some(err.clone());
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(0)) => {
+                                this.failed = Some(CoreError::UnexpectedEof);
+                                return Poll::Ready(Err(CoreError::UnexpectedEof));
+                            }
+                            Poll::Ready(Ok(n)) => *pos += n,
+                        }
+                    }
+                    let pad_len = usize::from(u16::from_be_bytes(*buf));
+                    if pad_len > MAX_EXT_PAD_LEN {
+                        this.failed = Some(CoreError::Malformed);
+                        return Poll::Ready(Err(CoreError::Malformed));
+                    }
+                    if pad_len == 0 {
+                        this.phase = OneShotPadPhase::InspectFirstByte { consumed_pad: true };
+                    } else {
+                        this.phase = OneShotPadPhase::DrainPad { rem: pad_len };
+                    }
+                }
+                OneShotPadPhase::DrainPad { rem } => {
+                    let mut sink = [0u8; 256];
+                    while *rem > 0 {
+                        let step = (*rem).min(sink.len());
+                        match Pin::new(&mut *this.inner).poll_read(cx, &mut sink[..step]) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => {
+                                this.failed = Some(err.clone());
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(0)) => {
+                                this.failed = Some(CoreError::UnexpectedEof);
+                                return Poll::Ready(Err(CoreError::UnexpectedEof));
+                            }
+                            Poll::Ready(Ok(n)) => *rem -= n,
+                        }
+                    }
+                    this.phase = OneShotPadPhase::InspectFirstByte { consumed_pad: true };
+                }
+            }
+        }
     }
 }
 

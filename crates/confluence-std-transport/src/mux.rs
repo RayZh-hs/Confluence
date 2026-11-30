@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use confluence_core::CoreError;
 use confluence_core::channel::{
-    ChannelCaps, IntoStreamHalves, StreamCarrier, StreamListener, StreamRead, StreamReadExt,
-    StreamWrite, StreamWriteExt,
+    ChannelCaps, IntoStreamHalves, PadPolicy, StreamCarrier, StreamListener, StreamRead,
+    StreamReadExt, StreamWrite, StreamWriteExt,
 };
 use confluence_core::constants::STREAM_CHUNK;
 use confluence_core::runtime::{BoxFuture, Runtime};
@@ -30,8 +30,8 @@ use confluence_std_util::time::with_clock_timeout;
 
 use crate::sync::{
     AsyncLock, BoundedQueue, NotifyFlag, OneshotSender, OwnedWakeListener, PermitPool,
-    QueuePushError, StreamHalvesIo, WakeSignal, io_to_core_error, lock_unpoisoned, oneshot_channel,
-    sleep_or_shutdown,
+    QueuePushError, SharedPadPolicyOverride, StreamHalvesIo, WakeSignal, io_to_core_error,
+    lock_unpoisoned, oneshot_channel, sleep_or_shutdown,
 };
 
 /// Extension name used when multiplexing `MuxStream` over a `0xFF` extension demuxer.
@@ -596,6 +596,7 @@ impl fmt::Debug for MuxStreamWrite {
 pub struct MuxStream {
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     stream_id: u32,
     stream: yamux::Stream,
     track: Arc<MuxConnTrack>,
@@ -607,6 +608,7 @@ impl MuxStream {
         stream: yamux::Stream,
         caps: ChannelCaps,
         source_tag: [u8; 16],
+        pad_policy: Option<Arc<dyn PadPolicy>>,
         track: Arc<MuxConnTrack>,
         slot: Arc<StreamSlotGuard>,
     ) -> Self {
@@ -614,11 +616,19 @@ impl MuxStream {
         Self {
             caps,
             source_tag,
+            pad_policy,
             stream_id,
             stream,
             track,
             slot,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 
     /// Returns the numeric `yamux` logical stream identifier.
@@ -638,6 +648,10 @@ impl IntoStreamHalves for MuxStream {
 
     fn source_tag(&self) -> [u8; 16] {
         self.source_tag
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     fn into_halves(self) -> (Self::Read, Self::Write) {
@@ -703,6 +717,7 @@ impl PooledConn {
         write: W,
         caps: ChannelCaps,
         source_tag: [u8; 16],
+        pad_policy: Option<Arc<dyn PadPolicy>>,
         config: MuxConfig,
         runtime: &Runtime,
     ) -> Self {
@@ -772,6 +787,7 @@ impl PooledConn {
                                                 ps.stream,
                                                 caps.clone(),
                                                 source_tag,
+                                                pad_policy.clone(),
                                                 Arc::clone(&track_driver),
                                                 ps.req.slot,
                                             );
@@ -978,6 +994,7 @@ pub struct MuxStreamCarrier<C: StreamCarrier> {
     inner: C,
     config: MuxConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
     pool: Arc<Mutex<HashMap<Vec<u8>, Arc<LocatorEntry>>>>,
 }
 
@@ -987,6 +1004,7 @@ impl<C: StreamCarrier + Clone> Clone for MuxStreamCarrier<C> {
             inner: self.inner.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
             pool: Arc::clone(&self.pool),
         }
     }
@@ -1000,8 +1018,17 @@ impl<C: StreamCarrier> MuxStreamCarrier<C> {
             inner,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
             pool: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by multiplexed [`MuxStream`]s instead of
+    /// forwarding the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Borrows the underlying [`StreamCarrier`].
@@ -1073,6 +1100,10 @@ impl<C: StreamCarrier> MuxStreamCarrier<C> {
         let raw = self.inner.dial_stream(locator).await?;
         let caps = raw.caps().with_overhead(MUX_OVERHEAD);
         let source_tag = raw.source_tag();
+        let pad_policy = match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => raw.pad_policy(),
+        };
         let (rd, mut wr) = raw.into_halves();
 
         with_clock_timeout(
@@ -1091,6 +1122,7 @@ impl<C: StreamCarrier> MuxStreamCarrier<C> {
             wr,
             caps,
             source_tag,
+            pad_policy,
             self.config,
             &self.runtime,
         ))
@@ -1125,7 +1157,12 @@ impl<C: StreamCarrier> StreamCarrier for MuxStreamCarrier<C> {
             };
 
             match conn.open_stream().await {
-                Ok(stream) => return Ok(stream),
+                Ok(mut stream) => {
+                    if let Some(ref override_policy) = self.pad_policy_override {
+                        stream = stream.with_pad_policy(override_policy.clone());
+                    }
+                    return Ok(stream);
+                }
                 Err(CoreError::Busy) => return Err(CoreError::Busy),
                 Err(err) if attempt == 0 => {
                     let mut guard = pin.entry.conn.lock().await;
@@ -1162,6 +1199,7 @@ struct MuxListenerShared<L: StreamListener> {
     inner: Arc<L>,
     config: MuxConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
     ready: Arc<BoundedQueue<MuxStream>>,
     conn_permits: Arc<PermitPool>,
     shutdown: Arc<NotifyFlag>,
@@ -1199,12 +1237,21 @@ impl<L: StreamListener> MuxStreamListener<L> {
                 inner: Arc::new(inner),
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 conn_permits: PermitPool::new(config.max_connections),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`MuxStream`]s instead of forwarding
+    /// the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
     }
 
     /// Stops accepting new underlying connections and closes the ready accept queue.
@@ -1223,6 +1270,7 @@ impl<L: StreamListener> MuxStreamListener<L> {
         let ready = Arc::clone(&self.shared.ready);
         let conn_permits = Arc::clone(&self.shared.conn_permits);
         let shutdown = Arc::clone(&self.shared.shutdown);
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
@@ -1275,11 +1323,16 @@ impl<L: StreamListener> MuxStreamListener<L> {
                 let ready_conn = Arc::clone(&ready);
                 let shutdown_conn = Arc::clone(&shutdown);
                 let clock_conn = Arc::clone(&runtime.clock);
+                let policy_override_conn = lock_unpoisoned(&pad_policy_override).clone();
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let _permit = permit;
                     let caps = raw.caps().with_overhead(MUX_OVERHEAD);
                     let source_tag = raw.source_tag();
+                    let pad_policy = match policy_override_conn {
+                        Some(override_policy) => override_policy,
+                        None => raw.pad_policy(),
+                    };
                     let (mut rd, wr) = raw.into_halves();
 
                     // Validate and consume the 1-byte `0x01` (`MUX_ST_FRAME`) preamble.
@@ -1344,6 +1397,7 @@ impl<L: StreamListener> MuxStreamListener<L> {
                                         stream,
                                         caps.clone(),
                                         source_tag,
+                                        pad_policy.clone(),
                                         Arc::clone(&track),
                                         slot,
                                     );

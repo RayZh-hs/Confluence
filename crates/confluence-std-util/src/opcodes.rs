@@ -43,6 +43,47 @@ pub const fn is_stun(op: u8) -> bool {
 /// local opcode.
 pub const EXTENSION_ESCAPE: u8 = 0xFF;
 
+// ---------------------------------------------------------------------------
+// Universal Extension Opcode Padding (`0xFE`)
+// ---------------------------------------------------------------------------
+
+/// Universal extension-level padding opcode (`0xFE`) shared across outer Confluence extensions
+/// (`confluence-std-transport`, `confluence-std-relay`, and third-party extensions).
+///
+/// - **Stream plane:** Trailing `[0xFE | len:u16 BE | zero_pad[len]]` atomically coalesced
+///   immediately after a real extension frame (never emitted as byte 0 of a new stream).
+/// - **Datagram plane:** Single-level `[0xFE | pad_len:u16 BE | inner_frame | zero_pad[pad_len]]`
+///   clamped strictly to live link MTU (non-recursive: `inner_frame[0] != 0xFE`).
+pub const EXT_PAD_OPCODE: u8 = 0xFE;
+
+/// Wire header length in bytes for [`EXT_PAD_OPCODE`] frames (`1 B opcode + 2 B u16 BE length = 3 B`).
+pub const EXT_PAD_HEADER_LEN: usize = 3;
+
+/// Maximum consecutive [`EXT_PAD_OPCODE`] frames permitted without an intervening real frame
+/// (and maximum nesting depth on datagrams) before failing with [`CoreError::Malformed`].
+pub const MAX_CONSECUTIVE_EXT_PAD: usize = 1;
+
+/// Hard upper bound on extension pad payload bytes (`2048 B`, matching Core's `MAX_SETUP_PAD`).
+pub const MAX_EXT_PAD_LEN: usize = 2048;
+
+/// Encodes the 3-byte [`EXT_PAD_OPCODE`] wire header `[0xFE | pad_len:u16 BE]`.
+#[must_use]
+#[inline]
+pub const fn encode_ext_pad_header(pad_len: u16) -> [u8; EXT_PAD_HEADER_LEN] {
+    let [hi, lo] = pad_len.to_be_bytes();
+    [EXT_PAD_OPCODE, hi, lo]
+}
+
+/// Parses a 3-byte [`EXT_PAD_OPCODE`] wire header `[0xFE | pad_len:u16 BE]`.
+#[must_use]
+#[inline]
+pub const fn parse_ext_pad_header(header: [u8; EXT_PAD_HEADER_LEN]) -> Option<u16> {
+    if header[0] != EXT_PAD_OPCODE {
+        return None;
+    }
+    Some(u16::from_be_bytes([header[1], header[2]]))
+}
+
 /// Length in bytes of a derived [`ExtensionId`] (`8 B`).
 pub const EXTENSION_ID_LEN: usize = 8;
 
@@ -147,7 +188,7 @@ impl fmt::Display for ExtensionId {
 }
 
 // ---------------------------------------------------------------------------
-// Compile-Time Disjointness Proof (`0xFF` & STUN vs Core v1 & TLS)
+// Compile-Time Disjointness Proof (`0xFF`, `0xFE` & STUN vs Core v1 & TLS)
 // ---------------------------------------------------------------------------
 
 const _: () = {
@@ -158,10 +199,19 @@ const _: () = {
     assert!(!is_stun(EXTENSION_ESCAPE));
     assert!(EXTENSION_ESCAPE != TLS_HANDSHAKE);
 
+    assert!(!is_core(EXT_PAD_OPCODE));
+    assert!(!is_datagram(EXT_PAD_OPCODE));
+    assert!(!is_stream(EXT_PAD_OPCODE));
+    assert!(!is_reserved(EXT_PAD_OPCODE));
+    assert!(!is_stun(EXT_PAD_OPCODE));
+    assert!(EXT_PAD_OPCODE != EXTENSION_ESCAPE);
+    assert!(EXT_PAD_OPCODE != TLS_HANDSHAKE);
+
     let mut s = STUN_RANGE_START;
     while s <= STUN_RANGE_END {
         assert!(!is_core(s));
         assert!(s != EXTENSION_ESCAPE);
+        assert!(s != EXT_PAD_OPCODE);
         s += 1;
     }
 
@@ -204,12 +254,25 @@ mod tests {
     }
 
     #[test]
-    fn extension_escape_disjoint_from_core_stun_and_tls() {
+    fn extension_escape_and_ext_pad_disjoint_from_core_stun_and_tls() {
         assert!(!is_core(EXTENSION_ESCAPE));
         assert!(!is_datagram(EXTENSION_ESCAPE));
         assert!(!is_stream(EXTENSION_ESCAPE));
         assert!(!is_reserved(EXTENSION_ESCAPE));
         assert!(!is_stun(EXTENSION_ESCAPE));
         assert_ne!(EXTENSION_ESCAPE, TLS_HANDSHAKE);
+
+        assert!(!is_core(EXT_PAD_OPCODE));
+        assert!(!is_datagram(EXT_PAD_OPCODE));
+        assert!(!is_stream(EXT_PAD_OPCODE));
+        assert!(!is_reserved(EXT_PAD_OPCODE));
+        assert!(!is_stun(EXT_PAD_OPCODE));
+        assert_ne!(EXT_PAD_OPCODE, EXTENSION_ESCAPE);
+        assert_ne!(EXT_PAD_OPCODE, TLS_HANDSHAKE);
+
+        let hdr = encode_ext_pad_header(512);
+        assert_eq!(hdr, [EXT_PAD_OPCODE, 0x02, 0x00]);
+        assert_eq!(parse_ext_pad_header(hdr), Some(512));
+        assert_eq!(parse_ext_pad_header([0x01, 0x02, 0x00]), None);
     }
 }

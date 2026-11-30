@@ -896,3 +896,193 @@ fn keygen_file_roundtrip_and_admin_timeout_constant_sanity() {
     let _ = fs::remove_file(&path);
     let _: SocketAddr = "127.0.0.1:0".parse().unwrap();
 }
+
+#[test]
+fn ingress_demux_precheck_accepts_dg_padded_and_shared_carriers_preserve_pad_policy() {
+    use core::task::{Context, Poll};
+    use confluence_core::channel::{
+        ChannelCaps, DatagramLink, PadFrameKind, PadPolicy, StreamCarrier, TrySendError,
+    };
+    use confluence_core::wire::outer::{DG_PADDED, SETUP_FWD};
+    use confluence_core::{LinkId, ScopeInstance};
+    use confluence_std_host::{IngressDemuxRegistry, SharedDatagramCarrier, SharedStreamCarrier};
+    use confluence_std_util::pad::FixedPadPolicy;
+
+    let tr = TestRuntime::new();
+    let dst_kp = ScopeKeypair::generate();
+    let dst_pk = dst_kp.public_key();
+    let dst_scope = ScopeInstance::builder(dst_kp, tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAllAuth))
+        .build();
+    let dst_node = Node::builder(tr.runtime.clone()).build();
+    dst_node.add_scope(Arc::clone(&dst_scope)).unwrap();
+
+    // Capture a genuine Core `DG_PADDED (0x21)`-wrapped `SETUP_FWD` packet produced by a Node
+    // whose DatagramLink carries `FixedPadPolicy::uniform(64)`.
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let cap_c = Arc::clone(&captured);
+
+    struct CapturePaddedLink {
+        inner: Arc<confluence_core::testing::MemoryDatagramLink>,
+        pad: Arc<dyn PadPolicy>,
+        captured: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl DatagramLink for CapturePaddedLink {
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+            self.inner.poll_send_ready(cx)
+        }
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push(packet.payload().to_vec());
+            self.inner.try_send(packet)
+        }
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            self.inner.poll_recv(cx)
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            self.inner.source_tag()
+        }
+        fn link_id(&self) -> LinkId {
+            self.inner.link_id()
+        }
+        fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+            Some(Arc::clone(&self.pad))
+        }
+    }
+
+    struct PaddedMemCarrier {
+        inner: confluence_core::testing::MemoryDatagramCarrier,
+        pad: Arc<dyn PadPolicy>,
+        captured: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl DatagramCarrier for PaddedMemCarrier {
+        type Link = CapturePaddedLink;
+        fn caps(&self) -> ChannelCaps {
+            self.inner.caps()
+        }
+        async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+            let l = self.inner.open_link(locator).await?;
+            Ok(CapturePaddedLink {
+                inner: l,
+                pad: Arc::clone(&self.pad),
+                captured: Arc::clone(&self.captured),
+            })
+        }
+    }
+
+    let (mem_c, _mem_l, _) = memory_datagram_channel(1400);
+    let pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(64));
+    let padded_dg_carrier = PaddedMemCarrier {
+        inner: mem_c,
+        pad: Arc::clone(&pad),
+        captured: cap_c,
+    };
+
+    // 1. Verify `SharedDatagramCarrier` preserves `pad_policy()` transparently.
+    let shared_dg = SharedDatagramCarrier::new(padded_dg_carrier);
+    let opened_dg = tr
+        .spawner
+        .try_block_on(shared_dg.open_link(b"dst"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        opened_dg
+            .pad_policy()
+            .expect("SharedDatagramCarrier must preserve inner DatagramLink::pad_policy")
+            .pad_len(PadFrameKind::Setup, 0, 100),
+        64
+    );
+
+    // Trigger a Core datagram dial over `shared_dg` to emit a real `DG_PADDED(SETUP_FWD)` packet.
+    let src_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    src_scope
+        .register_datagram_carrier("dg", shared_dg)
+        .unwrap();
+    let src_scope_task = Arc::clone(&src_scope);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let path = confluence_core::path::ExplicitPath::direct(1, "dg", b"dst".to_vec());
+        let _ = src_scope_task
+            .dial_datagram_via(dst_pk, "echo", 1152, path)
+            .await;
+    }));
+    tr.drive_until_idle();
+
+    let first_pkt = captured
+        .lock()
+        .unwrap()
+        .first()
+        .expect("Core must emit a DG_PADDED SETUP_FWD packet")
+        .clone();
+    let reg = IngressDemuxRegistry::new();
+    assert_eq!(first_pkt[0], DG_PADDED);
+    assert!(
+        reg.precheck_core_datagram(&dst_node, &first_pkt),
+        "IngressDemuxRegistry::precheck_core_datagram must accept DG_PADDED-wrapped SETUP_FWD"
+    );
+
+    // Reject nested DG_PADDED, truncated DG_PADDED, and non-setup opcodes.
+    let mut nested = vec![DG_PADDED, 0x00, 0x04];
+    nested.extend_from_slice(&first_pkt);
+    nested.extend_from_slice(&[0u8; 4]);
+    assert!(!reg.precheck_core_datagram(&dst_node, &nested));
+    assert!(!reg.precheck_core_datagram(&dst_node, &[DG_PADDED, 0x00]));
+    assert!(!reg.precheck_core_datagram(
+        &dst_node,
+        &[SETUP_FWD, 0x00, 0x01]
+    ));
+
+    // 2. Verify `SharedStreamCarrier` (`BoxedStream::from_stream`) preserves `pad_policy()`.
+    struct PaddedStream(BoxedStream);
+    impl IntoStreamHalves for PaddedStream {
+        type Read = Box<dyn confluence_core::channel::StreamRead>;
+        type Write = Box<dyn confluence_core::channel::StreamWrite>;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            self.0.source_tag()
+        }
+        fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+            self.0.pad_policy()
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            self.0.into_halves()
+        }
+    }
+    struct PaddedStreamCarrier {
+        pad: Arc<dyn PadPolicy>,
+    }
+    impl StreamCarrier for PaddedStreamCarrier {
+        type Stream = PaddedStream;
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(16_384, true)
+        }
+        async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            let pair = MemoryStreamPair::pair(4096);
+            Ok(PaddedStream(
+                BoxedStream::from_stream(pair.a).with_pad_policy(Some(Arc::clone(&self.pad))),
+            ))
+        }
+    }
+
+    let shared_st = SharedStreamCarrier::new(PaddedStreamCarrier {
+        pad: Arc::clone(&pad),
+    });
+    let boxed = tr
+        .spawner
+        .try_block_on(shared_st.dial_stream(b"dst"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        boxed
+            .pad_policy()
+            .expect("SharedStreamCarrier must preserve inner IntoStreamHalves::pad_policy")
+            .pad_len(PadFrameKind::Data, 0, 100),
+        64
+    );
+}

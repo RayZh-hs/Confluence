@@ -9,7 +9,8 @@
 //!
 //! 1. **Pattern B — Shared-Socket Core Demux ([`UdpSocketMux::bind`] / [`CoreUdpDemux`]):**
 //!    - Routes Core Datagram bytes (`wire::outer::is_datagram(b0)`) to the primary Core domain,
-//!      gating unknown peer creation strictly by `(b0 == SETUP_FWD || b0 == SETUP_FRAG)` plus
+//!      gating unknown peer creation strictly by
+//!      `(b0 == SETUP_FWD || b0 == SETUP_FRAG || b0 == DG_PADDED)` plus
 //!      stack-only `precheck_datagram_setup` (wired automatically by [`UdpSocketMux::serve_on_node`]
 //!      and [`UdpSocketMux::serve_on_scope`]).
 //!    - Supports stateless [`NonCoreDatagramHandler`]s (e.g., STUN `0x00..=0x03`, or collision-free
@@ -40,11 +41,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use confluence_core::channel::{
     ChannelCaps, DatagramAdmission, DatagramCarrier, DatagramIngress, DatagramLink,
-    DatagramListener, MtuSender, MtuWatch, TrySendError,
+    DatagramListener, MtuSender, MtuWatch, PadPolicy, TrySendError,
 };
 use confluence_core::constants::DATAGRAM_MTU;
 use confluence_core::runtime::{BoxFuture, Clock, MonotonicTime, Runtime};
-use confluence_core::wire::outer::{SETUP_FRAG, SETUP_FWD, is_core, is_datagram};
+use confluence_core::wire::outer::{DG_PADDED, SETUP_FRAG, SETUP_FWD, is_core, is_datagram};
 use confluence_core::{CoreError, LinkId, Node, PacketBuf, ScopeInstance};
 use confluence_std_util::opcodes::{EXTENSION_ESCAPE, EXTENSION_HEADER_LEN, ExtensionId};
 use confluence_std_util::pool::{PacketPool, PacketPoolStats};
@@ -975,6 +976,7 @@ struct PeerDomain {
     limits: UdpIngressLimits,
     is_core_domain: bool,
     ext_prefix: Option<[u8; EXTENSION_HEADER_LEN]>,
+    pad_policy: Mutex<Option<Arc<dyn PadPolicy>>>,
     opening_predicate: Mutex<OpeningPredicate>,
     peers: Mutex<PeerTableState>,
     accept_queue: Arc<DomainAcceptQueue>,
@@ -1002,6 +1004,7 @@ impl PeerDomain {
             limits,
             is_core_domain,
             ext_prefix,
+            pad_policy: Mutex::new(None),
             opening_predicate: Mutex::new(opening_predicate),
             peers: Mutex::new(PeerTableState {
                 entries: HashMap::new(),
@@ -1014,6 +1017,14 @@ impl PeerDomain {
             accept_queue: Arc::new(DomainAcceptQueue::new(accept_cap)),
             counters: Arc::new(DomainCounters::default()),
         })
+    }
+
+    fn set_pad_policy(&self, policy: Option<Arc<dyn PadPolicy>>) {
+        *lock_unpoisoned(&self.pad_policy) = policy;
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        lock_unpoisoned(&self.pad_policy).clone()
     }
 
     fn caps(&self) -> ChannelCaps {
@@ -1039,7 +1050,7 @@ impl PeerDomain {
         }
         if self.is_core_domain {
             let b0 = wire[0];
-            if b0 != SETUP_FWD && b0 != SETUP_FRAG {
+            if b0 != SETUP_FWD && b0 != SETUP_FRAG && b0 != DG_PADDED {
                 return false;
             }
         }
@@ -1217,6 +1228,7 @@ impl PeerDomain {
             mtu_tx: Mutex::new(mtu_tx),
             caps,
             ext_prefix: self.ext_prefix,
+            pad_policy: self.pad_policy(),
             queue: Arc::clone(&queue),
             closed: Arc::clone(&closed),
             activity: Arc::clone(&activity),
@@ -1484,6 +1496,7 @@ struct UdpPeerLinkInner {
     mtu_tx: Mutex<MtuSender>,
     caps: ChannelCaps,
     ext_prefix: Option<[u8; EXTENSION_HEADER_LEN]>,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     queue: Arc<BoundedPacketQueue>,
     closed: Arc<AtomicBool>,
     activity: Arc<PeerActivity>,
@@ -1707,6 +1720,10 @@ impl DatagramLink for UdpPeerLink {
 
     fn link_id(&self) -> LinkId {
         self.inner.link_id
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.inner.pad_policy.clone()
     }
 }
 
@@ -2084,6 +2101,26 @@ impl UdpSubMux {
             base_mtu: self.domain.shared.base_mtu,
             ext_prefix: self.domain.ext_prefix,
         }
+    }
+
+    /// Configures an optional Core [`PadPolicy`] attached to newly created [`UdpPeerLink`]s in
+    /// this sub-mux domain.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.domain.set_pad_policy(policy);
+        self
+    }
+
+    /// Updates the optional Core [`PadPolicy`] attached to newly created [`UdpPeerLink`]s in this
+    /// sub-mux domain.
+    pub fn set_pad_policy(&self, policy: Option<Arc<dyn PadPolicy>>) {
+        self.domain.set_pad_policy(policy);
+    }
+
+    /// Returns the currently configured [`PadPolicy`] for this sub-mux domain, if any.
+    #[must_use]
+    pub fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.domain.pad_policy()
     }
 }
 
@@ -2509,8 +2546,9 @@ impl UdpSocketMux {
         config: UdpConfig,
         runtime: Runtime,
     ) -> Result<Self, CoreError> {
-        // Default Core precheck accepts `SETUP_FWD`/`SETUP_FRAG` (already checked by `is_core_domain`);
-        // `serve_on_node` / `serve_on_scope` install `precheck_datagram_setup` automatically.
+        // Default Core precheck accepts `SETUP_FWD`/`SETUP_FRAG`/`DG_PADDED` (already checked by
+        // `is_core_domain`); `serve_on_node` / `serve_on_scope` install `precheck_datagram_setup`
+        // automatically.
         Self::build(
             socket,
             config,
@@ -2648,6 +2686,26 @@ impl UdpSocketMux {
     #[must_use]
     pub fn stats(&self) -> UdpMuxStats {
         self.inner.primary.stats()
+    }
+
+    /// Configures an optional Core [`PadPolicy`] attached to newly created [`UdpPeerLink`]s in
+    /// the primary domain.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.inner.primary.set_pad_policy(policy);
+        self
+    }
+
+    /// Updates the optional Core [`PadPolicy`] attached to newly created [`UdpPeerLink`]s in the
+    /// primary domain.
+    pub fn set_pad_policy(&self, policy: Option<Arc<dyn PadPolicy>>) {
+        self.inner.primary.set_pad_policy(policy);
+    }
+
+    /// Returns the currently configured [`PadPolicy`] for the primary domain, if any.
+    #[must_use]
+    pub fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.inner.primary.pad_policy()
     }
 
     /// Installs or replaces the stack-only unknown-peer precheck predicate on the primary domain.

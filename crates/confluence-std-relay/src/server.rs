@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 #[cfg(all(feature = "net", feature = "datagram"))]
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(feature = "datagram")]
 use confluence_core::PacketBuf;
@@ -40,6 +40,7 @@ use confluence_core::channel::{DatagramLink, DatagramLinkExt, DatagramListener, 
 use confluence_core::constants::DATAGRAM_MTU;
 #[cfg(feature = "stream")]
 use confluence_core::constants::STREAM_CHUNK;
+use confluence_core::constants::{LOAD_HYSTERESIS_DURATION, NAME_MAX_LEN};
 #[cfg(feature = "datagram")]
 use confluence_core::handler::DatagramTransitHandler;
 #[cfg(feature = "stream")]
@@ -52,6 +53,8 @@ use confluence_core::{
 use confluence_std_net::{NonCoreDatagramHandler, UdpReplySocket, UdpSocketMux};
 #[cfg(all(feature = "net", feature = "stream"))]
 use confluence_std_net::{SharedStreamDemuxListener, StreamSubListener};
+#[cfg(all(feature = "net", feature = "datagram"))]
+use confluence_std_util::opcodes::EXTENSION_HEADER_LEN;
 #[cfg(feature = "datagram")]
 use confluence_std_util::queue::BoundedPacketQueue;
 #[cfg(feature = "datagram")]
@@ -73,35 +76,36 @@ use crate::crypto::RelaySessionKeys;
 use crate::crypto::compute_stream_activate_mac;
 use crate::crypto::{
     PeerPoP, RegisterOkPayload, RelayKeypair, RelayNoiseResponder, RelayReplay,
-    check_wall_clock_freshness, verify_mac1_with_key,
+    check_wall_clock_freshness, verify_deregister_mac, verify_mac1_with_key,
 };
 #[cfg(feature = "datagram")]
 use crate::crypto::{
-    RelayCookieProtector, compute_dg_bind_mac, compute_keepalive_mac, verify_deregister_mac,
-    verify_dg_bind_mac, verify_keepalive_mac,
+    RelayCookieProtector, compute_dg_bind_mac, compute_keepalive_mac, verify_dg_bind_mac,
+    verify_keepalive_mac,
 };
 use crate::error::RelayError;
 use crate::sync::{NotifyFlag, sleep_or_shutdown, with_deadline_or_shutdown};
 #[cfg(feature = "stream")]
 use crate::sync::{
     OneShotReceiver, OneShotSender, oneshot, read_exact_deadline_or_shutdown,
-    write_all_flush_deadline,
+    write_all_flush_deadline, write_all_flush_deadline_or_shutdown,
 };
 #[cfg(feature = "datagram")]
 use crate::wire::RegPlaintext;
 #[cfg(feature = "datagram")]
 use crate::wire::{
-    RELAY_CHALLENGE_LEN, RELAY_DEREGISTER, RELAY_DG_BIND, RELAY_DG_FORWARD,
-    RELAY_DG_FORWARD_HEADER_LEN, RELAY_FLAG_DIRECT_DG, RELAY_HELLO, RELAY_KEEPALIVE,
-    RELAY_REGISTER, encode_challenge, encode_dg_bind, encode_keepalive, parse_datagram_reg_frame,
-    parse_deregister, parse_dg_bind, parse_dg_forward_slice, parse_keepalive,
-    prepend_dg_forward_header, strip_dg_forward_header,
+    RELAY_CHALLENGE_LEN, RELAY_DG_BIND, RELAY_DG_FORWARD, RELAY_DG_FORWARD_HEADER_LEN,
+    RELAY_FLAG_DIRECT_DG, RELAY_HELLO, RELAY_KEEPALIVE, RELAY_REGISTER, encode_challenge,
+    encode_dg_bind, encode_keepalive, parse_datagram_reg_frame, parse_dg_bind,
+    parse_dg_forward_slice, parse_keepalive, prepend_dg_forward_header, strip_dg_forward_header,
 };
-use crate::wire::{RELAY_FLAG_PROBE_ONLY, decode_reg_plaintext};
+use crate::wire::{
+    RELAY_DEREGISTER, RELAY_FLAG_PROBE_ONLY, decode_reg_plaintext, parse_deregister,
+};
 #[cfg(feature = "stream")]
 use crate::wire::{
-    RELAY_FLAG_REPLACE, RELAY_ST_FRAME_MAX, RELAY_ST_FRAME_MIN, RELAY_STREAM_CLAIM,
-    encode_stream_activate, is_relay_stream_reg_opcode,
+    RELAY_DEREGISTER_LEN, RELAY_FLAG_REPLACE, RELAY_ST_FRAME_MAX, RELAY_ST_FRAME_MIN,
+    RELAY_STREAM_CLAIM, encode_stream_activate, is_relay_stream_reg_opcode,
 };
 
 const MAX_BOUND_REVOKERS_PER_PLANE: usize = 64;
@@ -151,21 +155,166 @@ impl ServerMetrics {
     }
 }
 
+const FAILED_MSG1_WINDOW: Duration = Duration::from_secs(1);
+
+struct LoadTrackerState {
+    manual_override: Option<bool>,
+    auto_under_load: bool,
+    below_since: Option<MonotonicTime>,
+    last_high_at: MonotonicTime,
+    failed_window_start: MonotonicTime,
+    failed_in_window: usize,
+}
+
+impl LoadTrackerState {
+    #[inline]
+    fn high_pending_threshold(max_pending: usize) -> usize {
+        let cap = max_pending.max(1);
+        if cap == 1 { 1 } else { cap.div_ceil(2) }
+    }
+
+    #[inline]
+    fn failed_high_threshold(max_pending: usize) -> usize {
+        (max_pending.max(1) / 16).clamp(8, 32)
+    }
+
+    fn evaluate(&mut self, used: usize, max_pending: usize, now: MonotonicTime) -> bool {
+        if now.saturating_duration_since(self.failed_window_start) >= FAILED_MSG1_WINDOW {
+            self.failed_window_start = now;
+            self.failed_in_window = 0;
+        }
+        let cap = max_pending.max(1);
+        let high_pending = Self::high_pending_threshold(cap);
+        let low_pending = cap / 4;
+        let failed_high = Self::failed_high_threshold(cap);
+        let failed_low = failed_high / 2;
+
+        if used >= high_pending || self.failed_in_window >= failed_high {
+            self.auto_under_load = true;
+            self.below_since = None;
+            self.last_high_at = now;
+        } else if self.auto_under_load {
+            if used <= low_pending && self.failed_in_window <= failed_low {
+                match self.below_since {
+                    None => {
+                        if now.saturating_duration_since(self.last_high_at)
+                            >= FAILED_MSG1_WINDOW.saturating_add(LOAD_HYSTERESIS_DURATION)
+                        {
+                            self.auto_under_load = false;
+                        } else {
+                            self.below_since = Some(now);
+                        }
+                    }
+                    Some(since)
+                        if now.saturating_duration_since(since) >= LOAD_HYSTERESIS_DURATION =>
+                    {
+                        self.auto_under_load = false;
+                        self.below_since = None;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                self.below_since = None;
+            }
+        }
+        self.manual_override.unwrap_or(self.auto_under_load)
+    }
+}
+
+struct RelayLoadTracker {
+    cached: AtomicBool,
+    state: Mutex<LoadTrackerState>,
+}
+
+impl RelayLoadTracker {
+    fn new(initial_override: Option<bool>, now: MonotonicTime) -> Self {
+        Self {
+            cached: AtomicBool::new(initial_override.unwrap_or(false)),
+            state: Mutex::new(LoadTrackerState {
+                manual_override: initial_override,
+                auto_under_load: false,
+                below_since: None,
+                last_high_at: now,
+                failed_window_start: now,
+                failed_in_window: 0,
+            }),
+        }
+    }
+
+    fn set_override(&self, override_load: Option<bool>) {
+        let mut st = self.state.lock();
+        st.manual_override = override_load;
+        let active = st.manual_override.unwrap_or(st.auto_under_load);
+        self.cached.store(active, Ordering::Release);
+    }
+
+    fn update_pending(&self, used: usize, max_pending: usize, now: MonotonicTime) -> bool {
+        let high = LoadTrackerState::high_pending_threshold(max_pending);
+        if !self.cached.load(Ordering::Acquire) && used < high {
+            return false;
+        }
+        let mut st = self.state.lock();
+        let active = st.evaluate(used, max_pending, now);
+        self.cached.store(active, Ordering::Release);
+        active
+    }
+
+    #[cfg(feature = "datagram")]
+    fn record_msg1_failure(&self, used: usize, max_pending: usize, now: MonotonicTime) -> bool {
+        let mut st = self.state.lock();
+        if now.saturating_duration_since(st.failed_window_start) >= FAILED_MSG1_WINDOW {
+            st.failed_window_start = now;
+            st.failed_in_window = 0;
+        }
+        st.failed_in_window = st.failed_in_window.saturating_add(1);
+        let active = st.evaluate(used, max_pending, now);
+        self.cached.store(active, Ordering::Release);
+        active
+    }
+
+    fn is_under_load(&self, used: usize, max_pending: usize, now: MonotonicTime) -> bool {
+        if !self.cached.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut st = self.state.lock();
+        if let Some(ov) = st.manual_override {
+            return ov;
+        }
+        let active = st.evaluate(used, max_pending, now);
+        self.cached.store(active, Ordering::Release);
+        active
+    }
+}
+
 struct PendingRegPermit {
     counter: Arc<AtomicUsize>,
+    max: usize,
+    load_tracker: Arc<RelayLoadTracker>,
+    clock: Arc<dyn confluence_core::runtime::Clock>,
 }
 
 impl PendingRegPermit {
-    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+    fn try_acquire(
+        counter: &Arc<AtomicUsize>,
+        max: usize,
+        load_tracker: &Arc<RelayLoadTracker>,
+        clock: &Arc<dyn confluence_core::runtime::Clock>,
+    ) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= max {
+                load_tracker.update_pending(cur, max, clock.now());
                 return None;
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
+                    let used = cur + 1;
+                    load_tracker.update_pending(used, max, clock.now());
                     return Some(Self {
                         counter: Arc::clone(counter),
+                        max,
+                        load_tracker: Arc::clone(load_tracker),
+                        clock: Arc::clone(clock),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -176,7 +325,10 @@ impl PendingRegPermit {
 
 impl Drop for PendingRegPermit {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+        let used = prev.saturating_sub(1);
+        self.load_tracker
+            .update_pending(used, self.max, self.clock.now());
     }
 }
 
@@ -201,7 +353,10 @@ struct StandbySlot {
 struct StreamTargetEntry {
     owner: PublicKey,
     standbys: VecDeque<StandbySlot>,
+    pending_reservations: usize,
     had_live_standby: bool,
+    presence_expires_at: MonotonicTime,
+    unreg_tokens: VecDeque<(u64, Zeroizing<[u8; 32]>)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +407,14 @@ impl DatagramReturnSink {
         match self {
             Self::Link(l) => l.caps(),
             #[cfg(feature = "net")]
-            Self::Udp { .. } => ChannelCaps::fixed(DATAGRAM_MTU, false),
+            Self::Udp { reply, .. } => {
+                let base = ChannelCaps::fixed(DATAGRAM_MTU, false);
+                if reply.extension_id().is_some() {
+                    base.with_overhead(EXTENSION_HEADER_LEN as u16)
+                } else {
+                    base
+                }
+            }
         }
     }
 
@@ -278,7 +440,15 @@ impl DatagramReturnSink {
             #[cfg(feature = "net")]
             Self::Udp { reply, addr } => match reply.try_send_to(*addr, pkt.payload()) {
                 Ok(_) => Ok(()),
-                Err(err) => Err(TrySendError::new(err, pkt)),
+                Err(err) => {
+                    let mapped = match err {
+                        CoreError::MtuTooSmall(m) if reply.extension_id().is_some() => {
+                            CoreError::MtuTooSmall(m.saturating_sub(EXTENSION_HEADER_LEN as u16))
+                        }
+                        other => other,
+                    };
+                    Err(TrySendError::new(mapped, pkt))
+                }
             },
         }
     }
@@ -340,10 +510,11 @@ impl RelayMuxLink {
         }
     }
 
-    fn update_sink(&self, new_sink: DatagramReturnSink, new_binding_id: u32) {
+    fn update_sink(&self, new_sink: DatagramReturnSink, new_binding_id: u32, new_mode: RelayDgMode) {
         let mut st = self.state.lock();
         st.sink = new_sink;
         st.binding_id = new_binding_id;
+        st.mode = new_mode;
     }
 
     fn push_rx(&self, pkt: PacketBuf) {
@@ -435,6 +606,7 @@ impl DatagramLink for RelayMuxLink {
 #[cfg(feature = "datagram")]
 struct DatagramTargetEntry {
     owner: PublicKey,
+    session_id: SessionId,
     session_token: u64,
     binding_id: u32,
     mode: RelayDgMode,
@@ -454,6 +626,8 @@ struct DatagramTargetEntry {
 struct RelayTables {
     #[cfg(feature = "stream")]
     stream_targets: HashMap<String, StreamTargetEntry>,
+    #[cfg(feature = "stream")]
+    stream_tokens: HashMap<u64, String>,
     #[cfg(feature = "datagram")]
     datagram_targets: HashMap<String, DatagramTargetEntry>,
     #[cfg(feature = "datagram")]
@@ -471,6 +645,8 @@ impl RelayTables {
         Self {
             #[cfg(feature = "stream")]
             stream_targets: HashMap::new(),
+            #[cfg(feature = "stream")]
+            stream_tokens: HashMap::new(),
             #[cfg(feature = "datagram")]
             datagram_targets: HashMap::new(),
             #[cfg(feature = "datagram")]
@@ -482,6 +658,21 @@ impl RelayTables {
             stream_revokers: Vec::new(),
             datagram_revokers: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "stream")]
+    fn remove_stream_target(&mut self, target: &str) -> Option<StreamTargetEntry> {
+        let entry = self.stream_targets.remove(target)?;
+        for (tok, _) in &entry.unreg_tokens {
+            self.stream_tokens.remove(tok);
+        }
+        Some(entry)
+    }
+
+    #[cfg(feature = "stream")]
+    fn clear_all_stream_targets(&mut self) -> Vec<(String, StreamTargetEntry)> {
+        self.stream_tokens.clear();
+        self.stream_targets.drain().collect()
     }
 
     #[cfg(feature = "datagram")]
@@ -583,7 +774,7 @@ struct RelayInner {
     pending_regs: Arc<AtomicUsize>,
     #[cfg(feature = "stream")]
     next_id: AtomicU64,
-    under_load_override: Mutex<Option<bool>>,
+    load_tracker: Arc<RelayLoadTracker>,
     shutdown: NotifyFlag,
 }
 
@@ -599,12 +790,12 @@ impl RelayInner {
     }
 
     #[cfg(feature = "datagram")]
-    fn is_under_load(&self) -> bool {
-        if let Some(ov) = *self.under_load_override.lock() {
-            return ov;
-        }
-        let pending = self.pending_regs.load(Ordering::Acquire);
-        pending.saturating_mul(2) >= self.config.max_pending_regs
+    fn is_under_load(&self, now: MonotonicTime) -> bool {
+        self.load_tracker.is_under_load(
+            self.pending_regs.load(Ordering::Acquire),
+            self.config.max_pending_regs,
+            now,
+        )
     }
 
     fn sync_gauges_locked(&self, tables: &RelayTables) {
@@ -646,9 +837,9 @@ impl RelayInner {
         plane: Plane,
         credential: &[u8],
         is_renewal: bool,
+        session_id: SessionId,
     ) -> Result<confluence_core::auth::Lease, RelayError> {
         let full_target = format!("{}{}", self.config.transit_prefix, target);
-        let session_id = SessionId::next();
         let req = AuthRequest::new(
             pop.peer_public_key,
             TargetRef::Transit {
@@ -706,7 +897,7 @@ impl RelayInner {
                             .map(|(k, _)| k.clone())
                             .collect();
                         for k in keys {
-                            if let Some(mut entry) = tables.stream_targets.remove(&k) {
+                            if let Some(mut entry) = tables.remove_stream_target(&k) {
                                 for s in entry.standbys.drain(..) {
                                     dropped_slots.push(s);
                                 }
@@ -737,30 +928,53 @@ impl RelayInner {
                     let _ = pk;
                 }
                 Revocation::Transit(name) => {
-                    let suffix = name
-                        .strip_prefix(&self.config.transit_prefix)
-                        .unwrap_or(&name)
-                        .to_owned();
-                    #[cfg(feature = "stream")]
-                    if let Some(mut entry) = tables.stream_targets.remove(&suffix) {
-                        for s in entry.standbys.drain(..) {
-                            dropped_slots.push(s);
+                    if name == self.config.transit_prefix {
+                        #[cfg(feature = "stream")]
+                        for (k, mut entry) in tables.clear_all_stream_targets() {
+                            for s in entry.standbys.drain(..) {
+                                dropped_slots.push(s);
+                            }
+                            if entry.had_live_standby {
+                                stream_targets.push(k);
+                            }
                         }
-                        if entry.had_live_standby {
-                            stream_targets.push(suffix.clone());
+                        #[cfg(feature = "datagram")]
+                        {
+                            let keys: Vec<String> =
+                                tables.datagram_targets.keys().cloned().collect();
+                            for k in keys {
+                                if let Some(entry) = tables.remove_datagram_target(&k) {
+                                    close_muxes.push(entry.mux_link);
+                                    dropped_guards.extend(entry.guards);
+                                    dropped_guards.extend(entry.lease_guards);
+                                    datagram_targets.push(k);
+                                }
+                            }
                         }
-                    }
-                    #[cfg(feature = "datagram")]
-                    if let Some(entry) = tables.remove_datagram_target(&suffix) {
-                        close_muxes.push(entry.mux_link);
-                        dropped_guards.extend(entry.guards);
-                        dropped_guards.extend(entry.lease_guards);
-                        datagram_targets.push(suffix);
+                    } else if let Some(suffix) = name.strip_prefix(&self.config.transit_prefix) {
+                        if !suffix.is_empty() {
+                            #[cfg(feature = "stream")]
+                            if let Some(mut entry) = tables.remove_stream_target(suffix) {
+                                for s in entry.standbys.drain(..) {
+                                    dropped_slots.push(s);
+                                }
+                                if entry.had_live_standby {
+                                    stream_targets.push(suffix.to_owned());
+                                }
+                            }
+                            #[cfg(feature = "datagram")]
+                            if let Some(entry) = tables.remove_datagram_target(suffix) {
+                                close_muxes.push(entry.mux_link);
+                                dropped_guards.extend(entry.guards);
+                                dropped_guards.extend(entry.lease_guards);
+                                datagram_targets.push(suffix.to_owned());
+                            }
+                        }
                     }
                 }
                 Revocation::All => {
                     #[cfg(feature = "stream")]
-                    for (k, mut entry) in tables.stream_targets.drain() {
+                    for (k, mut entry) in tables.clear_all_stream_targets() {
                         for s in entry.standbys.drain(..) {
                             dropped_slots.push(s);
                         }
@@ -802,6 +1016,11 @@ impl RelayInner {
     }
 
     fn sweep_expired(&self, now: MonotonicTime) {
+        let _ = self.load_tracker.is_under_load(
+            self.pending_regs.load(Ordering::Acquire),
+            self.config.max_pending_regs,
+            now,
+        );
         let cleanup = {
             let mut tables = self.tables.lock();
             #[cfg(feature = "stream")]
@@ -823,7 +1042,7 @@ impl RelayInner {
 
             #[cfg(feature = "stream")]
             {
-                let mut empty_keys = Vec::new();
+                let mut expired_keys = Vec::new();
                 for (target, entry) in &mut tables.stream_targets {
                     let mut i = 0;
                     while i < entry.standbys.len() {
@@ -835,12 +1054,15 @@ impl RelayInner {
                             i += 1;
                         }
                     }
-                    if entry.standbys.is_empty() {
-                        empty_keys.push(target.clone());
+                    if entry.standbys.is_empty()
+                        && entry.pending_reservations == 0
+                        && now >= entry.presence_expires_at
+                    {
+                        expired_keys.push(target.clone());
                     }
                 }
-                for target in empty_keys {
-                    if let Some(entry) = tables.stream_targets.remove(&target) {
+                for target in expired_keys {
+                    if let Some(entry) = tables.remove_stream_target(&target) {
                         if entry.had_live_standby {
                             stream_targets.push(target);
                         }
@@ -999,15 +1221,14 @@ impl RelayServer {
         #[cfg(feature = "datagram")]
         let cookie_protector =
             RelayCookieProtector::new(&keypair, config.cookie_rotation_interval, now);
-        #[cfg(not(feature = "datagram"))]
-        let _ = now;
+        let load_tracker = Arc::new(RelayLoadTracker::new(config.under_load_override, now));
 
         let rev_streams = authorizer.revocation_streams();
         let inner = Arc::new(RelayInner {
             keypair,
             runtime,
             authorizer,
-            under_load_override: Mutex::new(config.under_load_override),
+            load_tracker,
             config,
             reg_pub_id: PublicationId::next(),
             replay,
@@ -1049,7 +1270,7 @@ impl RelayServer {
 
     /// Overrides flood-cookie challenge load mode (`Some(true)` forces cookies, `None` auto).
     pub fn set_under_load(&self, override_load: Option<bool>) {
-        *self.inner.under_load_override.lock() = override_load;
+        self.inner.load_tracker.set_override(override_load);
     }
 
     /// Attaches an external revocation receiver to the relay registration registry.
@@ -1125,12 +1346,18 @@ impl RelayServer {
         })
     }
 
-    /// Accepts a single inbound passive client stream (`RELAY_STREAM_CLAIM 0x07`, `0x01`, or `0x03`).
+    /// Accepts a single inbound passive client stream (`RELAY_STREAM_CLAIM 0x07`, `0x01`, `0x03`,
+    /// or `RELAY_DEREGISTER 0x06`).
     #[cfg(feature = "stream")]
     pub fn accept_stream<S: IntoStreamHalves>(&self, stream: S) {
+        if self.inner.shutdown.is_triggered() {
+            return;
+        }
         let Some(permit) = PendingRegPermit::try_acquire(
             &self.inner.pending_regs,
             self.inner.config.max_pending_regs,
+            &self.inner.load_tracker,
+            &self.inner.runtime.clock,
         ) else {
             self.inner
                 .metrics
@@ -1161,7 +1388,8 @@ impl RelayServer {
         }
     }
 
-    /// Returns the passive relay stream opcodes (`RELAY_HELLO`, `RELAY_REGISTER`, `RELAY_STREAM_CLAIM`).
+    /// Returns the passive relay stream opcodes (`RELAY_HELLO`, `RELAY_REGISTER`,
+    /// `RELAY_STREAM_CLAIM`, `RELAY_DEREGISTER`).
     #[cfg(feature = "stream")]
     #[must_use]
     pub const fn non_core_stream_bytes() -> &'static [u8] {
@@ -1169,6 +1397,7 @@ impl RelayServer {
             crate::wire::RELAY_HELLO,
             crate::wire::RELAY_REGISTER,
             RELAY_STREAM_CLAIM,
+            RELAY_DEREGISTER,
         ]
     }
 
@@ -1303,37 +1532,31 @@ impl StreamTransitHandler for PassiveStreamTransit {
                 if self.inner.shutdown.is_triggered() {
                     return Err(CoreError::Closed);
                 }
-                let popped = {
+                let (chosen, expired_slots) = {
                     let mut tables = self.inner.tables.lock();
-                    let entry = tables
-                        .stream_targets
-                        .get_mut(target)
-                        .ok_or(CoreError::TargetUnreachable)?;
+                    let Some(entry) = tables.stream_targets.get_mut(target) else {
+                        return Err(CoreError::TargetUnreachable);
+                    };
                     let now = self.inner.runtime.clock.now();
                     let mut chosen: Option<StandbySlot> = None;
+                    let mut expired_slots = Vec::new();
                     while let Some(slot) = entry.standbys.pop_front() {
                         if now < slot.expires_at {
                             chosen = Some(slot);
                             break;
                         }
+                        expired_slots.push(slot);
                     }
-                    let should_retire = entry.standbys.is_empty();
-                    let was_live = entry.had_live_standby;
-                    if chosen.is_none() && should_retire {
-                        tables.stream_targets.remove(target);
-                    }
-                    let need_revoke = chosen.is_none() && should_retire && was_live;
                     self.inner.sync_gauges_locked(&tables);
-                    (chosen, need_revoke, tables.stream_revokers.clone())
+                    (chosen, expired_slots)
                 };
+                // Drop any expired standby slots (and their SessionGuards) strictly outside locks.
+                drop(expired_slots);
 
-                let (chosen, need_revoke, revokers) = popped;
+                // Never remove `StreamTargetEntry` or revoke active sessions merely because the
+                // idle standby pool is temporarily empty; presence expiry/deregister/revocation
+                // govern target revocation.
                 let Some(mut slot) = chosen else {
-                    if need_revoke {
-                        for rev in revokers {
-                            let _ = rev.revoke_target(target);
-                        }
-                    }
                     return Err(CoreError::TargetUnreachable);
                 };
 
@@ -1377,9 +1600,8 @@ impl StreamTransitHandler for PassiveStreamTransit {
                     .stream_wakes_total
                     .fetch_add(1, Ordering::Relaxed);
 
-                // Note: `slot.guards` drop once stream activates or we can wrap BoxedStream,
-                // or keep `guards` on the standby entry lifetime; dropping here releases reg slot
-                // while Core's own Scope transit SessionAuth/guards enforce active transit policy.
+                // Note: `slot.guards` drop once stream activates while Core's own Scope transit
+                // SessionAuth/guards enforce active transit policy.
                 drop(slot.guards);
 
                 return Ok(BoxedStream::from_parts(
@@ -1391,6 +1613,87 @@ impl StreamTransitHandler for PassiveStreamTransit {
             }
         })
     }
+}
+
+#[cfg(feature = "stream")]
+fn handle_stream_deregister(inner: &Arc<RelayInner>, wire: &[u8]) -> bool {
+    let Ok((token, mac)) = parse_deregister(wire) else {
+        inner
+            .metrics
+            .non_core_drops_total
+            .fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let cleanup = {
+        let mut tables = inner.tables.lock();
+        let Some(target) = tables.stream_tokens.get(&token).cloned() else {
+            return false;
+        };
+        let valid = tables.stream_targets.get(&target).is_some_and(|entry| {
+            entry
+                .unreg_tokens
+                .iter()
+                .find(|(t, _)| *t == token)
+                .is_some_and(|(_, unreg_key)| verify_deregister_mac(unreg_key, token, &mac))
+        });
+        if !valid {
+            inner
+                .metrics
+                .ownership_conflicts_total
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let Some(mut entry) = tables.remove_stream_target(&target) else {
+            return false;
+        };
+        let dropped_slots: Vec<StandbySlot> = entry.standbys.drain(..).collect();
+        let stream_targets = if entry.had_live_standby {
+            vec![target]
+        } else {
+            Vec::new()
+        };
+        inner.sync_gauges_locked(&tables);
+        PendingCleanup {
+            stream_revokers: tables.stream_revokers.clone(),
+            stream_targets,
+            datagram_revokers: Vec::new(),
+            datagram_targets: Vec::new(),
+            dropped_slots,
+            #[cfg(feature = "datagram")]
+            close_muxes: Vec::new(),
+            dropped_guards: Vec::new(),
+            metrics: Arc::clone(&inner.metrics),
+        }
+    };
+    cleanup.execute();
+    true
+}
+
+#[cfg(feature = "stream")]
+fn rollback_stream_reservation(
+    inner: &Arc<RelayInner>,
+    target: &str,
+    owner: PublicKey,
+    evicted_slot: Option<StandbySlot>,
+) -> Option<StandbySlot> {
+    let mut tables = inner.tables.lock();
+    let mut leftover = evicted_slot;
+    if let Some(existing) = tables.stream_targets.get_mut(target) {
+        if existing.owner == owner {
+            existing.pending_reservations = existing.pending_reservations.saturating_sub(1);
+            if let Some(evicted) = leftover.take() {
+                existing.standbys.push_front(evicted);
+            }
+            if existing.standbys.is_empty()
+                && existing.pending_reservations == 0
+                && !existing.had_live_standby
+            {
+                let _ = tables.remove_stream_target(target);
+            }
+        }
+    }
+    inner.sync_gauges_locked(&tables);
+    leftover
 }
 
 #[cfg(feature = "stream")]
@@ -1423,6 +1726,29 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
     }
 
     let op = hdr[0];
+    if op == RELAY_DEREGISTER {
+        let mut frame = [0u8; RELAY_DEREGISTER_LEN];
+        frame[..3].copy_from_slice(&hdr);
+        if read_exact_deadline_or_shutdown(
+            &mut *read,
+            &mut frame[3..],
+            inner.runtime.clock.as_ref(),
+            deadline,
+            &inner.shutdown,
+        )
+        .await
+        .is_ok()
+        {
+            let _ = handle_stream_deregister(&inner, &frame);
+        } else {
+            inner
+                .metrics
+                .non_core_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+
     if !is_relay_stream_reg_opcode(op) {
         inner
             .metrics
@@ -1517,6 +1843,24 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     }
 
+    if inner
+        .config
+        .transit_prefix
+        .len()
+        .saturating_add(pt.target.as_str().len())
+        > NAME_MAX_LEN
+    {
+        let _ = send_stream_err(
+            &inner,
+            responder,
+            &mut *write,
+            &RelayError::Malformed,
+            deadline,
+        )
+        .await;
+        return;
+    }
+
     if !check_wall_clock_freshness(
         inner.runtime.wall_time_ms(),
         pt.timestamp_ms,
@@ -1552,60 +1896,53 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     }
 
-    // Check ownership BEFORE calling authorizer if target already exists.
-    let ownership_conflict = {
-        let tables = inner.tables.lock();
-        tables
-            .stream_targets
-            .get(&target)
-            .is_some_and(|existing| existing.owner != pop.peer_public_key)
-    };
-    if ownership_conflict {
-        inner
-            .metrics
-            .ownership_conflicts_total
-            .fetch_add(1, Ordering::Relaxed);
-        let _ = send_stream_err(
-            &inner,
-            responder,
-            &mut *write,
-            &RelayError::OwnershipConflict,
-            deadline,
-        )
-        .await;
-        return;
-    }
-
-    // Check standby pool capacity BEFORE sending RELAY_REGISTER_OK so we never confirm a
-    // standby slot that cannot be stored.
+    // Pre-check ownership & capacity before invoking authorizer.
     let probe_only = (pt.flags & RELAY_FLAG_PROBE_ONLY) != 0;
     let replace = (pt.flags & RELAY_FLAG_REPLACE) != 0;
-    if !probe_only {
-        let cap_err = {
+    {
+        let pre_err = {
             let tables = inner.tables.lock();
-            if let Some(existing) = tables.stream_targets.get(&target) {
+            if inner.shutdown.is_triggered() {
+                Some(RelayError::Closed)
+            } else if let Some(existing) = tables.stream_targets.get(&target) {
                 if existing.owner != pop.peer_public_key {
                     Some(RelayError::OwnershipConflict)
-                } else if existing.standbys.len() >= inner.config.max_standby_per_target && !replace
-                {
-                    Some(RelayError::Busy)
+                } else if !probe_only {
+                    let occupied = existing
+                        .standbys
+                        .len()
+                        .saturating_add(existing.pending_reservations);
+                    if occupied >= inner.config.max_standby_per_target
+                        && (!replace || existing.standbys.is_empty())
+                    {
+                        Some(RelayError::Busy)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else if tables.stream_targets.len() >= inner.config.max_targets {
+            } else if !probe_only && tables.stream_targets.len() >= inner.config.max_targets {
                 Some(RelayError::Busy)
             } else {
                 None
             }
         };
-        if let Some(err) = cap_err {
+        if let Some(err) = pre_err {
             if err == RelayError::OwnershipConflict {
                 inner
                     .metrics
                     .ownership_conflicts_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            let _ = send_stream_err(&inner, responder, &mut *write, &err, deadline).await;
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .stream_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = send_stream_err(&inner, responder, &mut *write, &err, deadline).await;
+            }
             return;
         }
     }
@@ -1617,12 +1954,20 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
             Plane::Stream,
             pt.credential.as_bytes(),
             false,
+            SessionId::next(),
         )
         .await
     {
         Ok(lease) => lease,
         Err(err) => {
-            let _ = send_stream_err(&inner, responder, &mut *write, &err, deadline).await;
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .stream_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = send_stream_err(&inner, responder, &mut *write, &err, deadline).await;
+            }
             return;
         }
     };
@@ -1631,11 +1976,132 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
     let ttl_ms = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
     let session_token = if probe_only { 0 } else { inner.allocate_id() };
 
+    if probe_only {
+        if inner.shutdown.is_triggered() {
+            drop(lease);
+            inner
+                .metrics
+                .stream_regs_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Ok((ok_wire, _)) = responder.seal_ok_reply(RegisterOkPayload {
+            lease_ttl_ms: ttl_ms,
+            session_token: 0,
+            binding_id: 0,
+        }) else {
+            drop(lease);
+            inner
+                .metrics
+                .stream_regs_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if write_all_flush_deadline_or_shutdown(
+            &mut *write,
+            &ok_wire,
+            inner.runtime.clock.as_ref(),
+            deadline,
+            &inner.shutdown,
+        )
+        .await
+        .is_ok()
+        {
+            inner
+                .metrics
+                .stream_regs_accepted_total
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            inner
+                .metrics
+                .stream_regs_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(lease);
+        return;
+    }
+
+    // Phase 1: Atomically reserve ownership and standby capacity BEFORE writing RELAY_REGISTER_OK
+    // so concurrent racers never receive a false-positive OK followed by silent TCP close.
+    let expires_at = inner.runtime.clock.now().saturating_add(ttl);
+    let reserve_res: Result<Option<StandbySlot>, RelayError> = {
+        let mut tables = inner.tables.lock();
+        if inner.shutdown.is_triggered() {
+            Err(RelayError::Closed)
+        } else if let Some(existing) = tables.stream_targets.get_mut(&target) {
+            if existing.owner != pop.peer_public_key {
+                Err(RelayError::OwnershipConflict)
+            } else {
+                let occupied = existing
+                    .standbys
+                    .len()
+                    .saturating_add(existing.pending_reservations);
+                if occupied >= inner.config.max_standby_per_target {
+                    if replace && !existing.standbys.is_empty() {
+                        let evicted = existing.standbys.pop_front();
+                        existing.pending_reservations =
+                            existing.pending_reservations.saturating_add(1);
+                        inner.sync_gauges_locked(&tables);
+                        Ok(evicted)
+                    } else {
+                        Err(RelayError::Busy)
+                    }
+                } else {
+                    existing.pending_reservations = existing.pending_reservations.saturating_add(1);
+                    inner.sync_gauges_locked(&tables);
+                    Ok(None)
+                }
+            }
+        } else if tables.stream_targets.len() >= inner.config.max_targets {
+            Err(RelayError::Busy)
+        } else {
+            tables.stream_targets.insert(
+                target.clone(),
+                StreamTargetEntry {
+                    owner: pop.peer_public_key,
+                    standbys: VecDeque::new(),
+                    pending_reservations: 1,
+                    had_live_standby: false,
+                    presence_expires_at: expires_at,
+                    unreg_tokens: VecDeque::new(),
+                },
+            );
+            inner.sync_gauges_locked(&tables);
+            Ok(None)
+        }
+    };
+
+    let evicted_slot = match reserve_res {
+        Ok(evicted) => evicted,
+        Err(err) => {
+            drop(lease);
+            if err == RelayError::OwnershipConflict {
+                inner
+                    .metrics
+                    .ownership_conflicts_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .stream_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = send_stream_err(&inner, responder, &mut *write, &err, deadline).await;
+            }
+            return;
+        }
+    };
+
     let Ok((ok_wire, keys)) = responder.seal_ok_reply(RegisterOkPayload {
         lease_ttl_ms: ttl_ms,
         session_token,
         binding_id: 0,
     }) else {
+        let leftover =
+            rollback_stream_reservation(&inner, &target, pop.peer_public_key, evicted_slot);
+        drop(leftover);
+        drop(lease);
         inner
             .metrics
             .stream_regs_rejected_total
@@ -1643,15 +2109,20 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     };
 
-    if write_all_flush_deadline(
+    if write_all_flush_deadline_or_shutdown(
         &mut *write,
         &ok_wire,
         inner.runtime.clock.as_ref(),
         deadline,
+        &inner.shutdown,
     )
     .await
     .is_err()
     {
+        let leftover =
+            rollback_stream_reservation(&inner, &target, pop.peer_public_key, evicted_slot);
+        drop(leftover);
+        drop(lease);
         inner
             .metrics
             .stream_regs_rejected_total
@@ -1659,18 +2130,9 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     }
 
-    if probe_only {
-        inner
-            .metrics
-            .stream_regs_accepted_total
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-
-    // Insert standby slot into pool.
+    // Phase 2: Commit the reserved standby slot into the pool.
     let (claim_tx, claim_rx) = oneshot();
     let slot_id = inner.allocate_id();
-    let expires_at = inner.runtime.clock.now().saturating_add(ttl);
     let mut all_guards = lease.guards;
     all_guards.extend(lease.lease_guards);
 
@@ -1685,62 +2147,55 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         expires_at,
         guards: all_guards,
     };
+    let unreg_key = Zeroizing::new(*keys.unreg_key);
 
-    let insert_res: Result<Option<StandbySlot>, (StandbySlot, RelayError)> = {
+    let commit_res: Result<(), StandbySlot> = {
         let mut tables = inner.tables.lock();
-        if let Some(existing) = tables.stream_targets.get_mut(&target) {
-            if existing.owner != pop.peer_public_key {
-                Err((slot, RelayError::OwnershipConflict))
-            } else if existing.standbys.len() >= inner.config.max_standby_per_target {
-                if replace {
-                    let evicted = existing.standbys.pop_front();
-                    existing.standbys.push_back(slot);
-                    existing.had_live_standby = true;
-                    inner.sync_gauges_locked(&tables);
-                    Ok(evicted)
-                } else {
-                    Err((slot, RelayError::Busy))
-                }
+        if inner.shutdown.is_triggered() {
+            Err(slot)
+        } else if let Some(existing) = tables.stream_targets.get_mut(&target) {
+            if existing.owner != pop.peer_public_key || existing.pending_reservations == 0 {
+                Err(slot)
             } else {
+                existing.pending_reservations -= 1;
                 existing.standbys.push_back(slot);
                 existing.had_live_standby = true;
+                if expires_at > existing.presence_expires_at {
+                    existing.presence_expires_at = expires_at;
+                }
+                let max_tokens = inner.config.max_standby_per_target.saturating_add(4);
+                let mut evicted_tokens = Vec::new();
+                while existing.unreg_tokens.len() >= max_tokens {
+                    if let Some((old_tok, _)) = existing.unreg_tokens.pop_front() {
+                        evicted_tokens.push(old_tok);
+                    }
+                }
+                existing.unreg_tokens.push_back((session_token, unreg_key));
+                for old_tok in evicted_tokens {
+                    tables.stream_tokens.remove(&old_tok);
+                }
+                tables.stream_tokens.insert(session_token, target.clone());
                 inner.sync_gauges_locked(&tables);
-                Ok(None)
+                Ok(())
             }
-        } else if tables.stream_targets.len() >= inner.config.max_targets {
-            Err((slot, RelayError::Busy))
         } else {
-            let mut standbys = VecDeque::new();
-            standbys.push_back(slot);
-            tables.stream_targets.insert(
-                target.clone(),
-                StreamTargetEntry {
-                    owner: pop.peer_public_key,
-                    standbys,
-                    had_live_standby: true,
-                },
-            );
-            inner.sync_gauges_locked(&tables);
-            Ok(None)
+            // Target was revoked concurrently while RELAY_REGISTER_OK was flushing.
+            Err(slot)
         }
     };
 
-    match insert_res {
-        Ok(evicted) => {
-            drop(evicted);
+    // Drop any evicted slot strictly outside locks.
+    drop(evicted_slot);
+
+    match commit_res {
+        Ok(()) => {
             inner
                 .metrics
                 .stream_regs_accepted_total
                 .fetch_add(1, Ordering::Relaxed);
             spawn_standby_read_watcher(inner, target, slot_id, read, claim_rx);
         }
-        Err((slot, err)) => {
-            if err == RelayError::OwnershipConflict {
-                inner
-                    .metrics
-                    .ownership_conflicts_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+        Err(slot) => {
             drop(slot);
             inner
                 .metrics
@@ -1760,48 +2215,62 @@ fn spawn_standby_read_watcher(
 ) {
     let spawner = Arc::clone(&inner.runtime.spawner);
     spawner.spawn(Box::pin(async move {
+        if inner.shutdown.is_triggered() {
+            return;
+        }
         let mut byte = [0u8; 1];
-        match crate::sync::race2(claim_rx.recv(), read.read(&mut byte)).await {
-            crate::sync::Either::Left(Some(reply_tx)) => {
+        let outcome = crate::sync::race2(
+            inner.shutdown.wait(),
+            crate::sync::race2(claim_rx.recv(), read.read(&mut byte)),
+        )
+        .await;
+        match outcome {
+            crate::sync::Either::Left(()) => {
+                // Server shutdown triggered: exit watcher cleanly without leaking tasks.
+            }
+            crate::sync::Either::Right(crate::sync::Either::Left(Some(reply_tx))) => {
                 let _ = reply_tx.send(read);
             }
-            crate::sync::Either::Left(None) => {
+            crate::sync::Either::Right(crate::sync::Either::Left(None)) => {
                 // Slot was dropped/evicted without claiming.
             }
-            crate::sync::Either::Right(_) => {
-                // Idle standby stream hit EOF, error, or unexpected pre-wake bytes: evict it!
-                let cleanup = {
+            crate::sync::Either::Right(crate::sync::Either::Right(read_res)) => {
+                // Check for explicit authenticated RELAY_DEREGISTER on an idle standby stream.
+                if matches!(read_res, Ok(1)) && byte[0] == RELAY_DEREGISTER {
+                    let mut frame = [0u8; RELAY_DEREGISTER_LEN];
+                    frame[0] = RELAY_DEREGISTER;
+                    let deadline = inner
+                        .runtime
+                        .clock
+                        .now()
+                        .saturating_add(inner.config.reg_timeout);
+                    if read_exact_deadline_or_shutdown(
+                        &mut *read,
+                        &mut frame[1..],
+                        inner.runtime.clock.as_ref(),
+                        deadline,
+                        &inner.shutdown,
+                    )
+                    .await
+                    .is_ok()
+                        && handle_stream_deregister(&inner, &frame)
+                    {
+                        return;
+                    }
+                }
+                // Idle standby stream hit EOF, error, or unexpected pre-wake bytes: evict ONLY
+                // this idle standby slot (dropping outside locks) without revoking active Core
+                // sessions while the presence lease remains valid.
+                let removed = {
                     let mut tables = inner.tables.lock();
-                    let mut dropped_slots = Vec::new();
-                    let mut stream_targets = Vec::new();
-                    if let Some(entry) = tables.stream_targets.get_mut(&target) {
-                        if let Some(pos) = entry.standbys.iter().position(|s| s.id == slot_id) {
-                            if let Some(removed) = entry.standbys.remove(pos) {
-                                dropped_slots.push(removed);
-                            }
-                        }
-                        if entry.standbys.is_empty() {
-                            if let Some(removed_entry) = tables.stream_targets.remove(&target) {
-                                if removed_entry.had_live_standby {
-                                    stream_targets.push(target.clone());
-                                }
-                            }
-                        }
-                    }
+                    let removed = tables.stream_targets.get_mut(&target).and_then(|entry| {
+                        let pos = entry.standbys.iter().position(|s| s.id == slot_id)?;
+                        entry.standbys.remove(pos)
+                    });
                     inner.sync_gauges_locked(&tables);
-                    PendingCleanup {
-                        stream_revokers: tables.stream_revokers.clone(),
-                        stream_targets,
-                        datagram_revokers: Vec::new(),
-                        datagram_targets: Vec::new(),
-                        dropped_slots,
-                        #[cfg(feature = "datagram")]
-                        close_muxes: Vec::new(),
-                        dropped_guards: Vec::new(),
-                        metrics: Arc::clone(&inner.metrics),
-                    }
+                    removed
                 };
-                cleanup.execute();
+                drop(removed);
             }
         }
     }));
@@ -1820,8 +2289,14 @@ async fn send_stream_err(
         .stream_regs_rejected_total
         .fetch_add(1, Ordering::Relaxed);
     if let Ok(frame) = responder.seal_err_reply(err) {
-        let _ =
-            write_all_flush_deadline(write, &frame, inner.runtime.clock.as_ref(), deadline).await;
+        let _ = write_all_flush_deadline_or_shutdown(
+            write,
+            &frame,
+            inner.runtime.clock.as_ref(),
+            deadline,
+            &inner.shutdown,
+        )
+        .await;
     }
 }
 
@@ -2070,6 +2545,9 @@ fn handle_inbound_datagram_slice(inner: &Arc<RelayInner>, sink: DatagramReturnSi
 
 #[cfg(feature = "datagram")]
 fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]) {
+    if inner.shutdown.is_triggered() {
+        return;
+    }
     let Ok(parsed) = parse_datagram_reg_frame(wire) else {
         inner
             .metrics
@@ -2087,7 +2565,7 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
 
     let now = inner.runtime.clock.now();
     let source_tag = sink.source_tag();
-    let under_load = inner.is_under_load();
+    let under_load = inner.is_under_load(now);
 
     match parsed.mac2 {
         None => {
@@ -2121,9 +2599,12 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
         }
     }
 
-    let Some(permit) =
-        PendingRegPermit::try_acquire(&inner.pending_regs, inner.config.max_pending_regs)
-    else {
+    let Some(permit) = PendingRegPermit::try_acquire(
+        &inner.pending_regs,
+        inner.config.max_pending_regs,
+        &inner.load_tracker,
+        &inner.runtime.clock,
+    ) else {
         inner
             .metrics
             .datagram_regs_rejected_total
@@ -2131,9 +2612,34 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
         return;
     };
 
-    let Ok((responder, pop, e_i, pt_bytes)) =
-        RelayNoiseResponder::open_msg1(&inner.keypair, parsed.msg1)
+    // Offload all X25519 DH, AEAD, replay filtering, authorization, and state commit off the
+    // shared UDP RX pump while holding `permit` so flood load accurately drives `is_under_load`.
+    let msg1 = parsed.msg1.to_vec();
+    let inner_clone = Arc::clone(inner);
+    inner.runtime.spawner.spawn(Box::pin(async move {
+        let _permit = permit;
+        process_dg_reg_msg1(inner_clone, sink, msg1, now).await;
+    }));
+}
+
+#[cfg(feature = "datagram")]
+async fn process_dg_reg_msg1(
+    inner: Arc<RelayInner>,
+    sink: DatagramReturnSink,
+    msg1: Vec<u8>,
+    received_at: MonotonicTime,
+) {
+    if inner.shutdown.is_triggered() {
+        return;
+    }
+
+    let Ok((responder, pop, e_i, pt_bytes)) = RelayNoiseResponder::open_msg1(&inner.keypair, &msg1)
     else {
+        inner.load_tracker.record_msg1_failure(
+            inner.pending_regs.load(Ordering::Acquire),
+            inner.config.max_pending_regs,
+            inner.runtime.clock.now(),
+        );
         inner
             .metrics
             .datagram_regs_rejected_total
@@ -2142,11 +2648,21 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
     };
 
     let Ok(pt) = decode_reg_plaintext(&pt_bytes) else {
-        send_dg_err(inner, responder, &sink, &RelayError::Malformed);
+        send_dg_err(&inner, responder, &sink, &RelayError::Malformed);
         return;
     };
     if pt.plane != Plane::Datagram {
-        send_dg_err(inner, responder, &sink, &RelayError::Malformed);
+        send_dg_err(&inner, responder, &sink, &RelayError::Malformed);
+        return;
+    }
+    if inner
+        .config
+        .transit_prefix
+        .len()
+        .saturating_add(pt.target.as_str().len())
+        > NAME_MAX_LEN
+    {
+        send_dg_err(&inner, responder, &sink, &RelayError::Malformed);
         return;
     }
     if !check_wall_clock_freshness(
@@ -2154,66 +2670,95 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
         pt.timestamp_ms,
         inner.config.clock_skew_ms,
     ) {
-        send_dg_err(inner, responder, &sink, &RelayError::ClockSkew);
+        send_dg_err(&inner, responder, &sink, &RelayError::ClockSkew);
         return;
     }
-    if !inner.replay.check_and_insert(&e_i, now) {
-        send_dg_err(inner, responder, &sink, &RelayError::Replay);
+    if !inner.replay.check_and_insert(&e_i, received_at) {
+        send_dg_err(&inner, responder, &sink, &RelayError::Replay);
         return;
     }
     let target = pt.target.as_str().to_owned();
     if let Err(err) = inner.validate_pop_target(&pop, &target) {
-        send_dg_err(inner, responder, &sink, &err);
+        send_dg_err(&inner, responder, &sink, &err);
         return;
     }
 
+    let endpoint = sink.endpoint_id();
     let requested_direct = (pt.flags & RELAY_FLAG_DIRECT_DG) != 0;
-    let mode = if requested_direct && inner.config.dg_mode == RelayDgMode::DirectZeroOverhead {
+    let mode = if requested_direct {
+        if inner.config.dg_mode != RelayDgMode::DirectZeroOverhead
+            || endpoint.as_link_id().is_none()
+        {
+            send_dg_err(&inner, responder, &sink, &RelayError::Denied);
+            return;
+        }
         RelayDgMode::DirectZeroOverhead
-    } else if requested_direct && inner.config.dg_mode != RelayDgMode::DirectZeroOverhead {
-        send_dg_err(inner, responder, &sink, &RelayError::Denied);
-        return;
     } else {
-        inner.config.dg_mode
+        RelayDgMode::Multiplexed
+    };
+    let probe_only = (pt.flags & RELAY_FLAG_PROBE_ONLY) != 0;
+
+    let precheck: Result<(bool, SessionId), RelayError> = {
+        let tables = inner.tables.lock();
+        if inner.shutdown.is_triggered() {
+            Err(RelayError::Closed)
+        } else if !probe_only
+            && mode == RelayDgMode::DirectZeroOverhead
+            && endpoint.as_link_id().is_some_and(|lid| {
+                tables
+                    .direct_links
+                    .get(&lid)
+                    .is_some_and(|other| other != &target)
+            })
+        {
+            let conflict_other_owner = endpoint
+                .as_link_id()
+                .and_then(|lid| tables.direct_links.get(&lid))
+                .and_then(|other| tables.datagram_targets.get(other))
+                .is_some_and(|entry| entry.owner != pop.peer_public_key);
+            if conflict_other_owner {
+                Err(RelayError::OwnershipConflict)
+            } else {
+                Err(RelayError::Denied)
+            }
+        } else if let Some(existing) = tables.datagram_targets.get(&target) {
+            if existing.owner != pop.peer_public_key {
+                Err(RelayError::OwnershipConflict)
+            } else {
+                Ok((true, existing.session_id))
+            }
+        } else if !probe_only && tables.datagram_targets.len() >= inner.config.max_targets {
+            Err(RelayError::Busy)
+        } else {
+            Ok((false, SessionId::next()))
+        }
     };
 
-    let is_renewal = {
-        let tables = inner.tables.lock();
-        if let Some(existing) = tables.datagram_targets.get(&target) {
-            if existing.owner != pop.peer_public_key {
+    let (is_renewal, session_id) = match precheck {
+        Ok(pair) => pair,
+        Err(err) => {
+            if err == RelayError::OwnershipConflict {
                 inner
                     .metrics
                     .ownership_conflicts_total
                     .fetch_add(1, Ordering::Relaxed);
-                drop(tables);
-                send_dg_err(inner, responder, &sink, &RelayError::OwnershipConflict);
-                return;
             }
-            true
-        } else if tables.datagram_targets.len() >= inner.config.max_targets {
-            drop(tables);
-            send_dg_err(inner, responder, &sink, &RelayError::Busy);
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .datagram_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                send_dg_err(&inner, responder, &sink, &err);
+            }
             return;
-        } else {
-            false
         }
     };
 
-    let inner_clone = Arc::clone(inner);
-    inner.runtime.spawner.spawn(Box::pin(async move {
-        let _permit = permit;
-        finalize_datagram_reg(
-            inner_clone,
-            sink,
-            responder,
-            pop,
-            pt,
-            target,
-            mode,
-            is_renewal,
-        )
-        .await;
-    }));
+    finalize_datagram_reg(
+        inner, sink, responder, pop, pt, target, mode, is_renewal, session_id,
+    )
+    .await;
 }
 
 #[cfg(feature = "datagram")]
@@ -2227,6 +2772,7 @@ async fn finalize_datagram_reg(
     target: String,
     mode: RelayDgMode,
     is_renewal: bool,
+    session_id: SessionId,
 ) {
     let lease = match inner
         .authorize_registration(
@@ -2235,12 +2781,20 @@ async fn finalize_datagram_reg(
             Plane::Datagram,
             pt.credential.as_bytes(),
             is_renewal,
+            session_id,
         )
         .await
     {
         Ok(l) => l,
         Err(err) => {
-            send_dg_err(&inner, responder, &sink, &err);
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .datagram_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                send_dg_err(&inner, responder, &sink, &err);
+            }
             return;
         }
     };
@@ -2250,17 +2804,20 @@ async fn finalize_datagram_reg(
     let probe_only = (pt.flags & RELAY_FLAG_PROBE_ONLY) != 0;
 
     if probe_only {
-        if let Ok((ok_wire, _)) = responder.seal_ok_reply(RegisterOkPayload {
-            lease_ttl_ms: ttl_ms,
-            session_token: 0,
-            binding_id: 0,
-        }) {
-            sink.try_send_bytes(&ok_wire);
-            inner
-                .metrics
-                .datagram_regs_accepted_total
-                .fetch_add(1, Ordering::Relaxed);
+        if !inner.shutdown.is_triggered() {
+            if let Ok((ok_wire, _)) = responder.seal_ok_reply(RegisterOkPayload {
+                lease_ttl_ms: ttl_ms,
+                session_token: 0,
+                binding_id: 0,
+            }) {
+                sink.try_send_bytes(&ok_wire);
+                inner
+                    .metrics
+                    .datagram_regs_accepted_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
+        drop(lease);
         return;
     }
 
@@ -2268,24 +2825,63 @@ async fn finalize_datagram_reg(
     let expires_at = inner.runtime.clock.now().saturating_add(ttl);
 
     // Pre-allocate token & binding_id under lock if creating or renewing.
-    let (session_token, binding_id) = {
+    let alloc_res: Result<(u64, u32), RelayError> = {
         let tables = inner.tables.lock();
-        if let Some(existing) = tables.datagram_targets.get(&target) {
+        if inner.shutdown.is_triggered() {
+            Err(RelayError::Closed)
+        } else if mode == RelayDgMode::DirectZeroOverhead
+            && endpoint.as_link_id().is_none_or(|lid| {
+                tables
+                    .direct_links
+                    .get(&lid)
+                    .is_some_and(|other| other != &target)
+            })
+        {
+            let conflict_other_owner = endpoint
+                .as_link_id()
+                .and_then(|lid| tables.direct_links.get(&lid))
+                .and_then(|other| tables.datagram_targets.get(other))
+                .is_some_and(|entry| entry.owner != pop.peer_public_key);
+            if conflict_other_owner {
+                Err(RelayError::OwnershipConflict)
+            } else {
+                Err(RelayError::Denied)
+            }
+        } else if let Some(existing) = tables.datagram_targets.get(&target) {
             if existing.owner != pop.peer_public_key {
+                Err(RelayError::OwnershipConflict)
+            } else {
+                Ok((existing.session_token, existing.binding_id))
+            }
+        } else if tables.datagram_targets.len() >= inner.config.max_targets {
+            Err(RelayError::Busy)
+        } else {
+            Ok((
+                tables.allocate_session_token(),
+                tables.allocate_binding_id(),
+            ))
+        }
+    };
+
+    let (session_token, binding_id) = match alloc_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(lease);
+            if err == RelayError::OwnershipConflict {
                 inner
                     .metrics
                     .ownership_conflicts_total
                     .fetch_add(1, Ordering::Relaxed);
-                drop(tables);
-                send_dg_err(&inner, responder, &sink, &RelayError::OwnershipConflict);
-                return;
             }
-            (existing.session_token, existing.binding_id)
-        } else {
-            (
-                tables.allocate_session_token(),
-                tables.allocate_binding_id(),
-            )
+            if err == RelayError::Closed {
+                inner
+                    .metrics
+                    .datagram_regs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                send_dg_err(&inner, responder, &sink, &err);
+            }
+            return;
         }
     };
 
@@ -2294,6 +2890,7 @@ async fn finalize_datagram_reg(
         session_token,
         binding_id,
     }) else {
+        drop(lease);
         inner
             .metrics
             .datagram_regs_rejected_total
@@ -2301,29 +2898,111 @@ async fn finalize_datagram_reg(
         return;
     };
 
-    let retired_guards: Vec<Box<dyn SessionGuard>> = {
+    type GuardVec = Vec<Box<dyn SessionGuard>>;
+    let commit_res: Result<GuardVec, (GuardVec, bool)> = {
         let mut tables = inner.tables.lock();
-        if let Some(existing) = tables.datagram_targets.get_mut(&target) {
-            if existing.owner != pop.peer_public_key {
-                inner
-                    .metrics
-                    .ownership_conflicts_total
-                    .fetch_add(1, Ordering::Relaxed);
-                drop(tables);
-                return;
+        let mut incoming_guards = lease.guards;
+        let mut incoming_lease_guards = lease.lease_guards;
+
+        let reject = |g: &mut GuardVec, lg: &mut GuardVec, conflict: bool| {
+            let mut out = core::mem::take(g);
+            out.extend(core::mem::take(lg));
+            Err((out, conflict))
+        };
+
+        let direct_conflict = mode == RelayDgMode::DirectZeroOverhead
+            && endpoint.as_link_id().is_none_or(|lid| {
+                tables
+                    .direct_links
+                    .get(&lid)
+                    .is_some_and(|other| other != &target)
+            });
+
+        if inner.shutdown.is_triggered() || direct_conflict {
+            reject(&mut incoming_guards, &mut incoming_lease_guards, false)
+        } else if tables.datagram_targets.contains_key(&target) {
+            let validation = tables.datagram_targets.get(&target).map(|existing| {
+                let owner_ok = existing.owner == pop.peer_public_key;
+                let token_ok = existing.session_token == session_token
+                    || !tables.tokens.contains_key(&session_token);
+                let bid_ok = existing.binding_id == binding_id
+                    || !tables.bindings.contains_key(&binding_id);
+                (
+                    owner_ok,
+                    token_ok && bid_ok,
+                    existing.session_token,
+                    existing.binding_id,
+                    existing.endpoint,
+                    existing.mode,
+                )
+            });
+            match validation {
+                Some((false, _, _, _, _, _)) => {
+                    reject(&mut incoming_guards, &mut incoming_lease_guards, true)
+                }
+                Some((true, false, _, _, _, _)) | None => {
+                    reject(&mut incoming_guards, &mut incoming_lease_guards, false)
+                }
+                Some((true, true, old_token, old_bid, old_endpoint, old_mode)) => {
+                    if old_token != session_token {
+                        tables.tokens.remove(&old_token);
+                        tables.tokens.insert(session_token, target.clone());
+                    }
+                    if old_bid != binding_id {
+                        tables.bindings.remove(&old_bid);
+                        tables.bindings.insert(binding_id, target.clone());
+                    }
+                    if old_endpoint != endpoint || old_mode != mode {
+                        if let Some(old_lid) = old_endpoint.as_link_id() {
+                            if tables
+                                .direct_links
+                                .get(&old_lid)
+                                .is_some_and(|t| t == &target)
+                            {
+                                tables.direct_links.remove(&old_lid);
+                            }
+                        }
+                        if mode == RelayDgMode::DirectZeroOverhead {
+                            if let Some(new_lid) = endpoint.as_link_id() {
+                                tables.direct_links.insert(new_lid, target.clone());
+                            }
+                        }
+                    }
+                    let mut retired = Vec::new();
+                    if let Some(existing) = tables.datagram_targets.get_mut(&target) {
+                        existing.session_token = session_token;
+                        existing.binding_id = binding_id;
+                        existing.mode = mode;
+                        existing.endpoint = endpoint;
+                        existing.mux_link.update_sink(sink.clone(), binding_id, mode);
+                        existing.keys = keys;
+                        // Fresh keys always reset the control sequence counter so restarted
+                        // clients or concurrent initial setups are never locked out.
+                        existing.last_ctrl_seq = 0;
+                        existing.lease_expires_at = expires_at;
+                        if !is_renewal || existing.session_id != session_id {
+                            retired.extend(core::mem::replace(
+                                &mut existing.guards,
+                                incoming_guards,
+                            ));
+                            existing.session_id = session_id;
+                        } else {
+                            existing.guards.extend(incoming_guards);
+                        }
+                        retired.extend(core::mem::replace(
+                            &mut existing.lease_guards,
+                            incoming_lease_guards,
+                        ));
+                    }
+                    inner.sync_gauges_locked(&tables);
+                    Ok(retired)
+                }
             }
-            existing.endpoint = endpoint;
-            existing.mux_link.update_sink(sink.clone(), binding_id);
-            existing.keys = keys;
-            existing.lease_expires_at = expires_at;
-            existing.guards.extend(lease.guards);
-            let old_lease_guards =
-                core::mem::replace(&mut existing.lease_guards, lease.lease_guards);
-            inner.sync_gauges_locked(&tables);
-            old_lease_guards
-        } else if tables.datagram_targets.len() >= inner.config.max_targets {
-            drop(tables);
-            return;
+        } else if tables.datagram_targets.len() >= inner.config.max_targets
+            || tables.tokens.contains_key(&session_token)
+            || tables.bindings.contains_key(&binding_id)
+        {
+            reject(&mut incoming_guards, &mut incoming_lease_guards, false)
         } else {
             let mux_link = Arc::new(RelayMuxLink::new(
                 sink.clone(),
@@ -2334,6 +3013,7 @@ async fn finalize_datagram_reg(
             ));
             let entry = DatagramTargetEntry {
                 owner: pop.peer_public_key,
+                session_id,
                 session_token,
                 binding_id,
                 mode,
@@ -2342,8 +3022,8 @@ async fn finalize_datagram_reg(
                 keys,
                 last_ctrl_seq: 0,
                 lease_expires_at: expires_at,
-                guards: lease.guards,
-                lease_guards: lease.lease_guards,
+                guards: incoming_guards,
+                lease_guards: incoming_lease_guards,
             };
             tables.bindings.insert(binding_id, target.clone());
             tables.tokens.insert(session_token, target.clone());
@@ -2354,16 +3034,33 @@ async fn finalize_datagram_reg(
             }
             tables.datagram_targets.insert(target, entry);
             inner.sync_gauges_locked(&tables);
-            Vec::new()
+            Ok(Vec::new())
         }
     };
-    drop(retired_guards);
 
-    sink.try_send_bytes(&ok_wire);
-    inner
-        .metrics
-        .datagram_regs_accepted_total
-        .fetch_add(1, Ordering::Relaxed);
+    match commit_res {
+        Ok(retired_guards) => {
+            drop(retired_guards);
+            sink.try_send_bytes(&ok_wire);
+            inner
+                .metrics
+                .datagram_regs_accepted_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Err((aborted_guards, conflict)) => {
+            drop(aborted_guards);
+            if conflict {
+                inner
+                    .metrics
+                    .ownership_conflicts_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            inner
+                .metrics
+                .datagram_regs_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(feature = "datagram")]
@@ -2515,6 +3212,29 @@ fn handle_dg_bind(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]
                 }),
             )
         } else {
+            if !same_endpoint {
+                let entry_mode = tables
+                    .datagram_targets
+                    .get(&target)
+                    .map(|e| e.mode)
+                    .unwrap_or(RelayDgMode::Multiplexed);
+                if entry_mode == RelayDgMode::DirectZeroOverhead {
+                    let Some(new_lid) = new_endpoint.as_link_id() else {
+                        return;
+                    };
+                    if tables
+                        .direct_links
+                        .get(&new_lid)
+                        .is_some_and(|other| other != &target)
+                    {
+                        inner
+                            .metrics
+                            .ownership_conflicts_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
             let old_endpoint = {
                 let Some(entry) = tables.datagram_targets.get_mut(&target) else {
                     return;
@@ -2522,7 +3242,9 @@ fn handle_dg_bind(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]
                 let old = entry.endpoint;
                 entry.last_ctrl_seq = seq;
                 entry.endpoint = new_endpoint;
-                entry.mux_link.update_sink(sink.clone(), binding_id);
+                entry
+                    .mux_link
+                    .update_sink(sink.clone(), binding_id, entry.mode);
                 old
             };
             if !same_endpoint {
@@ -2561,5 +3283,70 @@ fn handle_dg_bind(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]
     }
     if let Some(ack) = ack_opt {
         sink.try_send_bytes(&ack);
+    }
+}
+
+#[cfg(all(test, feature = "stream"))]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use confluence_core::auth::DenyAllAuthorizer;
+    use confluence_core::channel::StreamWriteExt;
+    use confluence_core::testing::TestRuntime;
+    use confluence_std_util::queue::ByteRingPipe;
+
+    use super::*;
+
+    #[test]
+    fn sp01_relay_server_2000_rejected_accept_stream_waiters_return_to_baseline() {
+        let tr = TestRuntime::new();
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(DenyAllAuthorizer))
+            .with_config(RelayServerConfig::default().with_reg_timeout(Duration::from_millis(50)))
+            .build()
+            .unwrap();
+
+        tr.spawner.drive_until_idle();
+        let baseline = relay.inner.shutdown.waiter_count();
+
+        // Drive 2,100 short-lived rejected inbound streams through `accept_stream`:
+        // half close immediately after sending invalid opcodes, half hit timeout.
+        for batch in 0..70usize {
+            let mut held_writers = Vec::new();
+            for i in 0..30usize {
+                let (mut client_end, server_end) = ByteRingPipe::pair(256);
+                relay.accept_stream(server_end);
+                if (batch + i) % 2 == 0 {
+                    // Send invalid opcode and drop immediately so server reads & rejects.
+                    tr.spawner
+                        .try_block_on(client_end.write_all(&[0x55, 0x00, 0x00]))
+                        .unwrap()
+                        .unwrap();
+                    drop(client_end);
+                } else {
+                    // Hold open until reg_timeout forces `with_deadline_or_shutdown` to register
+                    // on `inner.shutdown` and then cancel on timeout!
+                    held_writers.push(client_end);
+                }
+            }
+            tr.spawner.drive_until_idle();
+            tr.clock.advance(Duration::from_millis(60));
+            tr.spawner.drive_until_idle();
+            drop(held_writers);
+        }
+
+        assert!(
+            relay.stats().stream_regs_rejected_total >= 2_100,
+            "expected >= 2100 rejected stream registrations, got {}",
+            relay.stats().stream_regs_rejected_total
+        );
+        assert_eq!(
+            relay.inner.shutdown.waiter_count(),
+            baseline,
+            "shutdown waiter count must return to baseline after 2,100 rejected connections"
+        );
+
+        relay.shutdown();
     }
 }

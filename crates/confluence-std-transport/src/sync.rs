@@ -49,9 +49,10 @@ pub(crate) async fn sleep_or_shutdown(
     if shutdown.is_triggered() {
         return true;
     }
+    let mut shutdown_waiter = shutdown.subscribe();
     let mut sleep = clock.sleep(duration);
     poll_fn(|cx| {
-        if shutdown.poll_triggered(cx).is_ready() {
+        if shutdown_waiter.poll_triggered(cx).is_ready() {
             return Poll::Ready(true);
         }
         if sleep.as_mut().poll(cx).is_ready() {
@@ -66,10 +67,11 @@ pub(crate) async fn sleep_or_shutdown(
 // One-Shot Broadcast Flag (`NotifyFlag`)
 // ---------------------------------------------------------------------------
 
-/// One-shot broadcast notification flag supporting multiple concurrent async waiters.
+/// One-shot broadcast notification flag supporting multiple concurrent async waiters with O(1)
+/// drop-deregistration via [`WaiterSlab`].
 pub(crate) struct NotifyFlag {
     triggered: AtomicBool,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Mutex<WaiterSlab>,
 }
 
 impl NotifyFlag {
@@ -77,7 +79,7 @@ impl NotifyFlag {
     pub(crate) fn new() -> Self {
         Self {
             triggered: AtomicBool::new(false),
-            waiters: Mutex::new(Vec::new()),
+            waiters: Mutex::new(WaiterSlab::new()),
         }
     }
 
@@ -86,8 +88,8 @@ impl NotifyFlag {
             return;
         }
         let to_wake = {
-            let mut list = lock_unpoisoned(&self.waiters);
-            core::mem::take(&mut *list)
+            let mut slab = lock_unpoisoned(&self.waiters);
+            slab.take_all()
         };
         for w in to_wake {
             w.wake();
@@ -100,26 +102,72 @@ impl NotifyFlag {
         self.triggered.load(Ordering::Acquire)
     }
 
-    pub(crate) fn poll_triggered(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.triggered.load(Ordering::Acquire) {
-            return Poll::Ready(());
+    #[must_use]
+    pub(crate) fn subscribe(&self) -> NotifyWaiter<'_> {
+        NotifyWaiter {
+            flag: self,
+            slot: None,
         }
-        let mut list = lock_unpoisoned(&self.waiters);
-        if self.triggered.load(Ordering::Acquire) {
-            return Poll::Ready(());
-        }
-        for existing in list.iter_mut() {
-            if existing.will_wake(cx.waker()) {
-                existing.clone_from(cx.waker());
-                return Poll::Pending;
-            }
-        }
-        list.push(cx.waker().clone());
-        Poll::Pending
     }
 
-    pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + '_ {
-        poll_fn(|cx| self.poll_triggered(cx))
+    #[must_use]
+    pub(crate) fn wait(&self) -> NotifyWaiter<'_> {
+        self.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_allocated(&self) -> usize {
+        lock_unpoisoned(&self.waiters).allocated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_active(&self) -> usize {
+        lock_unpoisoned(&self.waiters).active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_len(&self) -> usize {
+        lock_unpoisoned(&self.waiters).waiters.len()
+    }
+}
+
+/// Drop-deregistering waiter handle / [`Future`] subscribed to a [`NotifyFlag`].
+pub(crate) struct NotifyWaiter<'a> {
+    flag: &'a NotifyFlag,
+    slot: Option<usize>,
+}
+
+impl NotifyWaiter<'_> {
+    pub(crate) fn poll_triggered(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.flag.triggered.load(Ordering::Acquire) {
+            if self.slot.is_some() {
+                lock_unpoisoned(&self.flag.waiters).deregister(&mut self.slot);
+            }
+            return Poll::Ready(());
+        }
+        let mut slab = lock_unpoisoned(&self.flag.waiters);
+        if self.flag.triggered.load(Ordering::Acquire) {
+            slab.deregister(&mut self.slot);
+            return Poll::Ready(());
+        }
+        slab.register(&mut self.slot, cx.waker());
+        Poll::Pending
+    }
+}
+
+impl Future for NotifyWaiter<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_triggered(cx)
+    }
+}
+
+impl Drop for NotifyWaiter<'_> {
+    fn drop(&mut self) {
+        if self.slot.is_some() {
+            lock_unpoisoned(&self.flag.waiters).deregister(&mut self.slot);
+        }
     }
 }
 
@@ -133,6 +181,7 @@ struct WaiterSlab {
     waiters: Vec<Option<Waker>>,
     free: Vec<usize>,
     active: usize,
+    allocated: usize,
 }
 
 impl WaiterSlab {
@@ -141,6 +190,7 @@ impl WaiterSlab {
             waiters: Vec::new(),
             free: Vec::new(),
             active: 0,
+            allocated: 0,
         }
     }
 
@@ -148,11 +198,15 @@ impl WaiterSlab {
         match *slot {
             Some(id) => {
                 if let Some(entry) = self.waiters.get_mut(id) {
+                    let was_empty = entry.is_none();
                     if !entry
                         .as_ref()
                         .is_some_and(|existing| existing.will_wake(waker))
                     {
                         *entry = Some(waker.clone());
+                    }
+                    if was_empty {
+                        self.active += 1;
                     }
                 }
             }
@@ -166,6 +220,7 @@ impl WaiterSlab {
                     next
                 };
                 self.active += 1;
+                self.allocated += 1;
                 *slot = Some(id);
             }
         }
@@ -178,10 +233,15 @@ impl WaiterSlab {
                     self.active = self.active.saturating_sub(1);
                 }
             }
+            self.allocated = self.allocated.saturating_sub(1);
             self.free.push(id);
-            if self.active == 0 && self.waiters.len() >= WAITER_SLAB_SHRINK_THRESHOLD {
+            if self.allocated == 0 && self.waiters.len() >= WAITER_SLAB_SHRINK_THRESHOLD {
                 self.waiters.clear();
                 self.free.clear();
+                if self.waiters.capacity() > WAITER_SLAB_SHRINK_THRESHOLD * 4 {
+                    self.waiters.shrink_to(WAITER_SLAB_SHRINK_THRESHOLD);
+                    self.free.shrink_to(WAITER_SLAB_SHRINK_THRESHOLD);
+                }
             }
         }
     }
@@ -246,6 +306,21 @@ impl WakeSignal {
             seen,
             slot: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_allocated(&self) -> usize {
+        lock_unpoisoned(&self.inner).slab.allocated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_active(&self) -> usize {
+        lock_unpoisoned(&self.inner).slab.active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_len(&self) -> usize {
+        lock_unpoisoned(&self.inner).slab.waiters.len()
     }
 }
 
@@ -907,5 +982,157 @@ impl<R: StreamRead, W: StreamWrite> futures_io::AsyncWrite for StreamHalvesIo<R,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(err)) => Poll::Ready(Err(core_to_io_error(err))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountWaker {
+        wakes: AtomicUsize,
+    }
+
+    impl CountWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                wakes: AtomicUsize::new(0),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.wakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Regression test for `ST-01`: registering >= 64 waiters on `WakeSignal`, notifying,
+    /// then interleaving deregistrations and re-registrations must never panic OOB or lose
+    /// wakeups via slot aliasing.
+    #[test]
+    fn st01_waiter_slab_no_oob_or_slot_aliasing_after_take_all_above_threshold() {
+        let signal = WakeSignal::new();
+        let total = WAITER_SLAB_SHRINK_THRESHOLD + 32; // 96 >= 64
+
+        let mut subs = Vec::with_capacity(total);
+        let mut wakers = Vec::with_capacity(total);
+        for _ in 0..total {
+            let mut sub = signal.subscribe();
+            let cw = CountWaker::new();
+            let w = Waker::from(Arc::clone(&cw));
+            let mut cx = Context::from_waker(&w);
+            assert!(sub.poll_changed(&mut cx).is_pending());
+            subs.push(sub);
+            wakers.push(cw);
+        }
+        assert_eq!(signal.slab_allocated(), total);
+        assert_eq!(signal.slab_active(), total);
+
+        // Notify drains all active Wakers (`active` becomes 0 while `allocated` stays `total`).
+        signal.notify();
+        assert_eq!(signal.slab_active(), 0);
+        assert_eq!(signal.slab_allocated(), total);
+        for cw in &wakers {
+            assert_eq!(cw.count(), 1);
+        }
+
+        // Deregister first batch of woken subscriptions (previously triggered clear at active==0
+        // and caused subsequent drops to push stale IDs onto `free` -> OOB panic!).
+        let half = subs.drain(..total / 2).collect::<Vec<_>>();
+        drop(half);
+        assert_eq!(signal.slab_allocated(), total - total / 2);
+
+        // Interleave fresh registrations while remaining woken subscriptions still hold slot IDs!
+        let mut fresh_subs = Vec::new();
+        let mut fresh_wakers = Vec::new();
+        for _ in 0..32 {
+            let mut sub = signal.subscribe();
+            let cw = CountWaker::new();
+            let w = Waker::from(Arc::clone(&cw));
+            let mut cx = Context::from_waker(&w);
+            assert!(sub.poll_changed(&mut cx).is_pending());
+            fresh_subs.push(sub);
+            fresh_wakers.push(cw);
+        }
+
+        // Now drop all remaining original woken subscriptions (no stale IDs, no slot theft!).
+        drop(subs);
+        assert_eq!(signal.slab_allocated(), 32);
+        assert_eq!(signal.slab_active(), 32);
+
+        // Notify again: EVERY single fresh waiter MUST be woken (zero lost wakeups)!
+        signal.notify();
+        for cw in &fresh_wakers {
+            assert_eq!(cw.count(), 1, "fresh waiter lost wakeup due to slot aliasing");
+        }
+
+        // Dropping all remaining waiters brings allocated back to 0 and shrinks backing vec.
+        drop(fresh_subs);
+        assert_eq!(signal.slab_allocated(), 0);
+        assert_eq!(signal.slab_active(), 0);
+        assert_eq!(signal.slab_len(), 0);
+    }
+
+    /// Regression test for `ST-04`: `NotifyFlag::subscribe()` and `NotifyFlag::wait()` must
+    /// deregister their slab slot on `Drop`, keeping allocated/active counts O(active).
+    #[test]
+    fn st04_notify_flag_waiters_deregister_on_drop() {
+        let flag = NotifyFlag::new();
+
+        for _ in 0..600 {
+            let cw = CountWaker::new();
+            let w = Waker::from(Arc::clone(&cw));
+            let mut cx = Context::from_waker(&w);
+
+            let mut sub = flag.subscribe();
+            assert!(sub.poll_triggered(&mut cx).is_pending());
+            assert_eq!(flag.slab_allocated(), 1);
+            assert_eq!(flag.slab_active(), 1);
+            drop(sub);
+            assert_eq!(flag.slab_allocated(), 0);
+            assert_eq!(flag.slab_active(), 0);
+
+            let mut fut = flag.wait();
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+            assert_eq!(flag.slab_allocated(), 1);
+            drop(fut);
+            assert_eq!(flag.slab_allocated(), 0);
+        }
+
+        // Also test burst of 200 concurrent waiters followed by drop of 150 and trigger of 50.
+        let mut live = Vec::new();
+        let mut live_wakers = Vec::new();
+        for _ in 0..200 {
+            let mut sub = flag.subscribe();
+            let cw = CountWaker::new();
+            let w = Waker::from(Arc::clone(&cw));
+            let mut cx = Context::from_waker(&w);
+            assert!(sub.poll_triggered(&mut cx).is_pending());
+            live.push(sub);
+            live_wakers.push(cw);
+        }
+        assert_eq!(flag.slab_allocated(), 200);
+        live.truncate(50);
+        live_wakers.truncate(50);
+        assert_eq!(flag.slab_allocated(), 50);
+        assert_eq!(flag.slab_active(), 50);
+
+        flag.trigger();
+        for cw in &live_wakers {
+            assert_eq!(cw.count(), 1);
+        }
+        drop(live);
+        assert_eq!(flag.slab_allocated(), 0);
+        assert_eq!(flag.slab_active(), 0);
+        assert_eq!(flag.slab_len(), 0);
     }
 }

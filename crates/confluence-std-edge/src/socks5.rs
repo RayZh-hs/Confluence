@@ -9,23 +9,24 @@ use core::future::Future;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use confluence_core::constants::DATAGRAM_MIN_MTU;
-use confluence_core::runtime::{BoxFuture, Clock, TaskSpawner};
+use confluence_core::runtime::{BoxFuture, Clock, MonotonicTime, TaskSpawner};
 use confluence_core::{CoreError, E2eDatagram, Plane, PublicKey};
+use confluence_std_util::tag::{canonicalize_addr, canonicalize_ip};
 use confluence_std_util::time::with_clock_timeout;
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
-use crate::error::EdgeError;
+use crate::error::{EdgeError, is_msg_too_long};
 use crate::forward::{
-    ActiveFlowGuard, BoundForward, DEFAULT_MAX_FLOWS, DrainGuard, Either2, Either3,
-    ForwardCounters, pump_tcp_flow, race2_biased, race3_biased, wait_shutdown_signal,
+    ActiveFlowGuard, BoundForward, DEFAULT_MAX_FLOWS, DrainGuard, Either2, Either3, Either4,
+    ForwardCounters, pump_tcp_flow, race2_biased, race3_biased, race4_biased, wait_shutdown_signal,
 };
 use crate::io::E2eStreamIo;
 use crate::policy::{DatagramDialer, StreamDialer};
@@ -55,6 +56,8 @@ pub const DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SOCKS5_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default SOCKS5 UDP association idle timeout (`60 s`).
 pub const DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default maximum concurrent distinct UDP targets per SOCKS5 `UDP ASSOCIATE` session (`64`).
+pub const DEFAULT_SOCKS5_MAX_UDP_TARGETS_PER_ASSOC: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Target Addressing & Resolution / Allowlist
@@ -272,6 +275,8 @@ pub struct Socks5Config {
     pub udp_idle_timeout: Duration,
     /// Maximum UDP datagram payload size for `UDP ASSOCIATE` (default `2048 B`).
     pub max_datagram_bytes: usize,
+    /// Maximum concurrent distinct UDP targets per `UDP ASSOCIATE` session (default `64`).
+    pub max_udp_targets_per_assoc: usize,
     /// Permit SOCKS5 `CONNECT` (default `true`).
     pub allow_connect: bool,
     /// Permit SOCKS5 `UDP ASSOCIATE` (default `true`).
@@ -290,6 +295,7 @@ impl Socks5Config {
             dial_timeout: DEFAULT_SOCKS5_DIAL_TIMEOUT,
             udp_idle_timeout: DEFAULT_SOCKS5_UDP_IDLE_TIMEOUT,
             max_datagram_bytes: 2048,
+            max_udp_targets_per_assoc: DEFAULT_SOCKS5_MAX_UDP_TARGETS_PER_ASSOC,
             allow_connect: true,
             allow_udp_associate: true,
         }
@@ -330,6 +336,13 @@ impl Socks5Config {
         self
     }
 
+    /// Overrides the maximum concurrent distinct UDP targets per `UDP ASSOCIATE` session.
+    #[must_use]
+    pub const fn with_max_udp_targets_per_assoc(mut self, max_targets: usize) -> Self {
+        self.max_udp_targets_per_assoc = max_targets;
+        self
+    }
+
     /// Configures whether `CONNECT` and `UDP ASSOCIATE` are allowed.
     #[must_use]
     pub const fn with_commands(mut self, allow_connect: bool, allow_udp_associate: bool) -> Self {
@@ -358,6 +371,13 @@ impl Socks5Config {
         if self.max_datagram_bytes == 0 || self.max_datagram_bytes > 65_535 {
             return Err(EdgeError::InvalidConfig(
                 "max_datagram_bytes must be within 1..=65535",
+            ));
+        }
+        if self.max_udp_targets_per_assoc == 0
+            || self.max_udp_targets_per_assoc > Semaphore::MAX_PERMITS
+        {
+            return Err(EdgeError::InvalidConfig(
+                "invalid max_udp_targets_per_assoc",
             ));
         }
         Ok(())
@@ -475,11 +495,9 @@ pub async fn serve_socks5(
             let flow_drain = _driver_drain.clone_guard();
 
             driver_spawner.spawn(Box::pin(async move {
-                let _drain = flow_drain;
                 let _permit = permit;
                 handle_socks5_client(
                     tcp_stream,
-                    local_addr,
                     cfg,
                     flow_clock,
                     flow_spawner,
@@ -488,6 +506,7 @@ pub async fn serve_socks5(
                     flow_resolver,
                     flow_counters,
                     flow_shutdown,
+                    flow_drain,
                 )
                 .await;
             }));
@@ -505,7 +524,6 @@ pub async fn serve_socks5(
 #[allow(clippy::too_many_arguments)]
 async fn handle_socks5_client(
     mut tcp: TcpStream,
-    listen_addr: SocketAddr,
     config: Socks5Config,
     clock: Arc<dyn Clock>,
     spawner: Arc<dyn TaskSpawner>,
@@ -514,6 +532,7 @@ async fn handle_socks5_client(
     resolver: Arc<dyn TargetResolver>,
     counters: Arc<ForwardCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
+    drain_guard: DrainGuard,
 ) {
     let handshake_res = match race2_biased(
         wait_shutdown_signal(&mut shutdown_rx),
@@ -633,8 +652,28 @@ async fn handle_socks5_client(
                     return;
                 }
 
-                let bind_ip = listen_addr.ip();
-                let udp_sock = match UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await {
+                let Ok(peer_addr) = tcp.peer_addr() else {
+                    return;
+                };
+                let client_filter =
+                    match UdpClientFilter::from_associate_request(peer_addr.ip(), &dst) {
+                        Ok(filter) => filter,
+                        Err(rep) => {
+                            let _ = send_socks5_reply(
+                                &mut tcp,
+                                rep,
+                                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+
+                let Ok(local_tcp_addr) = tcp.local_addr() else {
+                    return;
+                };
+                let bind_addr = udp_bind_addr_for_tcp_local(local_tcp_addr);
+                let udp_sock = match UdpSocket::bind(bind_addr).await {
                     Ok(s) => s,
                     Err(_) => {
                         let _ = send_socks5_reply(
@@ -647,7 +686,7 @@ async fn handle_socks5_client(
                     }
                 };
                 let udp_addr = match udp_sock.local_addr() {
-                    Ok(a) => a,
+                    Ok(a) => canonicalize_addr(a),
                     Err(_) => return,
                 };
 
@@ -662,6 +701,7 @@ async fn handle_socks5_client(
                 run_socks5_udp_associate(
                     tcp,
                     Arc::new(udp_sock),
+                    client_filter,
                     config,
                     clock,
                     spawner,
@@ -669,6 +709,7 @@ async fn handle_socks5_client(
                     resolver,
                     counters,
                     shutdown_rx,
+                    drain_guard,
                 )
                 .await;
             }
@@ -684,10 +725,115 @@ async fn handle_socks5_client(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UdpClientFilter {
+    expected_ip: IpAddr,
+    expected_port: Option<u16>,
+    latched_addr: Option<SocketAddr>,
+}
+
+impl UdpClientFilter {
+    fn from_associate_request(peer_ip: IpAddr, req_dst: &Socks5Addr) -> Result<Self, u8> {
+        let expected_ip = canonicalize_ip(peer_ip);
+        let expected_port = match req_dst {
+            Socks5Addr::Ipv4(ip, port) => {
+                if !ip.is_unspecified() && IpAddr::V4(*ip) != expected_ip {
+                    return Err(REP_NOT_ALLOWED);
+                }
+                (*port != 0).then_some(*port)
+            }
+            Socks5Addr::Ipv6(ip, port) => {
+                let canon = canonicalize_ip(IpAddr::V6(*ip));
+                if !canon.is_unspecified() && canon != expected_ip {
+                    return Err(REP_NOT_ALLOWED);
+                }
+                (*port != 0).then_some(*port)
+            }
+            Socks5Addr::Domain(host, port) => {
+                if !host.is_empty() {
+                    match host.parse::<IpAddr>() {
+                        Ok(parsed) => {
+                            let canon = canonicalize_ip(parsed);
+                            if !canon.is_unspecified() && canon != expected_ip {
+                                return Err(REP_NOT_ALLOWED);
+                            }
+                        }
+                        Err(_) => return Err(REP_NOT_ALLOWED),
+                    }
+                }
+                (*port != 0).then_some(*port)
+            }
+        };
+        Ok(Self {
+            expected_ip,
+            expected_port,
+            latched_addr: None,
+        })
+    }
+
+    /// Validates `src_addr` against the authenticated control-connection peer IP and optional
+    /// pinned port, latching the client's UDP `SocketAddr` strictly on the first valid packet.
+    fn accept_or_latch(&mut self, src_addr: SocketAddr) -> Option<SocketAddr> {
+        if canonicalize_ip(src_addr.ip()) != self.expected_ip {
+            return None;
+        }
+        if let Some(port) = self.expected_port {
+            if src_addr.port() != port {
+                return None;
+            }
+        }
+        match self.latched_addr {
+            Some(latched) => (latched == src_addr).then_some(latched),
+            None => {
+                self.latched_addr = Some(src_addr);
+                Some(src_addr)
+            }
+        }
+    }
+}
+
+fn udp_bind_addr_for_tcp_local(local_tcp_addr: SocketAddr) -> SocketAddr {
+    match local_tcp_addr {
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(*v4.ip()), 0),
+        SocketAddr::V6(v6) => match canonicalize_ip(IpAddr::V6(*v6.ip())) {
+            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), 0),
+            IpAddr::V6(ip6) => SocketAddr::V6(SocketAddrV6::new(ip6, 0, 0, v6.scope_id())),
+        },
+    }
+}
+
+async fn wait_ctrl_tcp_closed(ctrl_tcp: &mut TcpStream, ctrl_buf: &mut [u8]) {
+    loop {
+        match ctrl_tcp.read(ctrl_buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
+struct UdpAssocSession {
+    id: u64,
+    session: E2eDatagram,
+}
+
+fn prune_dead_session(
+    sessions: &mut HashMap<Socks5Addr, UdpAssocSession>,
+    dead_dst: &Socks5Addr,
+    dead_id: u64,
+) {
+    let matches = matches!(sessions.get(dead_dst), Some(entry) if entry.id == dead_id);
+    if matches {
+        if let Some(removed) = sessions.remove(dead_dst) {
+            removed.session.close();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_socks5_udp_associate(
     mut ctrl_tcp: TcpStream,
     udp_sock: Arc<UdpSocket>,
+    mut client_filter: UdpClientFilter,
     config: Socks5Config,
     clock: Arc<dyn Clock>,
     spawner: Arc<dyn TaskSpawner>,
@@ -695,96 +841,150 @@ async fn run_socks5_udp_associate(
     resolver: Arc<dyn TargetResolver>,
     counters: Arc<ForwardCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
+    drain_guard: DrainGuard,
 ) {
+    let _assoc_drain = drain_guard;
     let mut ctrl_buf = [0u8; 64];
     let mut rx_buf = vec![0u8; config.max_datagram_bytes.saturating_add(512).min(65_535)];
-    let mut client_udp_addr: Option<SocketAddr> = None;
-    let mut sessions: HashMap<Socks5Addr, E2eDatagram> = HashMap::new();
+    let mut sessions: HashMap<Socks5Addr, UdpAssocSession> = HashMap::new();
+    let mut next_session_id: u64 = 1;
+    let last_activity = Arc::new(AtomicU64::new(clock.now().as_nanos()));
+    let (closed_tx, mut closed_rx) =
+        mpsc::channel::<(Socks5Addr, u64)>(config.max_udp_targets_per_assoc.max(16));
     let (assoc_cancel_tx, _) = watch::channel(false);
 
     loop {
-        let idle_deadline = clock.now().saturating_add(config.udp_idle_timeout);
-        let outcome = race3_biased(
+        let last = MonotonicTime::from_nanos(last_activity.load(Ordering::Acquire));
+        let idle_deadline = last.saturating_add(config.udp_idle_timeout);
+        let outcome = race4_biased(
             wait_shutdown_signal(&mut shutdown_rx),
             clock.sleep_until(idle_deadline),
+            closed_rx.recv(),
             race2_biased(
-                ctrl_tcp.read(&mut ctrl_buf),
+                wait_ctrl_tcp_closed(&mut ctrl_tcp, &mut ctrl_buf),
                 udp_sock.recv_from(&mut rx_buf),
             ),
         )
         .await;
 
         match outcome {
-            Either3::First(()) | Either3::Second(()) => break,
-            Either3::Third(Either2::First(Ok(0) | Err(_))) => {
+            Either4::First(()) => break,
+            Either4::Second(()) => {
+                let now = clock.now();
+                let latest = MonotonicTime::from_nanos(last_activity.load(Ordering::Acquire));
+                if now >= latest.saturating_add(config.udp_idle_timeout) {
+                    break;
+                }
+                continue;
+            }
+            Either4::Third(Some((dead_dst, dead_id))) => {
+                prune_dead_session(&mut sessions, &dead_dst, dead_id);
+            }
+            Either4::Third(None) => break,
+            Either4::Fourth(Either2::First(())) => {
                 // RFC 1928: UDP association terminates when the TCP control connection closes.
                 break;
             }
-            Either3::Third(Either2::First(Ok(_))) => {
-                // Ignore spurious bytes on TCP control stream until EOF.
-                continue;
-            }
-            Either3::Third(Either2::Second(Err(_))) => break,
-            Either3::Third(Either2::Second(Ok((n, src_addr)))) => {
-                let expected_client = match client_udp_addr {
-                    Some(addr) => addr,
-                    None => {
-                        client_udp_addr = Some(src_addr);
-                        src_addr
-                    }
-                };
-                if src_addr != expected_client {
+            Either4::Fourth(Either2::Second(Err(err))) => {
+                if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                if is_msg_too_long(&err) {
+                    counters.mtu_drops_total.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                break;
+            }
+            Either4::Fourth(Either2::Second(Ok((n, src_addr)))) => {
+                let Some(client_addr) = client_filter.accept_or_latch(src_addr) else {
+                    continue;
+                };
 
                 let Ok((dst, payload)) = parse_socks5_udp_packet(&rx_buf[..n]) else {
                     continue;
                 };
+
+                last_activity.fetch_max(clock.now().as_nanos(), Ordering::AcqRel);
+
                 if payload.len() > config.max_datagram_bytes {
                     counters.mtu_drops_total.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
 
+                while let Ok((dead_dst, dead_id)) = closed_rx.try_recv() {
+                    prune_dead_session(&mut sessions, &dead_dst, dead_id);
+                }
+
                 let session = if let Some(existing) = sessions.get(&dst) {
-                    existing.clone()
+                    existing.session.clone()
                 } else {
-                    let target = match with_clock_timeout(
-                        clock.as_ref(),
-                        config.dial_timeout,
+                    if sessions.len() >= config.max_udp_targets_per_assoc {
+                        counters.queue_drops_total.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    let target = match race4_biased(
+                        wait_shutdown_signal(&mut shutdown_rx),
+                        wait_ctrl_tcp_closed(&mut ctrl_tcp, &mut ctrl_buf),
+                        clock.sleep(config.dial_timeout),
                         resolver.resolve(&dst, Plane::Datagram),
                     )
                     .await
                     {
-                        Ok(Ok(t)) => t,
-                        _ => {
+                        Either4::First(()) | Either4::Second(()) => break,
+                        Either4::Third(()) => {
+                            counters.dial_failures.fetch_add(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        Either4::Fourth(Ok(t)) => t,
+                        Either4::Fourth(Err(_)) => {
                             counters.dial_failures.fetch_add(1, Ordering::AcqRel);
                             continue;
                         }
                     };
                     let min_mtu = target.min_mtu.max(DATAGRAM_MIN_MTU);
-                    let e2e = match with_clock_timeout(
-                        clock.as_ref(),
-                        config.dial_timeout,
+                    let e2e = match race4_biased(
+                        wait_shutdown_signal(&mut shutdown_rx),
+                        wait_ctrl_tcp_closed(&mut ctrl_tcp, &mut ctrl_buf),
+                        clock.sleep(config.dial_timeout),
                         datagram_dialer.dial_datagram(target.peer, &target.endpoint, min_mtu),
                     )
                     .await
                     {
-                        Ok(Ok(d)) => d,
-                        _ => {
+                        Either4::First(()) | Either4::Second(()) => break,
+                        Either4::Third(()) => {
+                            counters.dial_failures.fetch_add(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        Either4::Fourth(Ok(d)) => d,
+                        Either4::Fourth(Err(_)) => {
                             counters.dial_failures.fetch_add(1, Ordering::AcqRel);
                             continue;
                         }
                     };
+
+                    last_activity.fetch_max(clock.now().as_nanos(), Ordering::AcqRel);
+
+                    let session_id = next_session_id;
+                    next_session_id = next_session_id.wrapping_add(1);
+                    if next_session_id == 0 {
+                        next_session_id = 1;
+                    }
 
                     // Spawn RX pump returning replies wrapped in SOCKS5 UDP headers.
                     let rx_e2e = e2e.clone();
                     let rx_sock = Arc::clone(&udp_sock);
                     let rx_dst = dst.clone();
                     let rx_counters = Arc::clone(&counters);
+                    let rx_clock = Arc::clone(&clock);
+                    let rx_last_activity = Arc::clone(&last_activity);
+                    let rx_closed_tx = closed_tx.clone();
                     let mut rx_cancel = assoc_cancel_tx.subscribe();
                     let mut rx_shut = shutdown_rx.clone();
+                    let rx_drain = _assoc_drain.clone_guard();
 
                     spawner.spawn(Box::pin(async move {
+                        let _drain = rx_drain;
                         let mut hdr = Vec::with_capacity(32);
                         let _ = hdr.try_reserve(32);
                         loop {
@@ -797,26 +997,51 @@ async fn run_socks5_udp_associate(
                             {
                                 Either3::First(()) | Either3::Second(()) => return,
                                 Either3::Third(Ok(p)) => p,
-                                Either3::Third(Err(_)) => return,
+                                Either3::Third(Err(_)) => break,
                             };
+
+                            rx_last_activity.fetch_max(rx_clock.now().as_nanos(), Ordering::AcqRel);
 
                             hdr.clear();
                             hdr.extend_from_slice(&[0x00, 0x00, 0x00]);
                             if rx_dst.encode_into(&mut hdr).is_err() {
-                                return;
+                                break;
                             }
                             let payload_len = pkt.payload().len();
                             hdr.extend_from_slice(pkt.payload());
 
-                            if rx_sock.send_to(&hdr, expected_client).await.is_ok() {
+                            let send_res = match race3_biased(
+                                wait_shutdown_signal(&mut rx_shut),
+                                wait_shutdown_signal(&mut rx_cancel),
+                                rx_sock.send_to(&hdr, client_addr),
+                            )
+                            .await
+                            {
+                                Either3::First(()) | Either3::Second(()) => return,
+                                Either3::Third(res) => res,
+                            };
+                            if send_res.is_ok() {
                                 rx_counters
                                     .bytes_out
                                     .fetch_add(payload_len as u64, Ordering::Release);
                             }
                         }
+
+                        let _ = race3_biased(
+                            wait_shutdown_signal(&mut rx_shut),
+                            wait_shutdown_signal(&mut rx_cancel),
+                            rx_closed_tx.send((rx_dst, session_id)),
+                        )
+                        .await;
                     }));
 
-                    sessions.insert(dst.clone(), e2e.clone());
+                    sessions.insert(
+                        dst.clone(),
+                        UdpAssocSession {
+                            id: session_id,
+                            session: e2e.clone(),
+                        },
+                    );
                     e2e
                 };
 
@@ -825,17 +1050,22 @@ async fn run_socks5_udp_associate(
                     continue;
                 }
                 let pkt = confluence_core::PacketBuf::from_payload(payload);
-                match session.send_wait(pkt).await {
+                match session.send(pkt) {
                     Ok(()) => {
                         counters
                             .bytes_in
                             .fetch_add(payload.len() as u64, Ordering::Release);
                     }
+                    Err(CoreError::WouldBlock) => {
+                        counters.queue_drops_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     Err(CoreError::MessageTooLarge(_)) => {
                         counters.mtu_drops_total.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(_) => {
-                        sessions.remove(&dst);
+                        if let Some(removed) = sessions.remove(&dst) {
+                            removed.session.close();
+                        }
                     }
                 }
             }
@@ -843,8 +1073,8 @@ async fn run_socks5_udp_associate(
     }
 
     let _ = assoc_cancel_tx.send(true);
-    for (_, s) in sessions.drain() {
-        s.close();
+    for (_, entry) in sessions.drain() {
+        entry.session.close();
     }
 }
 
@@ -1003,5 +1233,85 @@ const fn core_error_to_socks5_rep(err: &CoreError) -> u8 {
             REP_HOST_UNREACHABLE
         }
         _ => REP_GENERAL_FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn se02_udp_client_filter_authenticates_ip_and_optional_dst_constraints() {
+        let client_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let mut filter = UdpClientFilter::from_associate_request(
+            client_ip,
+            &Socks5Addr::Ipv4(Ipv4Addr::UNSPECIFIED, 0),
+        )
+        .expect("0.0.0.0:0 associate request must be allowed");
+
+        // Spoofed/other-IP packet before first real client packet MUST be rejected and NOT latch.
+        let attacker = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 40000);
+        assert_eq!(filter.accept_or_latch(attacker), None);
+        assert_eq!(filter.latched_addr, None);
+
+        // First packet from authenticated IP latches concrete (ip, port).
+        let client_a = SocketAddr::new(client_ip, 50001);
+        assert_eq!(filter.accept_or_latch(client_a), Some(client_a));
+        assert_eq!(filter.accept_or_latch(client_a), Some(client_a));
+
+        // Different port from same IP or different IP rejected after latching.
+        let client_other_port = SocketAddr::new(client_ip, 50002);
+        assert_eq!(filter.accept_or_latch(client_other_port), None);
+        assert_eq!(filter.accept_or_latch(attacker), None);
+
+        // Concrete mismatched DST.ADDR in UDP ASSOCIATE must fail closed with REP_NOT_ALLOWED.
+        assert_eq!(
+            UdpClientFilter::from_associate_request(
+                client_ip,
+                &Socks5Addr::Ipv4(Ipv4Addr::new(127, 0, 0, 2), 0),
+            ),
+            Err(REP_NOT_ALLOWED)
+        );
+
+        // Non-zero DST.PORT pins the client UDP port.
+        let mut pinned = UdpClientFilter::from_associate_request(
+            client_ip,
+            &Socks5Addr::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 5555),
+        )
+        .expect("matching IP + concrete port must succeed");
+        assert_eq!(
+            pinned.accept_or_latch(SocketAddr::new(client_ip, 5556)),
+            None
+        );
+        assert_eq!(pinned.latched_addr, None);
+        let pinned_addr = SocketAddr::new(client_ip, 5555);
+        assert_eq!(pinned.accept_or_latch(pinned_addr), Some(pinned_addr));
+
+        // Dual-stack IPv4-mapped IPv6 control peer canonicalizes cleanly against IPv4 DST/packets.
+        let mapped_peer = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 9).to_ipv6_mapped());
+        let mut dual = UdpClientFilter::from_associate_request(
+            mapped_peer,
+            &Socks5Addr::Ipv4(Ipv4Addr::new(192, 0, 2, 9), 0),
+        )
+        .expect("canonicalized IPv4-mapped peer must match IPv4 DST.ADDR");
+        let v4_pkt_src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), 7777);
+        assert_eq!(dual.accept_or_latch(v4_pkt_src), Some(v4_pkt_src));
+
+        // Wildcard dual-stack local TCP addr canonicalizes to concrete IPv4 for UDP bind.
+        let mapped_local = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            1080,
+            0,
+            0,
+        ));
+        assert_eq!(
+            udp_bind_addr_for_tcp_local(mapped_local),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        );
+        let native_v6_local = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 1080, 0, 3));
+        assert_eq!(
+            udp_bind_addr_for_tcp_local(native_v6_local),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 3))
+        );
     }
 }

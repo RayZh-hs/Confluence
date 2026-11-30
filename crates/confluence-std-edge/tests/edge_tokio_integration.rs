@@ -960,5 +960,649 @@ mod tokio_edge_tests {
         drop(ctrl);
         proxy.shutdown();
         proxy.wait_drained().await;
+        assert!(proxy.is_drained());
+    }
+
+    #[tokio::test]
+    async fn se04_tcp_forward_with_policy_hook_preserves_clean_half_close_without_rst() {
+        let tokio_rt = TokioRuntime::from_current();
+        let rt = tokio_rt.runtime();
+        let (origin, dest, _node) = setup_mem_network(&rt, Arc::new(AllowAll), None);
+
+        let payload_c2s: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+        let payload_s2c: Vec<u8> = (0..65_536).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+
+        let (res_tx, mut res_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(16);
+        let backend_s2c = payload_s2c.clone();
+        rt.spawner.spawn(Box::pin(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let tx = res_tx.clone();
+                let s2c = backend_s2c.clone();
+                tokio::spawn(async move {
+                    let (mut r, mut w) = sock.into_split();
+                    let write_task = tokio::spawn(async move {
+                        w.write_all(&s2c).await?;
+                        w.shutdown().await
+                    });
+                    let mut got = Vec::with_capacity(65_536);
+                    let read_res = r.read_to_end(&mut got).await.map(|_| got);
+                    let _ = write_task.await;
+                    let _ = tx.send(read_res).await;
+                });
+            }
+        }));
+
+        let _g = dest
+            .publish_stream_endpoint(
+                "policy-half-close",
+                Arc::new(
+                    TcpForwardEndpoint::new(
+                        backend_addr,
+                        Arc::clone(&rt.clock),
+                        Arc::clone(&rt.spawner),
+                    )
+                    .with_policy_fn(|_| Ok(())),
+                ),
+            )
+            .unwrap();
+
+        for round in 0..10 {
+            let st = origin
+                .dial_stream(dest.public_key(), "policy-half-close")
+                .await
+                .unwrap();
+            let (mut er, mut ew) = E2eStreamIo::new(st).split();
+            let c2s = payload_c2s.clone();
+
+            let writer = async move {
+                AsyncWriteExt::write_all(&mut ew, &c2s).await?;
+                AsyncWriteExt::shutdown(&mut ew).await
+            };
+            let reader = async move {
+                let mut got = Vec::with_capacity(65_536);
+                AsyncReadExt::read_to_end(&mut er, &mut got).await?;
+                Ok::<Vec<u8>, io::Error>(got)
+            };
+
+            let (w_res, r_res) = tokio::join!(writer, reader);
+            w_res.unwrap_or_else(|e| panic!("round {round}: originator write/shutdown failed: {e:?}"));
+            let got_s2c =
+                r_res.unwrap_or_else(|e| panic!("round {round}: originator read failed: {e:?}"));
+            assert_eq!(
+                got_s2c, payload_s2c,
+                "round {round}: originator must receive 100% of backend payload cleanly"
+            );
+
+            let backend_read = tokio::time::timeout(Duration::from_secs(3), res_rx.recv())
+                .await
+                .expect("backend read must finish promptly")
+                .expect("backend channel must stay open")
+                .unwrap_or_else(|e| {
+                    panic!("round {round}: backend observed TCP error/RST instead of clean FIN: {e:?}")
+                });
+            assert_eq!(
+                backend_read, payload_c2s,
+                "round {round}: backend must receive 100% of originator payload with clean FIN"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn se02_socks5_udp_associate_authenticates_client_ip_concrete_bnd_addr_and_idle_tracking() {
+        let tokio_rt = TokioRuntime::from_current();
+        let rt = tokio_rt.runtime();
+        let ctrl_clock = OffsetClock::new(Arc::clone(&rt.clock));
+        let ctrl_rt = Runtime::new(
+            Arc::clone(&ctrl_clock) as Arc<dyn Clock>,
+            Arc::clone(&rt.spawner),
+        );
+        let (origin, dest, _node) = setup_mem_network(&ctrl_rt, Arc::new(AllowAll), None);
+
+        let (udp_echo_addr, echo_received) = spawn_udp_echo_server(&ctrl_rt.spawner).await;
+        let _g1 = dest
+            .publish_datagram_endpoint(
+                "socks-udp",
+                1152,
+                Arc::new(UdpForwardEndpoint::new(
+                    udp_echo_addr,
+                    Arc::clone(&ctrl_rt.spawner),
+                )),
+            )
+            .unwrap();
+
+        // Controllable delayed-reply UDP backend to verify remote RX replies refresh idle timeout!
+        let delayed_sock = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let delayed_addr = delayed_sock.local_addr().unwrap();
+        let send_late_reply = Arc::new(Notify::new());
+        let late_gate = Arc::clone(&send_late_reply);
+        let delayed_task_sock = Arc::clone(&delayed_sock);
+        ctrl_rt.spawner.spawn(Box::pin(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((_n, peer)) = delayed_task_sock.recv_from(&mut buf).await {
+                late_gate.notified().await;
+                let _ = delayed_task_sock.send_to(b"late-rx-reply", peer).await;
+            }
+        }));
+        let _g2 = dest
+            .publish_datagram_endpoint(
+                "socks-udp-delayed",
+                1152,
+                Arc::new(UdpForwardEndpoint::new(
+                    delayed_addr,
+                    Arc::clone(&ctrl_rt.spawner),
+                )),
+            )
+            .unwrap();
+
+        let mapper = Arc::new(StaticTargetMapper::new());
+        mapper.insert(
+            Socks5Addr::Ipv4(Ipv4Addr::new(10, 0, 0, 53), 53),
+            Plane::Datagram,
+            Socks5Target::new(dest.public_key(), "socks-udp"),
+        );
+        mapper.insert(
+            Socks5Addr::Ipv4(Ipv4Addr::new(10, 0, 0, 54), 54),
+            Plane::Datagram,
+            Socks5Target::new(dest.public_key(), "socks-udp-delayed"),
+        );
+
+        let origin_st = Arc::clone(&origin);
+        let origin_dg = Arc::clone(&origin);
+        let proxy = Socks5OriginProxy::bind(
+            // Bind on wildcard 0.0.0.0:0 to verify concrete non-unspecified BND.ADDR!
+            Socks5Config::new(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+                .with_udp_idle_timeout(Duration::from_secs(10)),
+            Arc::clone(&ctrl_clock) as Arc<dyn Clock>,
+            Arc::clone(&ctrl_rt.spawner),
+            stream_dialer(move |peer, ep| {
+                let o = Arc::clone(&origin_st);
+                async move { o.dial_stream(peer, &ep).await }
+            }),
+            datagram_dialer(move |peer, ep, min_mtu| {
+                let o = Arc::clone(&origin_dg);
+                async move { o.dial_datagram(peer, &ep, min_mtu).await }
+            }),
+            mapper,
+        )
+        .await
+        .unwrap();
+        assert!(!proxy.is_drained());
+        let connect_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, proxy.local_addr().port()));
+
+        // 1. Concrete mismatched DST.ADDR in UDP ASSOCIATE must be rejected with REP_NOT_ALLOWED (0x02).
+        {
+            let mut bad_ctrl = TcpStream::connect(connect_addr).await.unwrap();
+            bad_ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut gr = [0u8; 2];
+            bad_ctrl.read_exact(&mut gr).await.unwrap();
+            bad_ctrl
+                .write_all(&[0x05, 0x03, 0x00, 0x01, 127, 0, 0, 2, 0, 0])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            bad_ctrl.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x02, "mismatched DST.ADDR IP must return REP_NOT_ALLOWED");
+        }
+
+        // 2. Wildcard 0.0.0.0:0 listener must advertise concrete non-unspecified BND.ADDR (127.0.0.1).
+        let mut ctrl = TcpStream::connect(connect_addr).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet_rep = [0u8; 2];
+        ctrl.read_exact(&mut greet_rep).await.unwrap();
+        assert_eq!(greet_rep, [0x05, 0x00]);
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut assoc_rep = [0u8; 10];
+        ctrl.read_exact(&mut assoc_rep).await.unwrap();
+        assert_eq!(&assoc_rep[..4], &[0x05, 0x00, 0x00, 0x01]);
+        let bnd_ip = Ipv4Addr::new(assoc_rep[4], assoc_rep[5], assoc_rep[6], assoc_rep[7]);
+        let bnd_port = u16::from_be_bytes([assoc_rep[8], assoc_rep[9]]);
+        assert!(
+            !bnd_ip.is_unspecified() && bnd_ip == Ipv4Addr::LOCALHOST,
+            "wildcard SOCKS5 bind must advertise concrete interface IP, got {bnd_ip}"
+        );
+        let bnd_addr = SocketAddr::new(bnd_ip.into(), bnd_port);
+
+        // 3. Attacker from 127.0.0.2 sends UDP BEFORE legitimate 127.0.0.1 client: MUST be dropped
+        //    and MUST NOT hijack the association!
+        let attacker = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+            .await
+            .unwrap();
+        let mut spoofed = vec![0x00, 0x00, 0x00, 0x01, 10, 0, 0, 53, 0x00, 53];
+        spoofed.extend_from_slice(b"hijack-attempt");
+        attacker.send_to(&spoofed, bnd_addr).await.unwrap();
+
+        let mut atk_rx = [0u8; 128];
+        let atk_res = tokio::time::timeout(Duration::from_millis(80), attacker.recv(&mut atk_rx)).await;
+        assert!(atk_res.is_err(), "attacker must never receive reflected UDP reply");
+        assert!(
+            echo_received.lock().is_empty(),
+            "spoofed packet from non-client IP must not be forwarded"
+        );
+        assert_eq!(proxy.stats().bytes_in, 0);
+
+        // Legitimate client from 127.0.0.1 sends its first packet and succeeds!
+        let legit = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        legit.connect(bnd_addr).await.unwrap();
+        let mut legit_pkt = vec![0x00, 0x00, 0x00, 0x01, 10, 0, 0, 53, 0x00, 53];
+        legit_pkt.extend_from_slice(b"legit-ping");
+        legit.send(&legit_pkt).await.unwrap();
+
+        let mut legit_rx = [0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(2), legit.recv(&mut legit_rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&legit_rx[10..n], b"legit-ping");
+
+        // 4. Rejected packets must NOT refresh idle_deadline.
+        ctrl_clock.advance(Duration::from_secs(6));
+        for _ in 0..3 {
+            attacker.send_to(&spoofed, bnd_addr).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(proxy.stats().active_flows, 1);
+
+        // Advance another 5s (11s total > 10s idle timeout): association MUST expire!
+        ctrl_clock.advance(Duration::from_secs(5));
+        poll_until(Duration::from_secs(2), || proxy.stats().active_flows == 0).await;
+        drop(ctrl);
+
+        // 5. Remote RX reply MUST refresh idle_deadline.
+        let mut ctrl2 = TcpStream::connect(connect_addr).await.unwrap();
+        ctrl2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        ctrl2.read_exact(&mut greet_rep).await.unwrap();
+        ctrl2
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        ctrl2.read_exact(&mut assoc_rep).await.unwrap();
+        let bnd2 = SocketAddr::new(
+            Ipv4Addr::new(assoc_rep[4], assoc_rep[5], assoc_rep[6], assoc_rep[7]).into(),
+            u16::from_be_bytes([assoc_rep[8], assoc_rep[9]]),
+        );
+
+        let legit2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        legit2.connect(bnd2).await.unwrap();
+        let mut trig = vec![0x00, 0x00, 0x00, 0x01, 10, 0, 0, 54, 0x00, 54];
+        trig.extend_from_slice(b"start");
+        legit2.send(&trig).await.unwrap();
+        poll_until(Duration::from_secs(2), || proxy.stats().bytes_in >= 15).await;
+
+        // Advance 6s, then deliver remote RX reply -> refreshes last_activity to t=6s!
+        ctrl_clock.advance(Duration::from_secs(6));
+        send_late_reply.notify_one();
+        let n2 = tokio::time::timeout(Duration::from_secs(2), legit2.recv(&mut legit_rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&legit_rx[10..n2], b"late-rx-reply");
+
+        // Advance 6s more (t=12s > 10s from TX, but only 6s since RX reply) -> must stay alive!
+        ctrl_clock.advance(Duration::from_secs(6));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            proxy.stats().active_flows,
+            1,
+            "remote RX reply must refresh UDP association idle deadline"
+        );
+
+        // Advance 5s more (11s since RX reply) -> must now expire!
+        ctrl_clock.advance(Duration::from_secs(5));
+        poll_until(Duration::from_secs(2), || proxy.stats().active_flows == 0).await;
+        drop(ctrl2);
+
+        proxy.shutdown();
+        proxy.wait_drained().await;
+        assert!(proxy.is_drained());
+    }
+
+    #[tokio::test]
+    async fn se05_socks5_udp_associate_bounded_targets_prunes_dead_and_cancels_under_backpressure() {
+        use confluence_core::channel::{
+            ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, LinkId, MtuWatch,
+            TrySendError,
+        };
+        use confluence_core::handler::DatagramEndpointHandler;
+        use confluence_core::testing::MemoryDatagramPair;
+        use confluence_core::PacketBuf;
+        use std::sync::atomic::AtomicBool;
+
+        // Controllable gate-able DatagramLink wrapper to deterministically saturate E2eDatagram TX!
+        struct GatedDatagramLink {
+            inner: Arc<confluence_core::testing::MemoryDatagramLink>,
+            stalled: Arc<AtomicBool>,
+        }
+
+        impl DatagramLink for GatedDatagramLink {
+            fn caps(&self) -> ChannelCaps {
+                self.inner.caps()
+            }
+            fn current_mtu(&self) -> u16 {
+                self.inner.current_mtu()
+            }
+            fn poll_send_ready(
+                &self,
+                cx: &mut core::task::Context<'_>,
+            ) -> core::task::Poll<Result<(), CoreError>> {
+                if self.stalled.load(Ordering::Acquire) {
+                    return core::task::Poll::Pending;
+                }
+                self.inner.poll_send_ready(cx)
+            }
+            fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+                if self.stalled.load(Ordering::Acquire) {
+                    return Err(TrySendError::new(CoreError::WouldBlock, packet));
+                }
+                self.inner.try_send(packet)
+            }
+            fn poll_recv(
+                &self,
+                cx: &mut core::task::Context<'_>,
+            ) -> core::task::Poll<Result<PacketBuf, CoreError>> {
+                self.inner.poll_recv(cx)
+            }
+            fn link_id(&self) -> LinkId {
+                self.inner.link_id()
+            }
+        }
+
+        struct GatedCarrier {
+            link: Mutex<Option<Arc<GatedDatagramLink>>>,
+            caps: ChannelCaps,
+        }
+
+        impl DatagramCarrier for GatedCarrier {
+            type Link = Arc<GatedDatagramLink>;
+            fn caps(&self) -> ChannelCaps {
+                self.caps.clone()
+            }
+            async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+                self.link
+                    .lock()
+                    .take()
+                    .ok_or(CoreError::TargetUnreachable)
+            }
+        }
+
+        // Controllable echo DatagramEndpointHandler that lets the test remotely close any session!
+        struct ClosableEchoEp {
+            spawner: Arc<dyn TaskSpawner>,
+            closers: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+        }
+
+        impl DatagramEndpointHandler for ClosableEchoEp {
+            fn open(
+                &self,
+                _auth: SessionAuth,
+                _payload_mtu: MtuWatch,
+            ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+                let pair = MemoryDatagramPair::pair(1400);
+                let peer_end = pair.b;
+                let a_faults = pair.a_faults;
+                let b_faults = pair.b_faults;
+                let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+                self.closers.lock().push(close_tx);
+                self.spawner.spawn(Box::pin(async move {
+                    tokio::select! {
+                        _ = close_rx => {
+                            b_faults.close();
+                            a_faults.close();
+                        }
+                        _ = async {
+                            while let Ok(pkt) = peer_end.recv().await {
+                                if peer_end.send(pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                }));
+                Box::pin(async move { Ok(pair.a as Arc<dyn DatagramLink>) })
+            }
+        }
+
+        let tokio_rt = TokioRuntime::from_current();
+        let rt = tokio_rt.runtime();
+        let (origin, dest, node) = setup_mem_network(&rt, Arc::new(AllowAll), None);
+
+        // Register a separate gated carrier for the backpressured target!
+        let stalled_flag = Arc::new(AtomicBool::new(false));
+        let gated_pair = MemoryDatagramPair::pair(1400);
+        let gated_link = Arc::new(GatedDatagramLink {
+            inner: gated_pair.a,
+            stalled: Arc::clone(&stalled_flag),
+        });
+        origin
+            .register_datagram_carrier(
+                "gated-dg",
+                GatedCarrier {
+                    caps: gated_link.caps(),
+                    link: Mutex::new(Some(gated_link)),
+                },
+            )
+            .unwrap();
+        node.attach_datagram(gated_pair.b).unwrap();
+
+        let closable_ep = Arc::new(ClosableEchoEp {
+            spawner: Arc::clone(&rt.spawner),
+            closers: Mutex::new(Vec::new()),
+        });
+        let _g1 = dest
+            .publish_datagram_endpoint(
+                "closable-dg",
+                1152,
+                Arc::clone(&closable_ep) as Arc<dyn DatagramEndpointHandler>,
+            )
+            .unwrap();
+
+        let (udp_echo_addr, _) = spawn_udp_echo_server(&rt.spawner).await;
+        let _g2 = dest
+            .publish_datagram_endpoint(
+                "healthy-dg",
+                1152,
+                Arc::new(UdpForwardEndpoint::new(
+                    udp_echo_addr,
+                    Arc::clone(&rt.spawner),
+                )),
+            )
+            .unwrap();
+
+        let dest_pk = dest.public_key();
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let dial_count_c = Arc::clone(&dial_count);
+        let origin_dg = Arc::clone(&origin);
+        let stalled_for_dial = Arc::clone(&stalled_flag);
+
+        let dgram_dialer = datagram_dialer(move |peer, endpoint, min_mtu| {
+            let o = Arc::clone(&origin_dg);
+            let dc = Arc::clone(&dial_count_c);
+            let sf = Arc::clone(&stalled_for_dial);
+            async move {
+                dc.fetch_add(1, Ordering::AcqRel);
+                if endpoint == "hang-dial" {
+                    return core::future::pending().await;
+                }
+                if endpoint == "stalled-target" {
+                    let sess = o
+                        .dial_datagram_via(
+                            peer,
+                            "healthy-dg",
+                            min_mtu,
+                            ExplicitPath::direct(999, "gated-dg", b"g".to_vec()),
+                        )
+                        .await?;
+                    // Stall carrier TX immediately after session establishes so E2eDatagram TX saturates!
+                    sf.store(true, Ordering::Release);
+                    return Ok(sess);
+                }
+                o.dial_datagram(peer, &endpoint, min_mtu).await
+            }
+        });
+        let origin_st = Arc::clone(&origin);
+        let st_dialer = stream_dialer(move |peer, ep| {
+            let o = Arc::clone(&origin_st);
+            async move { o.dial_stream(peer, &ep).await }
+        });
+
+        let mapper = Arc::new(StaticTargetMapper::new());
+        let t_stalled = Socks5Addr::Ipv4(Ipv4Addr::new(10, 1, 0, 1), 1001);
+        let t_healthy = Socks5Addr::Ipv4(Ipv4Addr::new(10, 1, 0, 2), 1002);
+        let t_hang = Socks5Addr::Ipv4(Ipv4Addr::new(10, 1, 0, 3), 1003);
+        let t_cap_1 = Socks5Addr::Ipv4(Ipv4Addr::new(10, 2, 0, 1), 2001);
+        let t_cap_2 = Socks5Addr::Ipv4(Ipv4Addr::new(10, 2, 0, 2), 2002);
+        let t_cap_3 = Socks5Addr::Ipv4(Ipv4Addr::new(10, 2, 0, 3), 2003);
+
+        mapper.insert(t_stalled.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "stalled-target"));
+        mapper.insert(t_healthy.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "healthy-dg"));
+        mapper.insert(t_hang.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "hang-dial"));
+        mapper.insert(t_cap_1.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "closable-dg"));
+        mapper.insert(t_cap_2.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "closable-dg"));
+        mapper.insert(t_cap_3.clone(), Plane::Datagram, Socks5Target::new(dest_pk, "closable-dg"));
+
+        let proxy = Socks5OriginProxy::bind(
+            Socks5Config::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .with_max_udp_targets_per_assoc(2)
+                .with_dial_timeout(Duration::from_secs(30)),
+            Arc::clone(&rt.clock),
+            Arc::clone(&rt.spawner),
+            st_dialer,
+            dgram_dialer,
+            mapper,
+        )
+        .await
+        .unwrap();
+
+        async fn open_udp_assoc(proxy_addr: SocketAddr) -> (TcpStream, UdpSocket) {
+            let mut ctrl = TcpStream::connect(proxy_addr).await.unwrap();
+            ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut gr = [0u8; 2];
+            ctrl.read_exact(&mut gr).await.unwrap();
+            ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            ctrl.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            let bnd = SocketAddr::new(
+                Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]).into(),
+                u16::from_be_bytes([rep[8], rep[9]]),
+            );
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            udp.connect(bnd).await.unwrap();
+            (ctrl, udp)
+        }
+
+        fn wrap_udp(ip: [u8; 4], port: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0x00, 0x00, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3]];
+            out.extend_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Part A: Saturated TX queue drops with WouldBlock (no hang/HoL block) & ctrl_tcp EOF exits promptly!
+        {
+            let (ctrl, udp) = open_udp_assoc(proxy.local_addr()).await;
+            for i in 0u8..40 {
+                udp.send(&wrap_udp([10, 1, 0, 1], 1001, &[i; 32]))
+                    .await
+                    .unwrap();
+            }
+            poll_until(Duration::from_secs(2), || proxy.stats().queue_drops_total > 0).await;
+
+            // Healthy target in the SAME association still works without HoL blocking!
+            udp.send(&wrap_udp([10, 1, 0, 2], 1002, b"no-hol"))
+                .await
+                .unwrap();
+            let mut rbuf = [0u8; 128];
+            let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[10..n], b"no-hol");
+
+            // Closing ctrl_tcp (EOF) MUST terminate the saturated association immediately!
+            drop(ctrl);
+            poll_until(Duration::from_secs(2), || proxy.stats().active_flows == 0).await;
+        }
+
+        // Part B: Bounded distinct UDP targets (cap = 2) + prompt dead-session pruning!
+        {
+            let baseline_dials = dial_count.load(Ordering::Acquire);
+            let baseline_drops = proxy.stats().queue_drops_total;
+            let (ctrl, udp) = open_udp_assoc(proxy.local_addr()).await;
+            let mut rbuf = [0u8; 128];
+
+            // Target 1 & Target 2 fill the 2-target cap.
+            udp.send(&wrap_udp([10, 2, 0, 1], 2001, b"t1")).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[10..n], b"t1");
+
+            udp.send(&wrap_udp([10, 2, 0, 2], 2002, b"t2")).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[10..n], b"t2");
+            assert_eq!(dial_count.load(Ordering::Acquire), baseline_dials + 2);
+
+            // Target 3 exceeds cap=2 -> dropped cleanly without dialing!
+            udp.send(&wrap_udp([10, 2, 0, 3], 2003, b"t3-drop"))
+                .await
+                .unwrap();
+            poll_until(Duration::from_secs(2), || {
+                proxy.stats().queue_drops_total > baseline_drops
+            })
+            .await;
+            assert_eq!(
+                dial_count.load(Ordering::Acquire),
+                baseline_dials + 2,
+                "target exceeding max_udp_targets_per_assoc must not dial"
+            );
+
+            // Close Target 1 remotely -> RX task exits and prunes Target 1 slot!
+            let closer_1 = closable_ep.closers.lock().remove(0);
+            let _ = closer_1.send(());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Now Target 3 fits in the freed slot and echoes back!
+            udp.send(&wrap_udp([10, 2, 0, 3], 2003, b"t3-ok")).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[10..n], b"t3-ok");
+            assert_eq!(dial_count.load(Ordering::Acquire), baseline_dials + 3);
+
+            drop(ctrl);
+            poll_until(Duration::from_secs(2), || proxy.stats().active_flows == 0).await;
+        }
+
+        // Part C: Pending dial_datagram is immediately cancelled by BoundForward::shutdown() and drains!
+        {
+            let (_ctrl, udp) = open_udp_assoc(proxy.local_addr()).await;
+            let before_dials = dial_count.load(Ordering::Acquire);
+            udp.send(&wrap_udp([10, 1, 0, 3], 1003, b"hang"))
+                .await
+                .unwrap();
+            poll_until(Duration::from_secs(2), || {
+                dial_count.load(Ordering::Acquire) > before_dials
+            })
+            .await;
+
+            assert!(!proxy.is_drained());
+            proxy.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), proxy.wait_drained())
+                .await
+                .expect("BoundForward::wait_drained must finish promptly even during pending UDP dial");
+            assert!(proxy.is_drained());
+        }
     }
 }

@@ -15,7 +15,7 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -157,6 +157,74 @@ enum StreamCloseCause {
     Reset,
 }
 
+struct CloseCauseTable {
+    live_streams: HashSet<u32>,
+    causes: HashMap<u32, StreamCloseCause>,
+    non_live_order: VecDeque<u32>,
+    max_non_live: usize,
+}
+
+impl CloseCauseTable {
+    fn new(max_non_live: usize) -> Self {
+        Self {
+            live_streams: HashSet::new(),
+            causes: HashMap::new(),
+            non_live_order: VecDeque::new(),
+            max_non_live: max_non_live.max(16),
+        }
+    }
+
+    fn mark_live(&mut self, stream_id: u32) {
+        if stream_id != 0 {
+            self.live_streams.insert(stream_id);
+        }
+    }
+
+    fn record(&mut self, stream_id: u32, cause: StreamCloseCause) {
+        if stream_id == 0 {
+            return;
+        }
+        if self.live_streams.contains(&stream_id) {
+            match (self.causes.get(&stream_id), cause) {
+                (Some(StreamCloseCause::Reset), StreamCloseCause::Fin) => {}
+                _ => {
+                    self.causes.insert(stream_id, cause);
+                }
+            }
+            return;
+        }
+        if self.causes.contains_key(&stream_id) {
+            match (self.causes.get(&stream_id), cause) {
+                (Some(StreamCloseCause::Reset), StreamCloseCause::Fin) => {}
+                _ => {
+                    self.causes.insert(stream_id, cause);
+                }
+            }
+            return;
+        }
+        while self.non_live_order.len() >= self.max_non_live {
+            if let Some(oldest) = self.non_live_order.pop_front() {
+                if !self.live_streams.contains(&oldest) {
+                    self.causes.remove(&oldest);
+                }
+            }
+        }
+        self.non_live_order.push_back(stream_id);
+        self.causes.insert(stream_id, cause);
+    }
+
+    fn get(&self, stream_id: u32) -> Option<StreamCloseCause> {
+        self.causes.get(&stream_id).copied()
+    }
+
+    fn remove(&mut self, stream_id: u32) {
+        if stream_id != 0 {
+            self.live_streams.remove(&stream_id);
+            self.causes.remove(&stream_id);
+        }
+    }
+}
+
 struct MuxConnTrack {
     dead: AtomicBool,
     terminal_error: Mutex<Option<CoreError>>,
@@ -167,8 +235,7 @@ struct MuxConnTrack {
     pending_retires: AtomicUsize,
     driver_wake: Arc<WakeSignal>,
     flush_done_wake: Arc<WakeSignal>,
-    close_causes: Mutex<HashMap<u32, StreamCloseCause>>,
-    max_causes: usize,
+    close_causes: Mutex<CloseCauseTable>,
 }
 
 impl MuxConnTrack {
@@ -183,8 +250,9 @@ impl MuxConnTrack {
             pending_retires: AtomicUsize::new(0),
             driver_wake: Arc::new(WakeSignal::new()),
             flush_done_wake: Arc::new(WakeSignal::new()),
-            close_causes: Mutex::new(HashMap::new()),
-            max_causes: max_streams.saturating_mul(4).max(64),
+            close_causes: Mutex::new(CloseCauseTable::new(
+                max_streams.saturating_mul(4).max(64),
+            )),
         })
     }
 
@@ -222,25 +290,20 @@ impl MuxConnTrack {
         }
     }
 
+    fn mark_stream_live(&self, stream_id: u32) {
+        lock_unpoisoned(&self.close_causes).mark_live(stream_id);
+    }
+
     fn record_stream_cause(&self, stream_id: u32, cause: StreamCloseCause) {
-        let mut map = lock_unpoisoned(&self.close_causes);
-        if map.len() >= self.max_causes && !map.contains_key(&stream_id) {
-            return;
-        }
-        match (map.get(&stream_id), cause) {
-            (Some(StreamCloseCause::Reset), StreamCloseCause::Fin) => {}
-            _ => {
-                map.insert(stream_id, cause);
-            }
-        }
+        lock_unpoisoned(&self.close_causes).record(stream_id, cause);
     }
 
     fn close_cause(&self, stream_id: u32) -> Option<StreamCloseCause> {
-        lock_unpoisoned(&self.close_causes).get(&stream_id).copied()
+        lock_unpoisoned(&self.close_causes).get(stream_id)
     }
 
     fn remove_stream_cause(&self, stream_id: u32) {
-        lock_unpoisoned(&self.close_causes).remove(&stream_id);
+        lock_unpoisoned(&self.close_causes).remove(stream_id);
     }
 }
 
@@ -393,6 +456,7 @@ impl StreamSlotGuard {
     fn set_stream_opened(&self, stream_id: u32) {
         self.stream_id.store(stream_id, Ordering::Release);
         self.counts_for_yamux_retire.store(true, Ordering::Release);
+        self.track.mark_stream_live(stream_id);
     }
 }
 
@@ -973,12 +1037,31 @@ impl Drop for SlotPinGuard {
     }
 }
 
+struct MuxCarrierPool {
+    entries: Mutex<HashMap<Vec<u8>, Arc<LocatorEntry>>>,
+}
+
+impl Drop for MuxCarrierPool {
+    fn drop(&mut self) {
+        let entries = core::mem::take(&mut *lock_unpoisoned(&self.entries));
+        for (_, entry) in entries {
+            if let Some(guard) = entry.conn.try_lock() {
+                guard.with_ref(|opt| {
+                    if let Some(c) = opt.as_ref() {
+                        c.open_queue.close();
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Executor-neutral Seam 1 [`StreamCarrier`] multiplexing logical streams per locator over `yamux`.
 pub struct MuxStreamCarrier<C: StreamCarrier> {
     inner: C,
     config: MuxConfig,
     runtime: Runtime,
-    pool: Arc<Mutex<HashMap<Vec<u8>, Arc<LocatorEntry>>>>,
+    pool: Arc<MuxCarrierPool>,
 }
 
 impl<C: StreamCarrier + Clone> Clone for MuxStreamCarrier<C> {
@@ -1000,7 +1083,9 @@ impl<C: StreamCarrier> MuxStreamCarrier<C> {
             inner,
             config: config.clamped(),
             runtime,
-            pool: Arc::new(Mutex::new(HashMap::new())),
+            pool: Arc::new(MuxCarrierPool {
+                entries: Mutex::new(HashMap::new()),
+            }),
         }
     }
 
@@ -1017,7 +1102,7 @@ impl<C: StreamCarrier> MuxStreamCarrier<C> {
     }
 
     fn pin_or_create_slot(&self, locator: &[u8]) -> Result<SlotPinGuard, CoreError> {
-        let mut pool = lock_unpoisoned(&self.pool);
+        let mut pool = lock_unpoisoned(&self.pool.entries);
         if let Some(existing) = pool.get(locator) {
             existing.pins.fetch_add(1, Ordering::AcqRel);
             return Ok(SlotPinGuard {
@@ -1171,7 +1256,7 @@ struct MuxListenerShared<L: StreamListener> {
 impl<L: StreamListener> Drop for MuxListenerShared<L> {
     fn drop(&mut self) {
         self.shutdown.trigger();
-        self.ready.close();
+        self.ready.close_discard();
     }
 }
 
@@ -1226,6 +1311,7 @@ impl<L: StreamListener> MuxStreamListener<L> {
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -1237,7 +1323,7 @@ impl<L: StreamListener> MuxStreamListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -1272,28 +1358,39 @@ impl<L: StreamListener> MuxStreamListener<L> {
                     continue;
                 };
 
-                let ready_conn = Arc::clone(&ready);
+                let mut ready_conn = Some(Arc::clone(&ready));
                 let shutdown_conn = Arc::clone(&shutdown);
                 let clock_conn = Arc::clone(&runtime.clock);
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let _permit = permit;
+                    let mut conn_shutdown_waiter = shutdown_conn.subscribe();
                     let caps = raw.caps().with_overhead(MUX_OVERHEAD);
                     let source_tag = raw.source_tag();
                     let (mut rd, wr) = raw.into_halves();
 
-                    // Validate and consume the 1-byte `0x01` (`MUX_ST_FRAME`) preamble.
+                    // Validate and consume the 1-byte `0x01` (`MUX_ST_FRAME`) preamble,
+                    // cancelling promptly on listener shutdown.
                     let preamble_ok =
                         with_clock_timeout(clock_conn.as_ref(), config.preamble_timeout, async {
                             let mut op = [0u8; 1];
-                            rd.read_exact(&mut op).await?;
+                            {
+                                let mut fut = core::pin::pin!(rd.read_exact(&mut op));
+                                poll_fn(|cx| {
+                                    if conn_shutdown_waiter.poll_triggered(cx).is_ready() {
+                                        return Poll::Ready(Err(CoreError::Closed));
+                                    }
+                                    fut.as_mut().poll(cx)
+                                })
+                                .await?;
+                            }
                             if op[0] != MUX_ST_FRAME {
                                 return Err(CoreError::Malformed);
                             }
                             Ok::<(), CoreError>(())
                         })
                         .await;
-                    if !matches!(preamble_ok, Ok(Ok(()))) {
+                    if !matches!(preamble_ok, Ok(Ok(()))) || shutdown_conn.is_triggered() {
                         tracing::debug!(
                             "mux listener rejected connection with invalid MUX_ST_FRAME preamble"
                         );
@@ -1316,10 +1413,13 @@ impl<L: StreamListener> MuxStreamListener<L> {
                     let exit = poll_fn(|cx| {
                         loop {
                             let _ = wake_sub.poll_changed(cx);
-                            if shutdown_conn.poll_triggered(cx).is_ready()
-                                && live_handles.load(Ordering::Acquire) == 0
-                            {
-                                return Poll::Ready(InboundExit::GracefulClose);
+                            if conn_shutdown_waiter.poll_triggered(cx).is_ready() {
+                                // Drop our reference to `ready` immediately so unread streams
+                                // cannot keep a self-referential cycle alive across shutdown/drop.
+                                ready_conn = None;
+                                if live_handles.load(Ordering::Acquire) == 0 {
+                                    return Poll::Ready(InboundExit::GracefulClose);
+                                }
                             }
 
                             let flush_req_before = track.flush_barrier_req.load(Ordering::Acquire);
@@ -1328,9 +1428,14 @@ impl<L: StreamListener> MuxStreamListener<L> {
                             match conn.poll_next_inbound(cx) {
                                 Poll::Ready(Some(Ok(stream))) => {
                                     if shutdown_conn.is_triggered() {
+                                        ready_conn = None;
                                         drop(stream);
                                         continue;
                                     }
+                                    let Some(ref ready_q) = ready_conn else {
+                                        drop(stream);
+                                        continue;
+                                    };
                                     let Some(slot) = try_acquire_stream_slot(
                                         &live_handles,
                                         config.max_streams_per_connection,
@@ -1347,7 +1452,7 @@ impl<L: StreamListener> MuxStreamListener<L> {
                                         Arc::clone(&track),
                                         slot,
                                     );
-                                    match ready_conn.try_push(mux_stream) {
+                                    match ready_q.try_push(mux_stream) {
                                         Ok(()) => {
                                             idle_timer = None;
                                         }
@@ -1439,5 +1544,375 @@ impl<L: StreamListener> fmt::Debug for MuxStreamListener<L> {
         f.debug_struct("MuxStreamListener")
             .field("config", &self.shared.config)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use core::task::Waker;
+    use confluence_core::testing::TestRuntime;
+    use confluence_std_util::queue::{ByteRingPipe, PipeRead, PipeStream, PipeWrite};
+
+    struct TrackedDropWrite {
+        inner: PipeWrite,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedDropWrite {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl StreamWrite for TrackedDropWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct TrackedDropStream {
+        caps: ChannelCaps,
+        source_tag: [u8; 16],
+        read: PipeRead,
+        write: TrackedDropWrite,
+    }
+
+    impl IntoStreamHalves for TrackedDropStream {
+        type Read = PipeRead;
+        type Write = TrackedDropWrite;
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            self.source_tag
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            (self.read, self.write)
+        }
+    }
+
+    struct PipeQueue<S> {
+        items: VecDeque<S>,
+        waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct TestStreamCarrier {
+        queue: Arc<Mutex<PipeQueue<TrackedDropStream>>>,
+        server_drops: Arc<AtomicUsize>,
+        client_drops: Arc<AtomicUsize>,
+    }
+
+    struct TestStreamListener {
+        queue: Arc<Mutex<PipeQueue<TrackedDropStream>>>,
+    }
+
+    fn test_channel() -> (
+        TestStreamCarrier,
+        TestStreamListener,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let queue = Arc::new(Mutex::new(PipeQueue {
+            items: VecDeque::new(),
+            waker: None,
+        }));
+        let server_drops = Arc::new(AtomicUsize::new(0));
+        let client_drops = Arc::new(AtomicUsize::new(0));
+        (
+            TestStreamCarrier {
+                queue: Arc::clone(&queue),
+                server_drops: Arc::clone(&server_drops),
+                client_drops: Arc::clone(&client_drops),
+            },
+            TestStreamListener { queue },
+            server_drops,
+            client_drops,
+        )
+    }
+
+    impl StreamCarrier for TestStreamCarrier {
+        type Stream = TrackedDropStream;
+
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+        }
+
+        async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            let (c, s): (PipeStream, PipeStream) = ByteRingPipe::with_config(
+                16 * 1024,
+                self.caps(),
+                self.caps(),
+                [1; 16],
+                [2; 16],
+            );
+            let (c_rd, c_wr) = c.into_halves();
+            let (s_rd, s_wr) = s.into_halves();
+            let server_stream = TrackedDropStream {
+                caps: self.caps(),
+                source_tag: [2; 16],
+                read: s_rd,
+                write: TrackedDropWrite {
+                    inner: s_wr,
+                    dropped: Arc::clone(&self.server_drops),
+                },
+            };
+            let w = {
+                let mut q = self.queue.lock().unwrap();
+                q.items.push_back(server_stream);
+                q.waker.take()
+            };
+            if let Some(w) = w {
+                w.wake();
+            }
+            Ok(TrackedDropStream {
+                caps: self.caps(),
+                source_tag: [1; 16],
+                read: c_rd,
+                write: TrackedDropWrite {
+                    inner: c_wr,
+                    dropped: Arc::clone(&self.client_drops),
+                },
+            })
+        }
+    }
+
+    impl StreamListener for TestStreamListener {
+        type Stream = TrackedDropStream;
+
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            poll_fn(|cx| {
+                let mut q = self.queue.lock().unwrap();
+                if let Some(s) = q.items.pop_front() {
+                    return Poll::Ready(Ok(s));
+                }
+                q.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+    }
+
+    /// Regression test for `ST-04`: opening and closing 500+ underlying connections on
+    /// `MuxStreamListener` must not leak per-connection wakers into `shutdown` `NotifyFlag`.
+    #[test]
+    fn st04_mux_listener_does_not_leak_shutdown_waiters_across_500_connections() {
+        let tr = TestRuntime::new();
+        let (raw_c, raw_l, server_drops, _client_drops) = test_channel();
+        let listener = MuxStreamListener::new(raw_l, MuxConfig::default(), tr.runtime.clone());
+        listener.ensure_started();
+        tr.drive_until_idle();
+
+        let baseline = listener.shared.shutdown.slab_allocated();
+        assert!(baseline <= 1, "baseline shutdown waiters should be <= 1, got {baseline}");
+
+        for i in 0..520usize {
+            let raw_c_i = raw_c.clone();
+            let rt_i = tr.runtime.clone();
+            let l_i = listener.clone();
+            tr.spawner
+                .try_block_on(async move {
+                    let carrier = MuxStreamCarrier::new(raw_c_i, MuxConfig::default(), rt_i);
+                    let c_stream = carrier.dial_stream(b"peer").await.unwrap();
+                    let s_stream = l_i.accept().await.unwrap();
+                    let (mut c_rd, mut c_wr) = c_stream.into_halves();
+                    let (mut s_rd, mut s_wr) = s_stream.into_halves();
+                    c_wr.write_all(b"hi").await.unwrap();
+                    c_wr.shutdown().await.unwrap();
+                    let mut buf = [0u8; 4];
+                    let n = s_rd.read(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], b"hi");
+                    assert_eq!(s_rd.read(&mut buf).await.unwrap(), 0);
+                    s_wr.shutdown().await.unwrap();
+                    assert_eq!(c_rd.read(&mut buf).await.unwrap(), 0);
+                    drop(c_rd);
+                    drop(c_wr);
+                    drop(s_rd);
+                    drop(s_wr);
+                    drop(carrier);
+                })
+                .unwrap();
+            tr.drive_until_idle();
+            if i == 519 {
+                assert!(
+                    server_drops.load(Ordering::Acquire) >= 500,
+                    "closed inbound connections should terminate cleanly"
+                );
+            }
+        }
+
+        tr.advance_and_drive(Duration::from_secs(3));
+        let final_alloc = listener.shared.shutdown.slab_allocated();
+        let final_active = listener.shared.shutdown.slab_active();
+        assert!(
+            final_alloc <= baseline + 1,
+            "shutdown waiter slab leaked across 520 connections: allocated={final_alloc}, baseline={baseline}"
+        );
+        assert!(
+            final_active <= baseline + 1,
+            "shutdown waiter slab active leaked: active={final_active}, baseline={baseline}"
+        );
+    }
+
+    /// Regression test for `ST-13` (part a): dropping `MuxStreamListener` with unread queued
+    /// `MuxStream`s in `ready` must break the self-referential cycle and drop the inbound
+    /// connection promptly; dropping `MuxStreamCarrier` must close its pooled outbound connection.
+    #[test]
+    fn st13_mux_listener_and_carrier_drop_break_cycle_and_close_connections() {
+        let tr = TestRuntime::new();
+        let (raw_c, raw_l, server_drops, client_drops) = test_channel();
+        let cfg = MuxConfig {
+            close_drain_timeout: Duration::from_millis(50),
+            ..MuxConfig::default()
+        };
+        let carrier = MuxStreamCarrier::new(raw_c, cfg, tr.runtime.clone());
+        let listener = MuxStreamListener::new(raw_l, cfg, tr.runtime.clone());
+        listener.ensure_started();
+
+        // Dial a stream so the server queues a `MuxStream` inside `listener.shared.ready`,
+        // but NEVER call `listener.accept()`!
+        let c_stream = tr
+            .spawner
+            .try_block_on(carrier.dial_stream(b"cycle-peer"))
+            .unwrap()
+            .unwrap();
+        tr.drive_until_idle();
+        assert_eq!(listener.shared.ready.len(), 1);
+        assert_eq!(server_drops.load(Ordering::Acquire), 0);
+
+        // Drop `listener` while `ready` still holds the unread `MuxStream`!
+        drop(listener);
+        tr.drive_until_idle();
+        tr.advance_and_drive(Duration::from_millis(100));
+        assert_eq!(
+            server_drops.load(Ordering::Acquire),
+            1,
+            "inbound yamux task MUST exit and drop underlying stream when listener drops with unread ready streams"
+        );
+
+        // Drop user `c_stream` and `carrier` -> carrier pool Drop closes `open_queue` so client task exits too!
+        drop(c_stream);
+        drop(carrier);
+        tr.drive_until_idle();
+        tr.advance_and_drive(Duration::from_millis(100));
+        assert_eq!(
+            client_drops.load(Ordering::Acquire),
+            1,
+            "client yamux task MUST exit when MuxStreamCarrier is dropped"
+        );
+    }
+
+    /// Regression test for `ST-13` (part b): flooding 600+ dummy `WINDOW_UPDATE(FIN)` frames
+    /// (and cycling streams where local drop precedes remote FIN) must not starve `close_causes`
+    /// or break clean `Ok(0)` EOF detection on subsequent streams.
+    #[test]
+    fn st13_yamux_rx_sniffer_dummy_fin_flood_does_not_break_clean_eof() {
+        // 1. Unit test YamuxRxSniffer + MuxConnTrack directly with 700 dummy WINDOW_UPDATE(FIN) frames.
+        let track = MuxConnTrack::new(128);
+        let mut sniffer = YamuxRxSniffer::new();
+
+        // Mark an active live stream (stream_id = 1) and deliver its FIN first.
+        track.mark_stream_live(1);
+        let mut live_fin_hdr = [0u8; YAMUX_HEADER_LEN];
+        live_fin_hdr[1] = YAMUX_TAG_WINDOW_UPDATE;
+        live_fin_hdr[2..4].copy_from_slice(&YAMUX_FLAG_FIN.to_be_bytes());
+        live_fin_hdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+        sniffer.observe(&live_fin_hdr, &track);
+
+        // Flood 700 dummy WINDOW_UPDATE(FIN) frames for bogus stream IDs!
+        for dummy_id in 10_000u32..10_700u32 {
+            let mut hdr = [0u8; YAMUX_HEADER_LEN];
+            hdr[1] = YAMUX_TAG_WINDOW_UPDATE;
+            hdr[2..4].copy_from_slice(&YAMUX_FLAG_FIN.to_be_bytes());
+            hdr[4..8].copy_from_slice(&dummy_id.to_be_bytes());
+            sniffer.observe(&hdr, &track);
+        }
+
+        // Live stream 1 MUST NOT have been evicted!
+        assert_eq!(track.close_cause(1), Some(StreamCloseCause::Fin));
+
+        // A brand-new subsequent stream (stream_id = 99999) receiving SYN|FIN before being
+        // marked live MUST still record `Fin` by evicting oldest stale dummy entry!
+        let mut new_fin_hdr = [0u8; YAMUX_HEADER_LEN];
+        new_fin_hdr[1] = YAMUX_TAG_WINDOW_UPDATE;
+        new_fin_hdr[2..4].copy_from_slice(&YAMUX_FLAG_FIN.to_be_bytes());
+        new_fin_hdr[4..8].copy_from_slice(&99_999u32.to_be_bytes());
+        sniffer.observe(&new_fin_hdr, &track);
+        assert_eq!(track.close_cause(99_999), Some(StreamCloseCause::Fin));
+
+        // 2. End-to-end test: cycle 600 streams on one pooled connection where local drops before
+        //    remote FIN arrives, then verify stream #601 still receives clean `Ok(0)` EOF!
+        let tr = TestRuntime::new();
+        let (raw_c, raw_l, _, _) = test_channel();
+        let cfg = MuxConfig {
+            max_streams_per_connection: 16, // max_non_live = 64; 200 cycles >> 64!
+            ..MuxConfig::default()
+        };
+        let carrier = MuxStreamCarrier::new(raw_c, cfg, tr.runtime.clone());
+        let listener = MuxStreamListener::new(raw_l, cfg, tr.runtime.clone());
+        listener.ensure_started();
+
+        for _ in 0..200 {
+            tr.spawner
+                .try_block_on(async {
+                    let c = carrier.dial_stream(b"fin-cycle").await.unwrap();
+                    let s = listener.accept().await.unwrap();
+                    // Drop client immediately before server closes -> server's FIN/RST arrives after local drop.
+                    drop(c);
+                    let (_s_rd, mut s_wr) = s.into_halves();
+                    let _ = s_wr.shutdown().await;
+                })
+                .unwrap();
+            tr.drive_until_idle();
+        }
+
+        // Now verify stream #201 receives clean `Ok(0)` on peer `shutdown()`!
+        tr.spawner
+            .try_block_on(async {
+                let c = carrier.dial_stream(b"fin-cycle").await.unwrap();
+                let s = listener.accept().await.unwrap();
+                let (mut c_rd, mut c_wr) = c.into_halves();
+                let (mut s_rd, mut s_wr) = s.into_halves();
+                c_wr.write_all(b"clean").await.unwrap();
+                c_wr.shutdown().await.unwrap();
+                let mut buf = [0u8; 16];
+                let n = s_rd.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"clean");
+                assert_eq!(
+                    s_rd.read(&mut buf).await.unwrap(),
+                    0,
+                    "server must observe clean Ok(0) EOF after 200+ stale stream cycles"
+                );
+                s_wr.write_all(b"reply").await.unwrap();
+                s_wr.shutdown().await.unwrap();
+                let n2 = c_rd.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n2], b"reply");
+                assert_eq!(
+                    c_rd.read(&mut buf).await.unwrap(),
+                    0,
+                    "client must observe clean Ok(0) EOF after 200+ stale stream cycles"
+                );
+            })
+            .unwrap();
     }
 }

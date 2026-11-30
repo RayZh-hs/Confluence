@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use confluence_core::channel::{
     ChannelCaps, DatagramCarrier, DatagramLink, DatagramLinkExt, DatagramListener,
-    IntoStreamHalves, StreamCarrier, StreamListener, StreamWrite,
+    IntoStreamHalves, StreamCarrier, StreamListener, StreamRead, StreamWrite,
 };
 use confluence_core::constants::{DATAGRAM_MIN_MTU, STREAM_CHUNK};
 use confluence_core::testing::{TestRuntime, memory_stream_channel};
@@ -439,4 +439,834 @@ fn striped_hol_bypass_freshness_ttl_lane_replacement_and_unreliable_caps() {
         found_fresh,
         "fresh packet must arrive cleanly after TTL shedding"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression Tests: ST-02 (`DgramOverStream` + `Striped`) & ST-15
+// ---------------------------------------------------------------------------
+
+/// Regression test for `ST-02`: concurrent single-flight `open_link` on both
+/// `DgramOverStreamCarrier` and `StripedStreamDatagramCarrier` must never deadlock when the
+/// leader finishes while waiters race to subscribe.
+#[test]
+fn st02_dos_and_striped_open_link_single_flight_no_lost_wakeup() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let std_rt = confluence_std_tokio::tokio_runtime(rt.handle().clone());
+
+    rt.block_on(async move {
+        // 1. DgramOverStreamCarrier
+        for _ in 0..30 {
+            let (raw_c, raw_l, _mtu) = memory_stream_channel(16_384);
+            let carrier = DgramOverStreamCarrier::new(
+                raw_c,
+                DgramOverStreamConfig::default(),
+                std_rt.clone(),
+            );
+            let listener = DgramOverStreamListener::new(
+                raw_l,
+                DgramOverStreamConfig::default(),
+                std_rt.clone(),
+            );
+            let srv = tokio::spawn({
+                let l = listener.clone();
+                async move { l.accept_link().await.unwrap() }
+            });
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = carrier.clone();
+                handles.push(tokio::spawn(async move { c.open_link(b"dos-sf").await.unwrap() }));
+            }
+            let links = tokio::time::timeout(Duration::from_secs(3), async {
+                let _s = srv.await.unwrap();
+                let mut out = Vec::new();
+                for h in handles {
+                    out.push(h.await.unwrap());
+                }
+                out
+            })
+            .await
+            .expect("DgramOverStreamCarrier open_link waiters must never deadlock");
+            assert!(links.windows(2).all(|w| w[0].link_id() == w[1].link_id()));
+            drop(links);
+            listener.close();
+        }
+
+        // 2. StripedStreamDatagramCarrier
+        for _ in 0..30 {
+            let (raw_c, raw_l, _mtu) = memory_stream_channel(16_384);
+            let carrier = StripedStreamDatagramCarrier::new(
+                raw_c,
+                StripedConfig::default(),
+                std_rt.clone(),
+            );
+            let listener = StripedStreamDatagramListener::new(
+                raw_l,
+                StripedConfig::default(),
+                std_rt.clone(),
+            );
+            let srv = tokio::spawn({
+                let l = listener.clone();
+                async move { l.accept_link().await.unwrap() }
+            });
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = carrier.clone();
+                handles.push(tokio::spawn(async move { c.open_link(b"striped-sf").await.unwrap() }));
+            }
+            let links = tokio::time::timeout(Duration::from_secs(3), async {
+                let _s = srv.await.unwrap();
+                let mut out = Vec::new();
+                for h in handles {
+                    out.push(h.await.unwrap());
+                }
+                out
+            })
+            .await
+            .expect("StripedStreamDatagramCarrier open_link waiters must never deadlock");
+            assert!(links.windows(2).all(|w| w[0].link_id() == w[1].link_id()));
+            drop(links);
+            listener.close();
+        }
+    });
+}
+
+/// Regression test for `ST-15` (part 1): killing a stalled striped lane (or closing a
+/// `DgramOverStreamLink`) must exit the writer task immediately and drop `writer` without
+/// hanging forever on a permanently-pending `poll_shutdown`.
+#[test]
+fn st15_killed_lane_exits_without_hanging_on_pending_shutdown() {
+    struct PendingShutdownWrite {
+        inner: PipeWrite,
+        ctrl: Arc<LaneControl>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PendingShutdownWrite {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl StreamWrite for PendingShutdownWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            if self.ctrl.stall_write.load(Ordering::Acquire) {
+                *self.ctrl.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            if self.ctrl.stall_write.load(Ordering::Acquire) {
+                *self.ctrl.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            // Permanently pending shutdown (simulates stalled TLS/Mux/SoD underlay)!
+            Poll::Pending
+        }
+    }
+
+    struct PendingShutdownStream {
+        caps: ChannelCaps,
+        read: PipeRead,
+        write: PendingShutdownWrite,
+    }
+
+    impl IntoStreamHalves for PendingShutdownStream {
+        type Read = PipeRead;
+        type Write = PendingShutdownWrite;
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            [0x33; 16]
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            (self.read, self.write)
+        }
+    }
+
+    #[derive(Clone)]
+    struct PsCarrier {
+        q: Arc<Mutex<AcceptQ>>,
+        controls: Arc<Mutex<Vec<Arc<LaneControl>>>>,
+        writer_drops: Arc<AtomicUsize>,
+    }
+
+    struct PsListener {
+        q: Arc<Mutex<AcceptQ>>,
+    }
+
+    impl StreamCarrier for PsCarrier {
+        type Stream = PendingShutdownStream;
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+        }
+        async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            let (c, s) =
+                ByteRingPipe::with_config(16_384, self.caps(), self.caps(), [0x33; 16], [0x44; 16]);
+            let (c_rd, c_wr) = c.into_halves();
+            let ctrl = LaneControl::new();
+            self.controls.lock().unwrap().push(Arc::clone(&ctrl));
+            let w = {
+                let mut q = self.q.lock().unwrap();
+                q.items.push_back(s);
+                q.waker.take()
+            };
+            if let Some(w) = w {
+                w.wake();
+            }
+            Ok(PendingShutdownStream {
+                caps: self.caps(),
+                read: c_rd,
+                write: PendingShutdownWrite {
+                    inner: c_wr,
+                    ctrl,
+                    dropped: Arc::clone(&self.writer_drops),
+                },
+            })
+        }
+    }
+
+    impl StreamListener for PsListener {
+        type Stream = PipeStream;
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            poll_fn(|cx| {
+                let mut q = self.q.lock().unwrap();
+                if let Some(s) = q.items.pop_front() {
+                    return Poll::Ready(Ok(s));
+                }
+                q.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+    }
+
+    // 1. Striped lane killed by stall watchdog exits immediately despite permanently-pending poll_shutdown.
+    let tr = TestRuntime::new();
+    let q = Arc::new(Mutex::new(AcceptQ {
+        items: VecDeque::new(),
+        waker: None,
+    }));
+    let controls = Arc::new(Mutex::new(Vec::new()));
+    let writer_drops = Arc::new(AtomicUsize::new(0));
+    let carrier = StripedStreamDatagramCarrier::new(
+        PsCarrier {
+            q: Arc::clone(&q),
+            controls: Arc::clone(&controls),
+            writer_drops: Arc::clone(&writer_drops),
+        },
+        StripedConfig {
+            lanes: 2,
+            lane_stall_timeout: Duration::from_millis(200),
+            ping_interval: Duration::from_millis(100),
+            ..StripedConfig::default()
+        },
+        tr.runtime.clone(),
+    );
+    let listener = StripedStreamDatagramListener::new(
+        PsListener { q: Arc::clone(&q) },
+        StripedConfig {
+            lanes: 2,
+            ..StripedConfig::default()
+        },
+        tr.runtime.clone(),
+    );
+    let c_slot = Arc::new(Mutex::new(None));
+    let s_slot = Arc::new(Mutex::new(None));
+    let cs = Arc::clone(&c_slot);
+    let ss = Arc::clone(&s_slot);
+    let l2 = listener.clone();
+    let c2 = carrier.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *ss.lock().unwrap() = Some(l2.accept_link().await.unwrap());
+    }));
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *cs.lock().unwrap() = Some(c2.open_link(b"stall-drop").await.unwrap());
+    }));
+    tr.drive_until_idle();
+    let c_link = c_slot.lock().unwrap().take().unwrap();
+    let _s_link = s_slot.lock().unwrap().take().unwrap();
+
+    // Stall lane 0, write a packet so lane 0 enters write stall, advance past lane_stall_timeout.
+    controls.lock().unwrap()[0].set_stalled(true);
+    c_link.try_send(PacketBuf::from_payload(b"trigger-stall")).unwrap();
+    tr.drive_until_idle();
+    tr.advance_and_drive(Duration::from_millis(300));
+
+    assert!(
+        writer_drops.load(Ordering::Acquire) >= 1,
+        "killed striped lane writer MUST exit & drop immediately without hanging on poll_shutdown"
+    );
+
+    // 2. Closing a `DgramOverStreamLink` with permanently-pending `poll_shutdown` drops writer immediately!
+    let dos_drops = Arc::new(AtomicUsize::new(0));
+    let q_dos = Arc::new(Mutex::new(AcceptQ {
+        items: VecDeque::new(),
+        waker: None,
+    }));
+    let dos_carrier = DgramOverStreamCarrier::new(
+        PsCarrier {
+            q: Arc::clone(&q_dos),
+            controls: Arc::new(Mutex::new(Vec::new())),
+            writer_drops: Arc::clone(&dos_drops),
+        },
+        DgramOverStreamConfig::default(),
+        tr.runtime.clone(),
+    );
+    let dos_listener = DgramOverStreamListener::new(
+        PsListener { q: q_dos },
+        DgramOverStreamConfig::default(),
+        tr.runtime.clone(),
+    );
+    let dl_c = tr
+        .spawner
+        .try_block_on(dos_carrier.open_link(b"dos-close"))
+        .unwrap()
+        .unwrap();
+    let _dl_s = tr
+        .spawner
+        .try_block_on(dos_listener.accept_link())
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+    dl_c.close();
+    tr.drive_until_idle();
+    assert_eq!(
+        dos_drops.load(Ordering::Acquire),
+        1,
+        "DgramOverStream writer MUST drop immediately on close without hanging on poll_shutdown"
+    );
+}
+
+/// Regression test for `ST-15` (part 4a): in reliable mode (`dropping_enabled == false`),
+/// `StripedStreamDatagram` must NOT drop datagrams even when frequent pings/pongs run concurrently
+/// across lanes.
+#[test]
+fn st15_reliable_striped_mode_does_not_drop_datagrams_under_pings() {
+    let tr = TestRuntime::new();
+    let (raw_c, raw_l, _mtu) = memory_stream_channel(32_768);
+    let cfg = StripedConfig {
+        lanes: 4,
+        dropping_enabled: false,
+        ping_interval: Duration::from_millis(10),
+        ..StripedConfig::default()
+    };
+    assert!(cfg.caps().reliable_underlay());
+
+    let carrier = StripedStreamDatagramCarrier::new(raw_c, cfg, tr.runtime.clone());
+    let listener = StripedStreamDatagramListener::new(raw_l, cfg, tr.runtime.clone());
+
+    let c_slot = Arc::new(Mutex::new(None));
+    let s_slot = Arc::new(Mutex::new(None));
+    let cs = Arc::clone(&c_slot);
+    let ss = Arc::clone(&s_slot);
+    let l2 = listener.clone();
+    let c2 = carrier.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *ss.lock().unwrap() = Some(l2.accept_link().await.unwrap());
+    }));
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *cs.lock().unwrap() = Some(c2.open_link(b"reliable-peer").await.unwrap());
+    }));
+    tr.drive_until_idle();
+
+    let c_link = c_slot.lock().unwrap().take().unwrap();
+    let s_link = s_slot.lock().unwrap().take().unwrap();
+
+    let total = 80usize;
+    let received = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let received2 = Arc::clone(&received);
+    let s_rx = s_link.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        for _ in 0..total {
+            let pkt = s_rx.recv().await.unwrap();
+            let id = u32::from_be_bytes(pkt.payload().try_into().unwrap());
+            received2.lock().unwrap().push(id);
+        }
+    }));
+
+    for i in 0..total {
+        // Interleave ping timer ticks between sends to ensure pings/pongs are actively queued.
+        if i % 5 == 0 {
+            tr.advance_and_drive(Duration::from_millis(15));
+        }
+        loop {
+            match c_link.try_send(PacketBuf::from_payload(&(i as u32).to_be_bytes())) {
+                Ok(()) => break,
+                Err(_) => {
+                    tr.drive_until_idle();
+                }
+            }
+        }
+    }
+    tr.advance_and_drive(Duration::from_millis(100));
+
+    let mut ids = received.lock().unwrap().clone();
+    ids.sort_unstable();
+    assert_eq!(
+        ids.len(),
+        total,
+        "reliable_underlay striped mode MUST deliver 100% of datagrams with zero drops"
+    );
+    assert_eq!(ids, (0..total as u32).collect::<Vec<_>>());
+    assert_eq!(c_link.stats().ttl_drops_total, 0);
+}
+
+/// Regression test for `ST-15` (part 4b): in `run_dos_writer`, if packet 1 was written without
+/// flushing (because packet 2 was queued) and packet 2 is then skipped by TTL expiration, packet 1
+/// MUST be flushed immediately instead of remaining stranded unflushed.
+#[test]
+fn st15_dos_writer_flushes_packet_1_even_when_packet_2_expires_by_ttl() {
+    struct FlushRequiredWrite {
+        inner: PipeWrite,
+        buf: Vec<u8>,
+        pause_after_first_frame: Arc<AtomicBool>,
+        paused_once: bool,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl StreamWrite for FlushRequiredWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            if self.pause_after_first_frame.load(Ordering::Acquire) && self.buf.len() >= 3 {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                self.paused_once = true;
+                return Poll::Pending;
+            }
+            self.buf.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            let this = self.get_mut();
+            while !this.buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(n)) => {
+                        this.buf.drain(..n);
+                    }
+                }
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), CoreError>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct FlushRequiredStream {
+        caps: ChannelCaps,
+        read: PipeRead,
+        write: FlushRequiredWrite,
+    }
+
+    impl IntoStreamHalves for FlushRequiredStream {
+        type Read = PipeRead;
+        type Write = FlushRequiredWrite;
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            [1; 16]
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            (self.read, self.write)
+        }
+    }
+
+    #[derive(Clone)]
+    struct FlushCarrier {
+        q: Arc<Mutex<AcceptQ>>,
+        pause_flag: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    struct FlushListener {
+        q: Arc<Mutex<AcceptQ>>,
+    }
+
+    impl StreamCarrier for FlushCarrier {
+        type Stream = FlushRequiredStream;
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+        }
+        async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            let (c, s) =
+                ByteRingPipe::with_config(16_384, self.caps(), self.caps(), [1; 16], [2; 16]);
+            let (c_rd, c_wr) = c.into_halves();
+            let w = {
+                let mut q = self.q.lock().unwrap();
+                q.items.push_back(s);
+                q.waker.take()
+            };
+            if let Some(w) = w {
+                w.wake();
+            }
+            Ok(FlushRequiredStream {
+                caps: self.caps(),
+                read: c_rd,
+                write: FlushRequiredWrite {
+                    inner: c_wr,
+                    buf: Vec::new(),
+                    pause_after_first_frame: Arc::clone(&self.pause_flag),
+                    paused_once: false,
+                    waker: Arc::clone(&self.waker),
+                },
+            })
+        }
+    }
+
+    impl StreamListener for FlushListener {
+        type Stream = PipeStream;
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            poll_fn(|cx| {
+                let mut q = self.q.lock().unwrap();
+                if let Some(s) = q.items.pop_front() {
+                    return Poll::Ready(Ok(s));
+                }
+                q.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let q = Arc::new(Mutex::new(AcceptQ {
+        items: VecDeque::new(),
+        waker: None,
+    }));
+    let pause_flag = Arc::new(AtomicBool::new(true));
+    let waker = Arc::new(Mutex::new(None));
+    let cfg = DgramOverStreamConfig {
+        max_queue_ttl: Some(Duration::from_millis(100)),
+        ..DgramOverStreamConfig::default()
+    };
+    let carrier = DgramOverStreamCarrier::new(
+        FlushCarrier {
+            q: Arc::clone(&q),
+            pause_flag: Arc::clone(&pause_flag),
+            waker: Arc::clone(&waker),
+        },
+        cfg,
+        tr.runtime.clone(),
+    );
+    let listener = DgramOverStreamListener::new(FlushListener { q }, cfg, tr.runtime.clone());
+
+    let c_link = tr
+        .spawner
+        .try_block_on(carrier.open_link(b"flush-ttl"))
+        .unwrap()
+        .unwrap();
+    let s_link = tr
+        .spawner
+        .try_block_on(listener.accept_link())
+        .unwrap()
+        .unwrap();
+
+    // Enqueue packet 1 AND packet 2 at t = 0.
+    // Packet 1's header writes into `FlushRequiredWrite::buf`, then pauses on packet 1's payload
+    // while packet 2 sits in `send_queue`.
+    c_link.try_send(PacketBuf::from_payload(b"pkt-1-must-flush")).unwrap();
+    c_link.try_send(PacketBuf::from_payload(b"pkt-2-expires")).unwrap();
+    tr.drive_until_idle();
+
+    // Advance virtual clock by 150 ms so packet 2 exceeds the 100 ms TTL!
+    tr.clock.advance(Duration::from_millis(150));
+
+    // Unpause writer: packet 1 finishes writing (send_queue STILL has packet 2 so line 370 does
+    // NOT flush yet!), then packet 2 pops and is skipped by TTL -> queue becomes empty ->
+    // `run_dos_writer` MUST flush packet 1 before blocking on `pop()`!
+    pause_flag.store(false, Ordering::Release);
+    if let Some(w) = waker.lock().unwrap().take() {
+        w.wake();
+    }
+    tr.drive_until_idle();
+
+    let got = tr
+        .spawner
+        .try_block_on(s_link.recv())
+        .expect("packet 1 MUST be flushed and delivered even after packet 2 expired by TTL")
+        .unwrap();
+    assert_eq!(got.payload(), b"pkt-1-must-flush");
+}
+
+/// Regression test for `ST-15` (part 3): `StripedStreamDatagramListener` must bound concurrent
+/// unauthenticated `STRIPE_BIND` tasks with a `PermitPool` and cancel in-flight bind reads
+/// promptly when the listener shuts down.
+#[test]
+fn st15_striped_listener_bounds_pending_binds_and_cancels_on_shutdown() {
+    struct TrackedRead {
+        inner: PipeRead,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for TrackedRead {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl StreamRead for TrackedRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<Result<usize, CoreError>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    struct TrackedStream {
+        caps: ChannelCaps,
+        read: TrackedRead,
+        write: PipeWrite,
+    }
+    impl IntoStreamHalves for TrackedStream {
+        type Read = TrackedRead;
+        type Write = PipeWrite;
+        fn caps(&self) -> ChannelCaps {
+            self.caps.clone()
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            [0x99; 16]
+        }
+        fn into_halves(self) -> (Self::Read, Self::Write) {
+            (self.read, self.write)
+        }
+    }
+    struct FloodQ {
+        items: VecDeque<TrackedStream>,
+        waker: Option<Waker>,
+    }
+    struct FloodListener {
+        q: Arc<Mutex<FloodQ>>,
+    }
+    impl StreamListener for FloodListener {
+        type Stream = TrackedStream;
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            poll_fn(|cx| {
+                let mut q = self.q.lock().unwrap();
+                if let Some(s) = q.items.pop_front() {
+                    return Poll::Ready(Ok(s));
+                }
+                q.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let q = Arc::new(Mutex::new(FloodQ {
+        items: VecDeque::new(),
+        waker: None,
+    }));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    // `max_pools = 2, lanes = 2` -> `max_pending_binds = 4`; long 60 s bind_timeout.
+    let cfg = StripedConfig {
+        lanes: 2,
+        max_pools: 2,
+        bind_timeout: Duration::from_secs(60),
+        ..StripedConfig::default()
+    };
+    let listener = StripedStreamDatagramListener::new(
+        FloodListener { q: Arc::clone(&q) },
+        cfg,
+        tr.runtime.clone(),
+    );
+
+    // Start listener accept loop.
+    let l2 = listener.clone();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = l2.accept_link().await;
+    }));
+    tr.drive_until_idle();
+
+    // Flood 20 unauthenticated streams that NEVER send `STRIPE_BIND`, keeping client halves alive.
+    let mut held_clients = Vec::new();
+    for _ in 0..20 {
+        let caps = ChannelCaps::fixed(16_384, true);
+        let (c, s) = ByteRingPipe::with_config(4096, caps.clone(), caps.clone(), [1; 16], [2; 16]);
+        let (s_rd, s_wr) = s.into_halves();
+        held_clients.push(c);
+        let ts = TrackedStream {
+            caps,
+            read: TrackedRead {
+                inner: s_rd,
+                dropped: Arc::clone(&dropped),
+            },
+            write: s_wr,
+        };
+        let w = {
+            let mut lock = q.lock().unwrap();
+            lock.items.push_back(ts);
+            lock.waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+    tr.drive_until_idle();
+
+    // Exactly 4 tasks should be active in `STRIPE_BIND`, and the 16 excess streams MUST already
+    // be dropped without spawning unbounded tasks!
+    assert_eq!(
+        dropped.load(Ordering::Acquire),
+        16,
+        "StripedStreamDatagramListener MUST cap concurrent STRIPE_BIND tasks via PermitPool"
+    );
+
+    // Closing the listener MUST immediately cancel all 4 remaining in-flight `STRIPE_BIND` tasks
+    // (without waiting 60 s for `bind_timeout`!) because they watch `&shutdown_t`!
+    listener.close();
+    tr.drive_until_idle();
+    assert_eq!(
+        dropped.load(Ordering::Acquire),
+        20,
+        "all in-flight STRIPE_BIND tasks must cancel immediately on listener shutdown"
+    );
+    drop(held_clients);
+}
+
+/// Regression test for `ST-15` (part 2): `spawn_client_lane_supervisor` must enforce per-lane
+/// exponential redial backoff (`next_redial_at`) instead of hammering dead endpoints on every tick,
+/// and cancel in-flight redials promptly on pool close.
+#[test]
+fn st15_supervisor_enforces_redial_backoff_and_cancels_on_close() {
+    #[derive(Clone)]
+    struct FailAfterFirstCarrier {
+        q: Arc<Mutex<AcceptQ>>,
+        dial_attempts: Arc<AtomicUsize>,
+    }
+
+    impl StreamCarrier for FailAfterFirstCarrier {
+        type Stream = PipeStream;
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+        }
+        async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+            let attempt = self.dial_attempts.fetch_add(1, Ordering::AcqRel);
+            if attempt == 0 {
+                let (c, s) =
+                    ByteRingPipe::with_config(16_384, self.caps(), self.caps(), [1; 16], [2; 16]);
+                let w = {
+                    let mut lock = self.q.lock().unwrap();
+                    lock.items.push_back(s);
+                    lock.waker.take()
+                };
+                if let Some(w) = w {
+                    w.wake();
+                }
+                Ok(c)
+            } else {
+                Err(CoreError::TargetRefused)
+            }
+        }
+    }
+
+    struct FailAfterFirstListener {
+        q: Arc<Mutex<AcceptQ>>,
+    }
+
+    impl StreamListener for FailAfterFirstListener {
+        type Stream = PipeStream;
+        async fn accept(&self) -> Result<Self::Stream, CoreError> {
+            poll_fn(|cx| {
+                let mut lock = self.q.lock().unwrap();
+                if let Some(s) = lock.items.pop_front() {
+                    return Poll::Ready(Ok(s));
+                }
+                lock.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let q = Arc::new(Mutex::new(AcceptQ {
+        items: VecDeque::new(),
+        waker: None,
+    }));
+    let dial_attempts = Arc::new(AtomicUsize::new(0));
+    let cfg = StripedConfig {
+        lanes: 2,
+        ping_interval: Duration::from_millis(20),
+        lane_stall_timeout: Duration::from_millis(80),
+        ..StripedConfig::default()
+    };
+
+    let carrier = StripedStreamDatagramCarrier::new(
+        FailAfterFirstCarrier {
+            q: Arc::clone(&q),
+            dial_attempts: Arc::clone(&dial_attempts),
+        },
+        cfg,
+        tr.runtime.clone(),
+    );
+    let listener = StripedStreamDatagramListener::new(
+        FailAfterFirstListener { q },
+        cfg,
+        tr.runtime.clone(),
+    );
+
+    let c_link = tr
+        .spawner
+        .try_block_on(carrier.open_link(b"backoff-peer"))
+        .unwrap()
+        .unwrap();
+    let _s_link = tr
+        .spawner
+        .try_block_on(listener.accept_link())
+        .unwrap()
+        .unwrap();
+
+    // Send 2 packets so lane 1 tries to ramp up (and fails with TargetRefused).
+    c_link.try_send(PacketBuf::from_payload(b"m1")).unwrap();
+    c_link.try_send(PacketBuf::from_payload(b"m2")).unwrap();
+    tr.drive_until_idle();
+
+    // Advance 50 ticks of 20 ms (= 1000 ms). Without backoff, supervisor would hammer 50+ dials!
+    // With exponential backoff (50ms -> 100ms -> 200ms -> 400ms -> 800ms), total dials in 1 s
+    // MUST stay strictly bounded (<= 8 total attempts including lane 0).
+    for _ in 0..50 {
+        tr.advance_and_drive(Duration::from_millis(20));
+    }
+    let total_dials = dial_attempts.load(Ordering::Acquire);
+    assert!(
+        total_dials <= 8,
+        "supervisor must enforce exponential redial backoff instead of hammering every tick (got {total_dials} dials in 1 s)"
+    );
+    c_link.close();
+    tr.drive_until_idle();
 }

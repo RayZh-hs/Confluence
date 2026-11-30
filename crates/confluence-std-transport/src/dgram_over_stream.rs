@@ -43,7 +43,8 @@ use confluence_std_util::time::with_clock_timeout;
 use rand_core::{OsRng, RngCore};
 
 use crate::sync::{
-    BoundedQueue, NotifyFlag, QueuePushError, WakeSignal, lock_unpoisoned, sleep_or_shutdown,
+    BoundedQueue, NotifyFlag, PermitPool, QueuePushError, WakeSignal, lock_unpoisoned,
+    sleep_or_shutdown,
 };
 
 /// Extension name used when multiplexing `DgramOverStream` over a `0xFF` extension demuxer.
@@ -75,6 +76,8 @@ const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_BIND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_POOLS: usize = 1024;
 const DEFAULT_ACCEPT_QUEUE_CAP: usize = 256;
+const DEFAULT_MAX_PENDING_BINDS: usize = 256;
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const DOS_FLUSH_BATCH: usize = 16;
 const DEFAULT_EWMA_RTT_NS: u64 = 50_000_000; // 50 ms initial tie-breaker
 const REDIAL_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
@@ -107,10 +110,11 @@ async fn write_all_cancellable<W: StreamWrite>(
     data: &[u8],
     cancel: &NotifyFlag,
 ) -> Result<(), CoreError> {
+    let mut cancel_waiter = cancel.subscribe();
     let mut offset = 0usize;
     while offset < data.len() {
         let n = poll_fn(|cx| {
-            if cancel.poll_triggered(cx).is_ready() {
+            if cancel_waiter.poll_triggered(cx).is_ready() {
                 return Poll::Ready(Err(CoreError::Closed));
             }
             Pin::new(&mut *w).poll_write(cx, &data[offset..])
@@ -128,11 +132,26 @@ async fn flush_cancellable<W: StreamWrite>(
     w: &mut W,
     cancel: &NotifyFlag,
 ) -> Result<(), CoreError> {
+    let mut cancel_waiter = cancel.subscribe();
     poll_fn(|cx| {
-        if cancel.poll_triggered(cx).is_ready() {
+        if cancel_waiter.poll_triggered(cx).is_ready() {
             return Poll::Ready(Err(CoreError::Closed));
         }
         Pin::new(&mut *w).poll_flush(cx)
+    })
+    .await
+}
+
+async fn shutdown_cancellable<W: StreamWrite>(
+    w: &mut W,
+    cancel: &NotifyFlag,
+) -> Result<(), CoreError> {
+    let mut cancel_waiter = cancel.subscribe();
+    poll_fn(|cx| {
+        if cancel_waiter.poll_triggered(cx).is_ready() {
+            return Poll::Ready(Err(CoreError::Closed));
+        }
+        Pin::new(&mut *w).poll_shutdown(cx)
     })
     .await
 }
@@ -143,10 +162,11 @@ async fn read_exact_cancellable<R: StreamRead>(
     cancel: &NotifyFlag,
     eof_at_zero_is_clean: bool,
 ) -> Result<bool, CoreError> {
+    let mut cancel_waiter = cancel.subscribe();
     let mut offset = 0usize;
     while offset < buf.len() {
         let n = poll_fn(|cx| {
-            if cancel.poll_triggered(cx).is_ready() {
+            if cancel_waiter.poll_triggered(cx).is_ready() {
                 return Poll::Ready(Err(CoreError::Closed));
             }
             Pin::new(&mut *r).poll_read(cx, &mut buf[offset..])
@@ -168,14 +188,14 @@ async fn read_exact_cancellable<R: StreamRead>(
 // ---------------------------------------------------------------------------
 
 enum OutboundSlot<H> {
-    Connecting(Arc<WakeSignal>),
+    Connecting(Arc<NotifyFlag>),
     Established(Weak<H>),
 }
 
 struct ConnectingGuard<H> {
     cache: Arc<Mutex<HashMap<Vec<u8>, OutboundSlot<H>>>>,
     key: Vec<u8>,
-    signal: Arc<WakeSignal>,
+    signal: Arc<NotifyFlag>,
     committed: bool,
 }
 
@@ -189,7 +209,7 @@ impl<H> Drop for ConnectingGuard<H> {
                 }
             }
             drop(cache);
-            self.signal.notify();
+            self.signal.trigger();
         }
     }
 }
@@ -340,7 +360,19 @@ async fn run_dos_writer<W: StreamWrite>(inner: Arc<DosLinkInner>, mut writer: W)
     let mut header = [0u8; SINGLE_HEADER_LEN];
     let mut frames_since_flush = 0usize;
 
-    while let Ok(item) = inner.send_queue.pop().await {
+    loop {
+        // Always flush buffered frames whenever the queue has drained (including after a TTL
+        // skip) so earlier frames are never stranded unflushed while blocked on `pop()`.
+        if frames_since_flush > 0 && inner.send_queue.is_empty() {
+            if let Err(err) = flush_cancellable(&mut writer, &inner.cancel).await {
+                inner.close_with(err);
+                return;
+            }
+            frames_since_flush = 0;
+        }
+        let Ok(item) = inner.send_queue.pop().await else {
+            break;
+        };
         if let Some(ttl) = inner.max_queue_ttl {
             if inner
                 .clock
@@ -375,7 +407,19 @@ async fn run_dos_writer<W: StreamWrite>(inner: Arc<DosLinkInner>, mut writer: W)
             frames_since_flush = 0;
         }
     }
-    let _ = writer.shutdown().await;
+    // Skip `writer.shutdown().await` on cancelled/aborted links so stalled streams drop promptly;
+    // bound graceful shutdowns with a clock timeout.
+    if !inner.cancel.is_triggered() {
+        if frames_since_flush > 0 {
+            let _ = flush_cancellable(&mut writer, &inner.cancel).await;
+        }
+        let _ = with_clock_timeout(
+            inner.clock.as_ref(),
+            DEFAULT_SHUTDOWN_TIMEOUT,
+            shutdown_cancellable(&mut writer, &inner.cancel),
+        )
+        .await;
+    }
 }
 
 async fn run_dos_reader<R: StreamRead>(inner: Arc<DosLinkInner>, mut reader: R) {
@@ -552,11 +596,11 @@ impl<C: StreamCarrier> DatagramCarrier for DgramOverStreamCarrier<C> {
                 }
             };
             if let Some(sig) = wait_sig {
-                sig.subscribe().wait_changed().await;
+                sig.wait().await;
                 continue;
             }
 
-            let signal = Arc::new(WakeSignal::new());
+            let signal = Arc::new(NotifyFlag::new());
             let mut guard = {
                 let mut cache = lock_unpoisoned(&self.cache);
                 if cache.contains_key(&key) {
@@ -590,7 +634,7 @@ impl<C: StreamCarrier> DatagramCarrier for DgramOverStreamCarrier<C> {
                 cache.insert(key, OutboundSlot::Established(Arc::downgrade(&link.handle)));
             }
             guard.committed = true;
-            signal.notify();
+            signal.trigger();
             return Ok(link);
         }
     }
@@ -668,6 +712,7 @@ impl<L: StreamListener> DgramOverStreamListener<L> {
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -679,7 +724,7 @@ impl<L: StreamListener> DgramOverStreamListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -925,6 +970,11 @@ impl RelativeDelayTracker {
 // Per-Lane State & Scheduler
 // ---------------------------------------------------------------------------
 
+enum LaneCtrl {
+    Ping(u64),
+    Pong(u64),
+}
+
 enum LaneCmd {
     Data(QueuedPacket),
     Ping(u64),
@@ -935,7 +985,8 @@ struct LaneInstance {
     lane_id: u8,
     generation: u32,
     cancel: Arc<NotifyFlag>,
-    cmd_queue: Arc<BoundedQueue<LaneCmd>>,
+    ctrl_queue: Arc<BoundedQueue<LaneCtrl>>,
+    data_queue: Arc<BoundedQueue<QueuedPacket>>,
     busy: AtomicBool,
     alive: AtomicBool,
     ewma_rtt_ns: AtomicU64,
@@ -950,7 +1001,8 @@ impl LaneInstance {
             lane_id,
             generation,
             cancel: Arc::new(NotifyFlag::new()),
-            cmd_queue: Arc::new(BoundedQueue::new(4)),
+            ctrl_queue: Arc::new(BoundedQueue::new(8)),
+            data_queue: Arc::new(BoundedQueue::new(2)),
             busy: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             ewma_rtt_ns: AtomicU64::new(DEFAULT_EWMA_RTT_NS),
@@ -963,7 +1015,8 @@ impl LaneInstance {
     fn kill(&self) {
         self.alive.store(false, Ordering::Release);
         self.cancel.trigger();
-        self.cmd_queue.close_discard();
+        self.ctrl_queue.close_discard();
+        self.data_queue.close_discard();
     }
 
     fn is_stalled(&self, now: MonotonicTime, timeout: Duration) -> bool {
@@ -1096,6 +1149,10 @@ impl StripedPoolInner {
             self.counters
                 .lane_replacements_total
                 .fetch_add(1, Ordering::Relaxed);
+        } else if generation > 1 {
+            self.counters
+                .lane_replacements_total
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         let pool_w = Arc::clone(self);
@@ -1152,15 +1209,17 @@ impl StripedPoolInner {
         let pool = Arc::clone(self);
         self.runtime.spawner.spawn(Box::pin(async move {
             let mut wake = pool.dispatch_wake.subscribe();
+            let mut cancel_waiter = pool.cancel.subscribe();
+            let mut pending: Option<QueuedPacket> = None;
             loop {
                 if pool.closed.load(Ordering::Acquire) {
                     break;
                 }
 
-                // Wait until at least one lane is idle AND a packet is ready.
+                // Wait until at least one lane is idle.
                 let Some(lane) = pool.pick_idle_lane() else {
                     poll_fn(|cx| {
-                        if pool.cancel.poll_triggered(cx).is_ready() {
+                        if cancel_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(());
                         }
                         if pool.pick_idle_lane().is_some() {
@@ -1172,16 +1231,21 @@ impl StripedPoolInner {
                     continue;
                 };
 
-                let item = poll_fn(|cx| {
-                    if pool.cancel.poll_triggered(cx).is_ready() {
-                        return Poll::Ready(Err(CoreError::Closed));
+                let item = match pending.take() {
+                    Some(item) => item,
+                    None => {
+                        let popped = poll_fn(|cx| {
+                            if cancel_waiter.poll_triggered(cx).is_ready() {
+                                return Poll::Ready(Err(CoreError::Closed));
+                            }
+                            pool.send_queue.poll_pop(cx)
+                        })
+                        .await;
+                        let Ok(item) = popped else {
+                            break;
+                        };
+                        item
                     }
-                    pool.send_queue.poll_pop(cx)
-                })
-                .await;
-
-                let Ok(item) = item else {
-                    break;
                 };
 
                 // Enforce pre-write freshness TTL (`150 ms` default) before committing to a lane.
@@ -1209,16 +1273,30 @@ impl StripedPoolInner {
 
                 if let Some(target_lane) = chosen {
                     target_lane.busy.store(true, Ordering::Release);
-                    if target_lane.cmd_queue.try_push(LaneCmd::Data(item)).is_err() {
-                        target_lane.busy.store(false, Ordering::Release);
+                    match target_lane.data_queue.try_push(item) {
+                        Ok(()) => {}
+                        Err(QueuePushError::Full(returned)) => {
+                            target_lane.busy.store(false, Ordering::Release);
+                            pending = Some(returned);
+                            poll_fn(|cx| {
+                                if cancel_waiter.poll_triggered(cx).is_ready() {
+                                    return Poll::Ready(());
+                                }
+                                wake.poll_changed(cx)
+                            })
+                            .await;
+                        }
+                        Err(QueuePushError::Closed(returned)) => {
+                            target_lane.busy.store(false, Ordering::Release);
+                            // Lane closed concurrently; retain packet and retry on a live lane
+                            // (never silently drop in reliable mode!).
+                            pending = Some(returned);
+                        }
                     }
                 } else {
-                    // No lane currently available; drop in dropping mode or discard on close.
-                    if pool.config.dropping_enabled {
-                        pool.counters
-                            .ttl_drops_total
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                    // No lane currently available; retain packet in `pending` so reliable mode
+                    // NEVER drops and dropping mode lets TTL govern expiry cleanly.
+                    pending = Some(item);
                 }
             }
         }));
@@ -1252,15 +1330,28 @@ async fn run_striped_lane_writer<W: StreamWrite>(
 ) {
     let mut hdr = [0u8; STRIPE_DATA_HEADER_LEN];
     let mut ctrl = [0u8; STRIPE_PING_PONG_LEN];
+    let mut lane_cancel_w = lane.cancel.subscribe();
+    let mut pool_cancel_w = pool.cancel.subscribe();
+    let mut aborted = false;
 
     loop {
         let cmd = poll_fn(|cx| {
-            if lane.cancel.poll_triggered(cx).is_ready()
-                || pool.cancel.poll_triggered(cx).is_ready()
+            if lane_cancel_w.poll_triggered(cx).is_ready()
+                || pool_cancel_w.poll_triggered(cx).is_ready()
             {
                 return Poll::Ready(Err(CoreError::Closed));
             }
-            lane.cmd_queue.poll_pop(cx)
+            match lane.ctrl_queue.poll_pop(cx) {
+                Poll::Ready(Ok(LaneCtrl::Ping(nonce))) => return Poll::Ready(Ok(LaneCmd::Ping(nonce))),
+                Poll::Ready(Ok(LaneCtrl::Pong(nonce))) => return Poll::Ready(Ok(LaneCmd::Pong(nonce))),
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {}
+            }
+            match lane.data_queue.poll_pop(cx) {
+                Poll::Ready(Ok(item)) => Poll::Ready(Ok(LaneCmd::Data(item))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            }
         })
         .await;
 
@@ -1268,6 +1359,7 @@ async fn run_striped_lane_writer<W: StreamWrite>(
             break;
         };
 
+        let is_data = matches!(cmd, LaneCmd::Data(_));
         let now = pool.runtime.clock.now();
         *lock_unpoisoned(&lane.write_started_at) = Some(now);
 
@@ -1331,16 +1423,27 @@ async fn run_striped_lane_writer<W: StreamWrite>(
         };
 
         *lock_unpoisoned(&lane.write_started_at) = None;
-        lane.busy.store(false, Ordering::Release);
-        pool.dispatch_wake.notify();
+        if is_data {
+            lane.busy.store(false, Ordering::Release);
+            pool.dispatch_wake.notify();
+        }
 
         if write_res.is_err() {
+            aborted = true;
             lane.kill();
             pool.remove_lane_if_matches(&lane);
             break;
         }
     }
-    let _ = writer.shutdown().await;
+    // Never hang awaiting `writer.shutdown()` on killed, cancelled, or errored lanes (ST-15).
+    if !aborted && !lane.cancel.is_triggered() && !pool.cancel.is_triggered() {
+        let _ = with_clock_timeout(
+            pool.runtime.clock.as_ref(),
+            DEFAULT_SHUTDOWN_TIMEOUT,
+            shutdown_cancellable(&mut writer, &lane.cancel),
+        )
+        .await;
+    }
 }
 
 async fn run_striped_lane_reader<R: StreamRead>(
@@ -1444,7 +1547,7 @@ async fn run_striped_lane_reader<R: StreamRead>(
                         *lock_unpoisoned(&lane.last_pong_at) = now;
                     }
                 } else {
-                    let _ = lane.cmd_queue.try_push(LaneCmd::Pong(nonce));
+                    let _ = lane.ctrl_queue.try_push(LaneCtrl::Pong(nonce));
                 }
             }
             _ => {
@@ -1636,6 +1739,52 @@ async fn dial_and_bind_lane<C: StreamCarrier>(
     Ok((source_tag, rd, wr))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn dial_and_bind_lane_cancellable<C: StreamCarrier>(
+    inner: &C,
+    locator: &[u8],
+    pool_id: &[u8; 16],
+    lane_id: u8,
+    generation: u32,
+    bind_timeout: Duration,
+    clock: &dyn Clock,
+    cancel: &NotifyFlag,
+) -> Result<
+    (
+        [u8; 16],
+        <C::Stream as IntoStreamHalves>::Read,
+        <C::Stream as IntoStreamHalves>::Write,
+    ),
+    CoreError,
+> {
+    if cancel.is_triggered() {
+        return Err(CoreError::Closed);
+    }
+    let mut cancel_waiter = cancel.subscribe();
+    let mut fut = core::pin::pin!(dial_and_bind_lane(
+        inner,
+        locator,
+        pool_id,
+        lane_id,
+        generation,
+        bind_timeout,
+        clock,
+    ));
+    poll_fn(|cx| {
+        if cancel_waiter.poll_triggered(cx).is_ready() {
+            return Poll::Ready(Err(CoreError::Closed));
+        }
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct LaneRedialState {
+    backoff: Duration,
+    next_redial_at: Option<MonotonicTime>,
+}
+
 fn spawn_client_lane_supervisor<C: StreamCarrier>(
     carrier: Arc<C>,
     locator: Vec<u8>,
@@ -1657,8 +1806,14 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
         let mut ramped_lanes: usize = 1; // Lane 0 is already open
         let dialing: [Arc<AtomicBool>; STRIPE_MAX_LANES] =
             core::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
-        let mut lane_backoff = [REDIAL_BACKOFF_INITIAL; STRIPE_MAX_LANES];
+        let redial_states = Arc::new(Mutex::new(
+            [LaneRedialState {
+                backoff: REDIAL_BACKOFF_INITIAL,
+                next_redial_at: None,
+            }; STRIPE_MAX_LANES],
+        ));
         let mut ramp_sub = pool.ramp_signal.subscribe();
+        let mut cancel_waiter = pool.cancel.subscribe();
         let tick_interval = config
             .ping_interval
             .min(config.lane_stall_timeout / 4)
@@ -1682,9 +1837,10 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                 let loc_d = locator.clone();
                 let pool_d = Arc::clone(&pool);
                 let flag_d = Arc::clone(&dialing[lane_idx]);
+                let redial_d = Arc::clone(&redial_states);
                 pool.runtime.spawner.spawn(Box::pin(async move {
                     let _reset = DialingReset { flag: flag_d };
-                    if let Ok((_, rd, wr)) = dial_and_bind_lane(
+                    match dial_and_bind_lane_cancellable(
                         carrier_d.as_ref(),
                         &loc_d,
                         &pool_d.pool_id,
@@ -1692,10 +1848,25 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                         gen_num,
                         config.bind_timeout,
                         pool_d.runtime.clock.as_ref(),
+                        &pool_d.cancel,
                     )
                     .await
                     {
-                        pool_d.install_lane(lane_idx as u8, gen_num, rd, wr, false);
+                        Ok((_, rd, wr)) => {
+                            let mut rs = lock_unpoisoned(&redial_d);
+                            rs[lane_idx].backoff = REDIAL_BACKOFF_INITIAL;
+                            rs[lane_idx].next_redial_at = None;
+                            drop(rs);
+                            pool_d.install_lane(lane_idx as u8, gen_num, rd, wr, false);
+                        }
+                        Err(_) if !pool_d.cancel.is_triggered() => {
+                            let now = pool_d.runtime.clock.now();
+                            let mut rs = lock_unpoisoned(&redial_d);
+                            let bo = rs[lane_idx].backoff;
+                            rs[lane_idx].next_redial_at = Some(now.saturating_add(bo));
+                            rs[lane_idx].backoff = bo.saturating_mul(2).min(REDIAL_BACKOFF_MAX);
+                        }
+                        Err(_) => {}
                     }
                 }));
             }
@@ -1706,19 +1877,27 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
             let mut lanes_to_replace: Vec<usize> = Vec::new();
             {
                 let lanes = lock_unpoisoned(&pool.lanes);
+                let rs = lock_unpoisoned(&redial_states);
                 for (idx, slot) in lanes.iter().enumerate().take(ramped_lanes) {
                     if dialing[idx].load(Ordering::Acquire) {
                         continue;
                     }
+                    let backoff_due = rs[idx].next_redial_at.is_none_or(|t| now >= t);
                     match slot {
-                        None => lanes_to_replace.push(idx),
+                        None => {
+                            if backoff_due {
+                                lanes_to_replace.push(idx);
+                            }
+                        }
                         Some(lane) => {
                             if !lane.alive.load(Ordering::Acquire)
                                 || (config.dropping_enabled
                                     && lane.is_stalled(now, config.lane_stall_timeout))
                             {
                                 lane.kill();
-                                lanes_to_replace.push(idx);
+                                if backoff_due {
+                                    lanes_to_replace.push(idx);
+                                }
                             } else if !lane.busy.load(Ordering::Acquire) {
                                 let last_pong = *lock_unpoisoned(&lane.last_pong_at);
                                 let has_pending = lock_unpoisoned(&lane.pending_ping).is_some();
@@ -1728,7 +1907,7 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                                 {
                                     let nonce = OsRng.next_u64();
                                     *lock_unpoisoned(&lane.pending_ping) = Some((nonce, now));
-                                    let _ = lane.cmd_queue.try_push(LaneCmd::Ping(nonce));
+                                    let _ = lane.ctrl_queue.try_push(LaneCtrl::Ping(nonce));
                                 }
                             }
                         }
@@ -1736,7 +1915,8 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                 }
             }
 
-            // 3. Replace any stalled or dead lanes with incremented `generation`.
+            // 3. Replace any stalled or dead lanes asynchronously (raced with `pool.cancel` and
+            //    gated by per-lane exponential backoff) so sibling lane pings/watchdog never stall.
             for idx in lanes_to_replace {
                 if pool.closed.load(Ordering::Acquire) {
                     break;
@@ -1744,36 +1924,49 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                 if dialing[idx].swap(true, Ordering::AcqRel) {
                     continue;
                 }
-                let _reset = DialingReset {
-                    flag: Arc::clone(&dialing[idx]),
-                };
                 let gen_num = pool.next_gen[idx].fetch_add(1, Ordering::AcqRel);
-                match dial_and_bind_lane(
-                    carrier.as_ref(),
-                    &locator,
-                    &pool.pool_id,
-                    idx as u8,
-                    gen_num,
-                    config.bind_timeout,
-                    pool.runtime.clock.as_ref(),
-                )
-                .await
-                {
-                    Ok((_, rd, wr)) => {
-                        lane_backoff[idx] = REDIAL_BACKOFF_INITIAL;
-                        pool.install_lane(idx as u8, gen_num, rd, wr, false);
+                let carrier_d = Arc::clone(&carrier);
+                let loc_d = locator.clone();
+                let pool_d = Arc::clone(&pool);
+                let flag_d = Arc::clone(&dialing[idx]);
+                let redial_d = Arc::clone(&redial_states);
+                pool.runtime.spawner.spawn(Box::pin(async move {
+                    let _reset = DialingReset { flag: flag_d };
+                    match dial_and_bind_lane_cancellable(
+                        carrier_d.as_ref(),
+                        &loc_d,
+                        &pool_d.pool_id,
+                        idx as u8,
+                        gen_num,
+                        config.bind_timeout,
+                        pool_d.runtime.clock.as_ref(),
+                        &pool_d.cancel,
+                    )
+                    .await
+                    {
+                        Ok((_, rd, wr)) => {
+                            let mut rs = lock_unpoisoned(&redial_d);
+                            rs[idx].backoff = REDIAL_BACKOFF_INITIAL;
+                            rs[idx].next_redial_at = None;
+                            drop(rs);
+                            pool_d.install_lane(idx as u8, gen_num, rd, wr, false);
+                        }
+                        Err(_) if !pool_d.cancel.is_triggered() => {
+                            let now = pool_d.runtime.clock.now();
+                            let mut rs = lock_unpoisoned(&redial_d);
+                            let bo = rs[idx].backoff;
+                            rs[idx].next_redial_at = Some(now.saturating_add(bo));
+                            rs[idx].backoff = bo.saturating_mul(2).min(REDIAL_BACKOFF_MAX);
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {
-                        let bo = lane_backoff[idx];
-                        lane_backoff[idx] = bo.saturating_mul(2).min(REDIAL_BACKOFF_MAX);
-                    }
-                }
+                }));
             }
 
             // Sleep until next watchdog tick OR traffic ramp-up wakeup.
             let mut sleep = pool.runtime.clock.sleep(tick_interval);
             poll_fn(|cx| {
-                if pool.cancel.poll_triggered(cx).is_ready() {
+                if cancel_waiter.poll_triggered(cx).is_ready() {
                     return Poll::Ready(());
                 }
                 if sleep.as_mut().poll(cx).is_ready() {
@@ -1819,11 +2012,11 @@ impl<C: StreamCarrier> DatagramCarrier for StripedStreamDatagramCarrier<C> {
                 }
             };
             if let Some(sig) = wait_sig {
-                sig.subscribe().wait_changed().await;
+                sig.wait().await;
                 continue;
             }
 
-            let signal = Arc::new(WakeSignal::new());
+            let signal = Arc::new(NotifyFlag::new());
             let mut guard = {
                 let mut cache = lock_unpoisoned(&self.cache);
                 if cache.contains_key(&key) {
@@ -1880,7 +2073,7 @@ impl<C: StreamCarrier> DatagramCarrier for StripedStreamDatagramCarrier<C> {
                 cache.insert(key, OutboundSlot::Established(Arc::downgrade(&link.handle)));
             }
             guard.committed = true;
-            signal.notify();
+            signal.trigger();
             return Ok(link);
         }
     }
@@ -1904,6 +2097,7 @@ struct StripedListenerShared<L: StreamListener> {
     runtime: Runtime,
     ready: Arc<BoundedQueue<StripedDatagramLink>>,
     pools: Arc<Mutex<HashMap<[u8; 16], Weak<StripedPoolInner>>>>,
+    bind_permits: Arc<PermitPool>,
     shutdown: Arc<NotifyFlag>,
     started: AtomicBool,
 }
@@ -1934,6 +2128,10 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
     #[must_use]
     pub fn new(inner: L, config: StripedConfig, runtime: Runtime) -> Self {
         let config = config.clamped();
+        let max_pending_binds = config
+            .max_pools
+            .saturating_mul(config.lanes)
+            .clamp(1, DEFAULT_MAX_PENDING_BINDS);
         Self {
             shared: Arc::new(StripedListenerShared {
                 inner: Arc::new(inner),
@@ -1941,6 +2139,7 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                 runtime,
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 pools: Arc::new(Mutex::new(HashMap::new())),
+                bind_permits: PermitPool::new(max_pending_binds),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
@@ -1962,10 +2161,12 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
         let runtime = self.shared.runtime.clone();
         let ready = Arc::clone(&self.shared.ready);
         let pools = Arc::clone(&self.shared.pools);
+        let bind_permits = Arc::clone(&self.shared.bind_permits);
         let shutdown = Arc::clone(&self.shared.shutdown);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
+            let mut shutdown_waiter = shutdown.subscribe();
             loop {
                 if shutdown.is_triggered() {
                     break;
@@ -1977,7 +2178,7 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                 let tick = {
                     let mut fut = core::pin::pin!(inner.accept());
                     poll_fn(|cx| {
-                        if shutdown.poll_triggered(cx).is_ready() {
+                        if shutdown_waiter.poll_triggered(cx).is_ready() {
                             return Poll::Ready(Tick::Closed);
                         }
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -2007,19 +2208,24 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                     }
                 };
 
+                let Some(permit) = bind_permits.try_acquire() else {
+                    tracing::debug!("striped datagram listener pending STRIPE_BIND cap reached");
+                    continue;
+                };
+
                 let runtime_t = runtime.clone();
                 let pools_t = Arc::clone(&pools);
                 let ready_t = Arc::clone(&ready);
                 let shutdown_t = Arc::clone(&shutdown);
 
                 runtime.spawner.spawn(Box::pin(async move {
+                    let _permit = permit;
                     let source_tag = stream.source_tag();
                     let (mut rd, wr) = stream.into_halves();
                     let mut bind_buf = [0u8; STRIPE_BIND_LEN];
                     let read_res =
                         with_clock_timeout(runtime_t.clock.as_ref(), config.bind_timeout, async {
-                            let cancel = NotifyFlag::new();
-                            read_exact_cancellable(&mut rd, &mut bind_buf, &cancel, false).await
+                            read_exact_cancellable(&mut rd, &mut bind_buf, &shutdown_t, false).await
                         })
                         .await;
                     if !matches!(read_res, Ok(Ok(true))) {

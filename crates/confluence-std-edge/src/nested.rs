@@ -801,10 +801,10 @@ impl DatagramEndpointHandler for NestedOverlayEndpoint {
                     Arc::clone(&abort.hook),
                     move |err| {
                         let recorded = abort_cb.record_abort(err);
-                        fl.store(true, Ordering::Release);
-                        cn.trigger();
                         q1.close_with_error(recorded.clone());
                         q2.close_with_error(recorded);
+                        fl.store(true, Ordering::Release);
+                        cn.trigger();
                     },
                 );
                 Some(g)
@@ -1058,9 +1058,6 @@ impl DatagramLink for NestedPairLink {
     }
 
     fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
-        if self.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Err(CoreError::Closed));
-        }
         if let Some(ref abort) = self.abort {
             if let Some(err) = abort.current_abort() {
                 return Poll::Ready(Err(err));
@@ -1069,17 +1066,20 @@ impl DatagramLink for NestedPairLink {
                 return Poll::Ready(Err(abort.current_abort().unwrap_or(CoreError::Denied)));
             }
         }
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(CoreError::Closed));
+        }
         self.tx.poll_push_ready(cx)
     }
 
     fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(TrySendError::new(CoreError::Closed, packet));
-        }
         if let Some(ref abort) = self.abort {
             if let Some(err) = abort.current_abort() {
                 return Err(TrySendError::new(err, packet));
             }
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TrySendError::new(CoreError::Closed, packet));
         }
         let mtu = self.current_mtu();
         if packet.len() > usize::from(mtu) {
@@ -1095,9 +1095,6 @@ impl DatagramLink for NestedPairLink {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
-        if self.closed.load(Ordering::Acquire) {
-            return Poll::Ready(Err(CoreError::Closed));
-        }
         if let Some(ref abort) = self.abort {
             if let Some(err) = abort.current_abort() {
                 return Poll::Ready(Err(err));
@@ -1105,6 +1102,9 @@ impl DatagramLink for NestedPairLink {
             if abort.notify.poll_triggered(cx).is_ready() {
                 return Poll::Ready(Err(abort.current_abort().unwrap_or(CoreError::Denied)));
             }
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(CoreError::Closed));
         }
         self.rx.poll_pop(cx)
     }

@@ -166,8 +166,8 @@ pub(crate) enum Either3<A, B, C> {
     Third(C),
 }
 
-#[cfg(feature = "udp-forward")]
-enum Either4<A, B, C, D> {
+#[cfg(any(feature = "udp-forward", feature = "socks5"))]
+pub(crate) enum Either4<A, B, C, D> {
     First(A),
     Second(B),
     Third(C),
@@ -222,8 +222,8 @@ where
     .await
 }
 
-#[cfg(feature = "udp-forward")]
-async fn race4_biased<A, B, C, D, FA, FB, FC, FD>(
+#[cfg(any(feature = "udp-forward", feature = "socks5"))]
+pub(crate) async fn race4_biased<A, B, C, D, FA, FB, FC, FD>(
     first: FA,
     second: FB,
     third: FC,
@@ -406,6 +406,12 @@ impl BoundForward {
     /// Stops accepting new local flows and signals active flows to close cleanly (idempotent).
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` once the listener/driver task and all active forwarded flows have exited.
+    #[must_use]
+    pub fn is_drained(&self) -> bool {
+        *self.drained_rx.borrow()
     }
 
     /// Waits until the listener/driver task and all active forwarded flows have completely exited.

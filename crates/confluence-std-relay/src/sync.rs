@@ -6,10 +6,10 @@
 #![allow(dead_code)]
 
 use core::future::{Future, poll_fn};
-use core::pin::pin;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -89,10 +89,25 @@ where
     if shutdown.is_triggered() {
         return Err(RelayError::Closed);
     }
-    match race2(shutdown.wait(), with_deadline(clock, deadline, fut)).await {
-        Either::Left(()) => Err(RelayError::Closed),
-        Either::Right(res) => res,
-    }
+    let mut fut = pin!(fut);
+    let mut sleep = pin!(clock.sleep_until(deadline));
+    let mut shutdown_wait = pin!(shutdown.wait());
+    poll_fn(|cx| {
+        if shutdown.is_triggered() {
+            return Poll::Ready(Err(RelayError::Closed));
+        }
+        if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(val));
+        }
+        if let Poll::Ready(()) = sleep.as_mut().poll(cx) {
+            return Poll::Ready(Err(RelayError::Timeout));
+        }
+        if let Poll::Ready(()) = shutdown_wait.as_mut().poll(cx) {
+            return Poll::Ready(Err(RelayError::Closed));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// Sleeps for `duration` on `clock`, returning `true` early if `shutdown` triggers.
@@ -178,12 +193,104 @@ pub(crate) async fn write_all_flush_deadline<W: StreamWrite + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
+// O(1) Drop-Deregistering Waiter Map (`WaiterSet`)
+// ---------------------------------------------------------------------------
+
+struct WaiterSet {
+    next_id: u64,
+    waiters: HashMap<u64, Waker>,
+}
+
+impl WaiterSet {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            waiters: HashMap::new(),
+        }
+    }
+
+    fn register(&mut self, slot: &mut Option<u64>, waker: &Waker) {
+        if let Some(id) = *slot {
+            if let Some(existing) = self.waiters.get_mut(&id) {
+                if !existing.will_wake(waker) {
+                    existing.clone_from(waker);
+                }
+                return;
+            }
+            self.waiters.insert(id, waker.clone());
+            return;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        *slot = Some(id);
+        self.waiters.insert(id, waker.clone());
+    }
+
+    fn remove(&mut self, slot: &mut Option<u64>) {
+        if let Some(id) = slot.take() {
+            self.waiters.remove(&id);
+            if self.waiters.is_empty() && self.waiters.capacity() > 64 {
+                self.waiters.shrink_to(0);
+            }
+        }
+    }
+
+    fn drain_all(&mut self) -> Vec<Waker> {
+        let out: Vec<Waker> = self.waiters.drain().map(|(_, w)| w).collect();
+        if self.waiters.capacity() > 64 {
+            self.waiters.shrink_to(0);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.waiters.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // One-Shot Broadcast Flag (`NotifyFlag`)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct NotifyFlag {
     triggered: AtomicBool,
-    waiters: Mutex<Vec<Waker>>,
+    waiters: Mutex<WaiterSet>,
+}
+
+pub(crate) struct NotifyWait<'a> {
+    flag: &'a NotifyFlag,
+    waiter_id: Option<u64>,
+}
+
+impl Future for NotifyWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.flag.triggered.load(Ordering::Acquire) {
+            self.waiter_id = None;
+            return Poll::Ready(());
+        }
+        let mut set = self.flag.waiters.lock();
+        if self.flag.triggered.load(Ordering::Acquire) {
+            set.remove(&mut self.waiter_id);
+            return Poll::Ready(());
+        }
+        set.register(&mut self.waiter_id, cx.waker());
+        Poll::Pending
+    }
+}
+
+impl Drop for NotifyWait<'_> {
+    fn drop(&mut self) {
+        if self.waiter_id.is_some() {
+            let mut set = self.flag.waiters.lock();
+            set.remove(&mut self.waiter_id);
+        }
+    }
 }
 
 impl NotifyFlag {
@@ -191,7 +298,7 @@ impl NotifyFlag {
     pub(crate) fn new() -> Self {
         Self {
             triggered: AtomicBool::new(false),
-            waiters: Mutex::new(Vec::new()),
+            waiters: Mutex::new(WaiterSet::new()),
         }
     }
 
@@ -200,8 +307,8 @@ impl NotifyFlag {
             return;
         }
         let to_wake = {
-            let mut list = self.waiters.lock();
-            core::mem::take(&mut *list)
+            let mut set = self.waiters.lock();
+            set.drain_all()
         };
         for waker in to_wake {
             waker.wake();
@@ -214,26 +321,16 @@ impl NotifyFlag {
         self.triggered.load(Ordering::Acquire)
     }
 
-    pub(crate) fn poll_triggered(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.triggered.load(Ordering::Acquire) {
-            return Poll::Ready(());
+    pub(crate) fn wait(&self) -> NotifyWait<'_> {
+        NotifyWait {
+            flag: self,
+            waiter_id: None,
         }
-        let mut list = self.waiters.lock();
-        if self.triggered.load(Ordering::Acquire) {
-            return Poll::Ready(());
-        }
-        for existing in list.iter_mut() {
-            if existing.will_wake(cx.waker()) {
-                existing.clone_from(cx.waker());
-                return Poll::Pending;
-            }
-        }
-        list.push(cx.waker().clone());
-        Poll::Pending
     }
 
-    pub(crate) fn wait(&self) -> impl Future<Output = ()> + Send + '_ {
-        poll_fn(|cx| self.poll_triggered(cx))
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.waiters.lock().len()
     }
 }
 
@@ -243,11 +340,42 @@ impl NotifyFlag {
 
 struct WakeSignalInner {
     generation: u64,
-    waiters: Vec<Waker>,
+    waiters: WaiterSet,
 }
 
 pub(crate) struct WakeSignal {
     inner: Mutex<WakeSignalInner>,
+}
+
+pub(crate) struct WakeSignalWait<'a> {
+    signal: &'a WakeSignal,
+    seen: &'a mut u64,
+    waiter_id: Option<u64>,
+}
+
+impl Future for WakeSignalWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        let mut st = this.signal.inner.lock();
+        if st.generation != *this.seen {
+            *this.seen = st.generation;
+            st.waiters.remove(&mut this.waiter_id);
+            return Poll::Ready(());
+        }
+        st.waiters.register(&mut this.waiter_id, cx.waker());
+        Poll::Pending
+    }
+}
+
+impl Drop for WakeSignalWait<'_> {
+    fn drop(&mut self) {
+        if self.waiter_id.is_some() {
+            let mut st = self.signal.inner.lock();
+            st.waiters.remove(&mut self.waiter_id);
+        }
+    }
 }
 
 impl WakeSignal {
@@ -256,7 +384,7 @@ impl WakeSignal {
         Self {
             inner: Mutex::new(WakeSignalInner {
                 generation: 0,
-                waiters: Vec::new(),
+                waiters: WaiterSet::new(),
             }),
         }
     }
@@ -265,7 +393,7 @@ impl WakeSignal {
         let to_wake = {
             let mut st = self.inner.lock();
             st.generation = st.generation.wrapping_add(1);
-            core::mem::take(&mut st.waiters)
+            st.waiters.drain_all()
         };
         for w in to_wake {
             w.wake();
@@ -277,23 +405,17 @@ impl WakeSignal {
         self.inner.lock().generation
     }
 
-    pub(crate) async fn wait_since(&self, seen: &mut u64) {
-        poll_fn(|cx| {
-            let mut st = self.inner.lock();
-            if st.generation != *seen {
-                *seen = st.generation;
-                return Poll::Ready(());
-            }
-            for existing in st.waiters.iter_mut() {
-                if existing.will_wake(cx.waker()) {
-                    existing.clone_from(cx.waker());
-                    return Poll::Pending;
-                }
-            }
-            st.waiters.push(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
+    pub(crate) fn wait_since<'a>(&'a self, seen: &'a mut u64) -> WakeSignalWait<'a> {
+        WakeSignalWait {
+            signal: self,
+            seen,
+            waiter_id: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.inner.lock().waiters.len()
     }
 }
 
@@ -399,11 +521,44 @@ struct ItemQueueState<T> {
     buf: VecDeque<T>,
     cap: usize,
     closed: bool,
-    waiters: Vec<Waker>,
+    waiters: WaiterSet,
 }
 
 pub(crate) struct BoundedItemQueue<T> {
     state: Mutex<ItemQueueState<T>>,
+}
+
+pub(crate) struct BoundedItemQueueRecv<'a, T> {
+    queue: &'a BoundedItemQueue<T>,
+    waiter_id: Option<u64>,
+}
+
+impl<T> Future for BoundedItemQueueRecv<'_, T> {
+    type Output = Result<T, CoreError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let mut st = this.queue.state.lock();
+        if let Some(item) = st.buf.pop_front() {
+            st.waiters.remove(&mut this.waiter_id);
+            return Poll::Ready(Ok(item));
+        }
+        if st.closed {
+            st.waiters.remove(&mut this.waiter_id);
+            return Poll::Ready(Err(CoreError::Closed));
+        }
+        st.waiters.register(&mut this.waiter_id, cx.waker());
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for BoundedItemQueueRecv<'_, T> {
+    fn drop(&mut self) {
+        if self.waiter_id.is_some() {
+            let mut st = self.queue.state.lock();
+            st.waiters.remove(&mut self.waiter_id);
+        }
+    }
 }
 
 impl<T> BoundedItemQueue<T> {
@@ -415,7 +570,7 @@ impl<T> BoundedItemQueue<T> {
                 buf: VecDeque::with_capacity(cap.min(64)),
                 cap,
                 closed: false,
-                waiters: Vec::new(),
+                waiters: WaiterSet::new(),
             }),
         }
     }
@@ -427,7 +582,7 @@ impl<T> BoundedItemQueue<T> {
                 return Err(item);
             }
             st.buf.push_back(item);
-            core::mem::take(&mut st.waiters)
+            st.waiters.drain_all()
         };
         for w in to_wake {
             w.wake();
@@ -435,35 +590,111 @@ impl<T> BoundedItemQueue<T> {
         Ok(())
     }
 
-    pub(crate) async fn recv(&self) -> Result<T, CoreError> {
-        poll_fn(|cx| {
-            let mut st = self.state.lock();
-            if let Some(item) = st.buf.pop_front() {
-                return Poll::Ready(Ok(item));
-            }
-            if st.closed {
-                return Poll::Ready(Err(CoreError::Closed));
-            }
-            for existing in st.waiters.iter_mut() {
-                if existing.will_wake(cx.waker()) {
-                    existing.clone_from(cx.waker());
-                    return Poll::Pending;
-                }
-            }
-            st.waiters.push(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+    pub(crate) fn recv(&self) -> BoundedItemQueueRecv<'_, T> {
+        BoundedItemQueueRecv {
+            queue: self,
+            waiter_id: None,
+        }
     }
 
     pub(crate) fn close(&self) {
         let to_wake = {
             let mut st = self.state.lock();
             st.closed = true;
-            core::mem::take(&mut st.waiters)
+            st.waiters.drain_all()
         };
         for w in to_wake {
             w.wake();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.state.lock().waiters.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::Pin;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use super::*;
+
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn sp01_notify_flag_wake_signal_and_bounded_queue_drop_deregister() {
+        // 1. NotifyFlag: 2,500 polled and cancelled waiters deregister cleanly to 0!
+        let flag = NotifyFlag::new();
+        for _ in 0..2_500 {
+            let w = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&w);
+            let mut fut = flag.wait();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            assert_eq!(flag.waiter_count(), 1);
+            drop(fut);
+            assert_eq!(flag.waiter_count(), 0);
+        }
+        // Concurrent burst then drop all.
+        let mut futs: Vec<NotifyWait<'_>> = Vec::with_capacity(512);
+        for _ in 0..512 {
+            let w = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&w);
+            let mut fut = flag.wait();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            futs.push(fut);
+        }
+        assert_eq!(flag.waiter_count(), 512);
+        drop(futs);
+        assert_eq!(flag.waiter_count(), 0);
+
+        // 2. WakeSignal: 2,500 polled and cancelled waiters deregister cleanly to 0!
+        let sig = WakeSignal::new();
+        for _ in 0..2_500 {
+            let mut seen = sig.generation();
+            let w = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&w);
+            let mut fut = sig.wait_since(&mut seen);
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            assert_eq!(sig.waiter_count(), 1);
+            drop(fut);
+            assert_eq!(sig.waiter_count(), 0);
+        }
+
+        // 3. BoundedItemQueue: 2,500 polled and cancelled recv() futures deregister cleanly to 0!
+        let queue: BoundedItemQueue<u32> = BoundedItemQueue::new(8);
+        for _ in 0..2_500 {
+            let w = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&w);
+            let mut fut = queue.recv();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            assert_eq!(queue.waiter_count(), 1);
+            drop(fut);
+            assert_eq!(queue.waiter_count(), 0);
+        }
+
+        // Verify waking still works for live waiters after cancellations.
+        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let w = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&w);
+        let mut live_recv = queue.recv();
+        assert_eq!(Pin::new(&mut live_recv).poll(&mut cx), Poll::Pending);
+        assert_eq!(queue.waiter_count(), 1);
+        queue.try_push(42).unwrap();
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(Pin::new(&mut live_recv).poll(&mut cx), Poll::Ready(Ok(42)));
+        assert_eq!(queue.waiter_count(), 0);
     }
 }

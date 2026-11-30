@@ -273,3 +273,206 @@ fn pmtu_discovery_spoofed_ack_rejection_blackhole_fallback_and_rollback() {
     );
     assert!(c_link.stats().blackholes_detected >= 1);
 }
+
+struct EmsgsizePipe {
+    q: Mutex<VecDeque<PacketBuf>>,
+    waker: Mutex<Option<Waker>>,
+    wire_cap: AtomicU16,
+}
+
+impl EmsgsizePipe {
+    fn new(cap: u16) -> Arc<Self> {
+        Arc::new(Self {
+            q: Mutex::new(VecDeque::new()),
+            waker: Mutex::new(None),
+            wire_cap: AtomicU16::new(cap),
+        })
+    }
+
+    fn send(&self, pkt: PacketBuf) -> Result<(), TrySendError> {
+        let cap = usize::from(self.wire_cap.load(Ordering::Acquire));
+        if pkt.len() > cap {
+            // Simulate macOS/FreeBSD/Windows `EMSGSIZE` fallback reporting `pkt.len() - 1`
+            // without exposing the kernel's true path MTU!
+            let bound = u16::try_from(pkt.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            return Err(TrySendError::new(CoreError::MtuTooSmall(bound), pkt));
+        }
+        self.q.lock().unwrap().push_back(pkt);
+        if let Some(w) = self.waker.lock().unwrap().take() {
+            w.wake();
+        }
+        Ok(())
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+        if let Some(pkt) = self.q.lock().unwrap().pop_front() {
+            return Poll::Ready(Ok(pkt));
+        }
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+#[derive(Clone)]
+struct EmsgsizeLink {
+    link_id: LinkId,
+    caps: ChannelCaps,
+    tx: Arc<EmsgsizePipe>,
+    rx: Arc<EmsgsizePipe>,
+}
+
+impl DatagramLink for EmsgsizeLink {
+    fn caps(&self) -> ChannelCaps {
+        self.caps.clone()
+    }
+    fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        Poll::Ready(Ok(()))
+    }
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+        self.tx.send(packet)
+    }
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+        self.rx.poll_recv(cx)
+    }
+    fn source_tag(&self) -> [u8; 16] {
+        [0xAA; 16]
+    }
+    fn link_id(&self) -> LinkId {
+        self.link_id
+    }
+}
+
+#[derive(Clone)]
+struct EmsgsizeCarrier(EmsgsizeLink);
+impl DatagramCarrier for EmsgsizeCarrier {
+    type Link = EmsgsizeLink;
+    fn caps(&self) -> ChannelCaps {
+        self.0.caps()
+    }
+    async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct EmsgsizeListener(Mutex<Option<EmsgsizeLink>>);
+impl DatagramListener for EmsgsizeListener {
+    type Link = EmsgsizeLink;
+    async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+        if let Some(l) = self.0.lock().unwrap().take() {
+            Ok(l)
+        } else {
+            core::future::pending().await
+        }
+    }
+}
+
+/// Regression test for `ST-14`: when `inner.try_send` returns `MtuTooSmall(pkt.len() - 1)`
+/// (no kernel PMTU hint) after the path shrinks from `1450 B` to `1280 B`, `PmtuLink` must
+/// converge promptly to `<= 1280 B` (within seconds, not 85 minutes of 30 s sleeps) both
+/// during `Verifying` and on data `MtuTooSmall` in `SearchComplete`.
+#[test]
+fn st14_pmtu_minus_one_fallback_converges_promptly_on_path_shrink() {
+    // Subcase A: Path shrinks from 1450 B to 1280 B and is caught during `Verifying`.
+    {
+        let tr = TestRuntime::new();
+        let a_to_b = EmsgsizePipe::new(1451); // 1450 B payload + 1 B PMTU_DATA
+        let b_to_a = EmsgsizePipe::new(1451);
+        let (_tx_a, rx_a) = MtuWatch::channel(1451);
+        let (_tx_b, rx_b) = MtuWatch::channel(1451);
+        let link_a = EmsgsizeLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1451, false, rx_a),
+            tx: Arc::clone(&a_to_b),
+            rx: Arc::clone(&b_to_a),
+        };
+        let link_b = EmsgsizeLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1451, false, rx_b),
+            tx: Arc::clone(&b_to_a),
+            rx: Arc::clone(&a_to_b),
+        };
+
+        let carrier = PmtuCarrier::new(EmsgsizeCarrier(link_a), PmtuConfig::default(), tr.runtime.clone());
+        let listener = PmtuListener::new(
+            EmsgsizeListener(Mutex::new(Some(link_b))),
+            PmtuConfig::default().with_probe_enabled(false),
+            tr.runtime.clone(),
+        );
+        let c_link = tr.spawner.try_block_on(carrier.open_link(b"p")).unwrap().unwrap();
+        let _s_link = tr.spawner.try_block_on(listener.accept_link()).unwrap().unwrap();
+
+        tr.drive_until_idle();
+        assert_eq!(c_link.phase(), PmtuPhase::SearchComplete);
+        assert_eq!(c_link.confirmed_mtu(), 1450);
+
+        // Shrink path to 1280 B payload (1281 B wire)!
+        a_to_b.wire_cap.store(1281, Ordering::Release);
+        b_to_a.wire_cap.store(1281, Ordering::Release);
+
+        // Trigger the periodic `Verifying` probe after 30 s, then advance at most 2 seconds.
+        tr.advance_and_drive(Duration::from_secs(30));
+        tr.advance_and_drive(Duration::from_secs(2));
+
+        assert_eq!(c_link.phase(), PmtuPhase::SearchComplete);
+        let converged = c_link.confirmed_mtu();
+        assert!(
+            (1264..=1280).contains(&converged),
+            "expected prompt convergence near 1280 B during Verifying, got {converged}"
+        );
+        assert!(c_link.stats().blackholes_detected >= 1);
+    }
+
+    // Subcase B: Path shrinks from 1450 B to 1280 B and is hit by data `try_send` in `SearchComplete`.
+    {
+        let tr = TestRuntime::new();
+        let a_to_b = EmsgsizePipe::new(1451);
+        let b_to_a = EmsgsizePipe::new(1451);
+        let (_tx_a, rx_a) = MtuWatch::channel(1451);
+        let (_tx_b, rx_b) = MtuWatch::channel(1451);
+        let link_a = EmsgsizeLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1451, false, rx_a),
+            tx: Arc::clone(&a_to_b),
+            rx: Arc::clone(&b_to_a),
+        };
+        let link_b = EmsgsizeLink {
+            link_id: LinkId::allocate(),
+            caps: ChannelCaps::dynamic(1451, false, rx_b),
+            tx: Arc::clone(&b_to_a),
+            rx: Arc::clone(&a_to_b),
+        };
+
+        let carrier = PmtuCarrier::new(EmsgsizeCarrier(link_a), PmtuConfig::default(), tr.runtime.clone());
+        let listener = PmtuListener::new(
+            EmsgsizeListener(Mutex::new(Some(link_b))),
+            PmtuConfig::default().with_probe_enabled(false),
+            tr.runtime.clone(),
+        );
+        let c_link = tr.spawner.try_block_on(carrier.open_link(b"p2")).unwrap().unwrap();
+        let _s_link = tr.spawner.try_block_on(listener.accept_link()).unwrap().unwrap();
+
+        tr.drive_until_idle();
+        assert_eq!(c_link.phase(), PmtuPhase::SearchComplete);
+        assert_eq!(c_link.confirmed_mtu(), 1450);
+
+        // Shrink path to 1280 B payload (1281 B wire), then send a 1450 B data packet!
+        a_to_b.wire_cap.store(1281, Ordering::Release);
+        b_to_a.wire_cap.store(1281, Ordering::Release);
+        let big = PacketBuf::from_payload(&vec![0x42u8; 1450]);
+        let err = c_link.try_send(big).unwrap_err();
+        assert!(matches!(err.error, CoreError::MtuTooSmall(_)));
+
+        // Without waiting 30 s, advancing just 1 s must converge cleanly to ~1280 B!
+        tr.advance_and_drive(Duration::from_secs(1));
+        assert_eq!(c_link.phase(), PmtuPhase::SearchComplete);
+        let converged = c_link.confirmed_mtu();
+        assert!(
+            (1264..=1280).contains(&converged),
+            "expected prompt convergence near 1280 B after data MtuTooSmall, got {converged}"
+        );
+        // Verify a 1264 B packet now sends cleanly with zero blackhole!
+        c_link
+            .try_send(PacketBuf::from_payload(&vec![0x77u8; usize::from(converged)]))
+            .expect("post-convergence send must succeed");
+    }
+}

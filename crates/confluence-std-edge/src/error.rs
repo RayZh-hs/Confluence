@@ -97,7 +97,7 @@ pub fn core_error_from_io(err: &io::Error) -> Option<&CoreError> {
 
 /// Returns `true` if `err` represents OS message-too-long (`EMSGSIZE` on POSIX or
 /// `WSAEMSGSIZE` = `10040` on Windows).
-#[cfg(feature = "udp-forward")]
+#[cfg(any(feature = "udp-forward", feature = "socks5"))]
 pub(crate) fn is_msg_too_long(err: &io::Error) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const EMSGSIZE: i32 = 90;

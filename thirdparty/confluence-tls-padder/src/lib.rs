@@ -8,8 +8,11 @@
 //!
 //! 1. **Opcode-level `PaddedWriteSink` mode** ([`TlsPaddedStream`], [`TlsPaddedRead`],
 //!    [`TlsPaddedWrite`]): Emits atomic `(data, pad_len)` writes directly through Core's
-//!    `e2e::ST_PAD` opcode (PR-0012), requiring **zero Destination-side Seam 4 wrapper** on
-//!    reads while strictly enforcing the Single-Write Atomicity Invariant
+//!    `e2e::ST_PAD` (`0x12`) opcode via built-in `PaddedWriteSink` impls for
+//!    [`confluence_core::E2eStream`] and [`confluence_core::E2eStreamWrite`]
+//!    ([`TlsPaddedStream::from_e2e_native`], [`TlsPaddedWrite::from_e2e_write`]), requiring
+//!    **zero Destination-side Seam 4 wrapper** on reads while strictly enforcing the
+//!    Single-Write Atomicity Invariant
 //!    (`data.len() + pad_len + sink.pad_overhead() <= sink.max_write_size()`).
 //! 2. **Standalone symmetric fallback framing mode** ([`FramedTlsPadder`], [`FramedTlsRead`],
 //!    [`FramedTlsWrite`], [`TlsPaddedEndpoint::framed`]): Frames opening writes with a 5-byte

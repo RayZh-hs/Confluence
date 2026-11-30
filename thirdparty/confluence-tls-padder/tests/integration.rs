@@ -10,24 +10,31 @@ use core::task::{Context, Poll};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use confluence_core::auth::{AuthDenied, AuthRequest, Authorizer, Lease, SessionAuth};
-use confluence_core::channel::{
-    BoxedStream, IntoStreamHalves, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+use confluence_core::auth::{
+    AuthDenied, AuthRequest, Authorizer, DatagramAction, Lease, SessionAuth, StreamAction,
+    TrafficGate,
 };
-use confluence_core::constants::{ST_MAX_BODY, ST_OVERHEAD};
+use confluence_core::channel::{
+    BoxedStream, ChannelCaps, IntoStreamHalves, StreamCarrier, StreamRead, StreamReadExt,
+    StreamWrite, StreamWriteExt,
+};
+use confluence_core::constants::{ST_HOP_HEADER, ST_MAX_BODY, ST_OVERHEAD};
 use confluence_core::handler::StreamEndpointHandler;
 use confluence_core::path::ExplicitPath;
 use confluence_core::runtime::BoxFuture;
-use confluence_core::testing::{MemoryStreamPair, TestRuntime, memory_stream_channel};
-use confluence_core::{CoreError, Node, PublicKey, ScopeInstance, ScopeKeypair};
+use confluence_core::testing::{
+    MemoryStreamCarrier, MemoryStreamPair, MemoryStreamRead, MemoryStreamWrite, TestRuntime,
+    memory_stream_channel,
+};
+use confluence_core::{CoreError, Direction, Node, PublicKey, ScopeInstance, ScopeKeypair};
 
 #[cfg(feature = "tokio")]
 use confluence_tls_padder::{core_error_from_io, core_error_to_io};
 use confluence_tls_padder::{
     DetectionState, EndpointMode, FLAG_DATA, FLAG_END_PADDING, FRAMED_HEADER_LEN,
-    FramedTlsPadder, FramedTlsRead, FramedTlsWrite, PaddedWriteSink, PadderConfig, PadderMode,
-    SeededPadRng, SeededPadRngFactory, TlsDetectConfig, TlsPaddedEndpoint, TlsPaddedRead,
-    TlsPaddedStream, TlsPaddedWrite,
+    FramedTlsPadder, FramedTlsRead, FramedTlsWrite, PaddedWriteSink, PaddedWriteSinkExt,
+    PadderConfig, PadderMode, SeededPadRng, SeededPadRngFactory, TlsDetectConfig,
+    TlsPaddedEndpoint, TlsPaddedRead, TlsPaddedStream, TlsPaddedWrite,
 };
 
 // ---------------------------------------------------------------------------
@@ -1929,6 +1936,597 @@ fn regression_4_native_endpoint_tiny_dst_no_padding_shrinkage_and_zero_data_fram
         Ok::<(), CoreError>(())
     });
     assert_eq!(res_ee, Some(Ok(())));
+}
+
+// ---------------------------------------------------------------------------
+// 15. Native PR-0012 `E2eStream` / `E2eStreamWrite` Opcode Padding Integration Tests
+// ---------------------------------------------------------------------------
+
+struct CountingTrafficGate {
+    ingress_bytes: std::sync::atomic::AtomicU64,
+    egress_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl CountingTrafficGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ingress_bytes: std::sync::atomic::AtomicU64::new(0),
+            egress_bytes: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn ingress(&self) -> u64 {
+        self.ingress_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn egress(&self) -> u64 {
+        self.egress_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl TrafficGate for CountingTrafficGate {
+    fn check_datagram(&self, _dir: Direction, _bytes: usize) -> DatagramAction {
+        DatagramAction::Allow
+    }
+
+    fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction {
+        match dir {
+            Direction::Ingress => {
+                self.ingress_bytes
+                    .fetch_add(bytes as u64, std::sync::atomic::Ordering::AcqRel);
+            }
+            Direction::Egress => {
+                self.egress_bytes
+                    .fetch_add(bytes as u64, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        StreamAction::Allow
+    }
+}
+
+struct GatedAllowAllAuthorizer {
+    gate: Arc<CountingTrafficGate>,
+}
+
+impl Authorizer for GatedAllowAllAuthorizer {
+    fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+        let gate = Arc::clone(&self.gate);
+        Box::pin(async move { Ok(Lease::new(Duration::from_secs(60)).with_gate(gate)) })
+    }
+}
+
+/// Pure Seam 1 wrapper around `MemoryStreamCarrier` capturing exact raw outbound wire bytes
+/// written by Originator Core so tests can inspect outer `ST_DATA (0x30)` chunk lengths
+/// without importing any private or `__conformance` APIs.
+struct WireSpyWrite {
+    inner: MemoryStreamWrite,
+    wire_tx: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StreamWrite for WireSpyWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                self.wire_tx.lock().unwrap().extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct WireSpyStream {
+    caps: ChannelCaps,
+    source_tag: [u8; 16],
+    read: MemoryStreamRead,
+    write: WireSpyWrite,
+}
+
+impl IntoStreamHalves for WireSpyStream {
+    type Read = MemoryStreamRead;
+    type Write = WireSpyWrite;
+
+    fn caps(&self) -> ChannelCaps {
+        self.caps.clone()
+    }
+
+    fn source_tag(&self) -> [u8; 16] {
+        self.source_tag
+    }
+
+    fn into_halves(self) -> (Self::Read, Self::Write) {
+        (self.read, self.write)
+    }
+}
+
+struct WireSpyCarrier {
+    inner: MemoryStreamCarrier,
+    wire_tx: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StreamCarrier for WireSpyCarrier {
+    type Stream = WireSpyStream;
+
+    fn caps(&self) -> ChannelCaps {
+        self.inner.caps()
+    }
+
+    async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+        let st = self.inner.dial_stream(locator).await?;
+        let caps = st.caps();
+        let source_tag = st.source_tag();
+        let (read, write) = st.into_halves();
+        Ok(WireSpyStream {
+            caps,
+            source_tag,
+            read,
+            write: WireSpyWrite {
+                inner: write,
+                wire_tx: Arc::clone(&self.wire_tx),
+            },
+        })
+    }
+}
+
+/// Parses a single outer Confluence Stream `ST_DATA` (`0x30`) frame from `bytes`
+/// (`[0x30 | dist:u8 | len:u16 BE | payload[len]]`) and returns `len`.
+fn parse_single_outer_st_data_len(bytes: &[u8]) -> usize {
+    assert!(
+        bytes.len() >= ST_HOP_HEADER,
+        "expected outer ST_DATA frame (>= 4B), got {}B",
+        bytes.len()
+    );
+    assert_eq!(bytes[0], 0x30, "expected outer ST_DATA opcode 0x30, got {:#04x}", bytes[0]);
+    let body_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    assert_eq!(
+        bytes.len(),
+        ST_HOP_HEADER + body_len,
+        "expected exactly ONE atomic outer ST_DATA frame ({}+{}B), got {}B",
+        ST_HOP_HEADER,
+        body_len,
+        bytes.len()
+    );
+    body_len
+}
+
+struct NativeCoreFixture {
+    origin: Arc<ScopeInstance>,
+    dest: Arc<ScopeInstance>,
+    _node: Arc<Node>,
+    _guard: confluence_core::PublishGuard,
+    wire_tx: Arc<Mutex<Vec<u8>>>,
+    gate: Arc<CountingTrafficGate>,
+}
+
+fn setup_native_core_pair(
+    tr: &TestRuntime,
+    endpoint_name: &str,
+    handler: Arc<dyn StreamEndpointHandler>,
+) -> NativeCoreFixture {
+    let gate = CountingTrafficGate::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(GatedAllowAllAuthorizer {
+            gate: Arc::clone(&gate),
+        }))
+        .build();
+    let node = Node::builder(tr.runtime.clone()).build();
+    node.add_scope(Arc::clone(&dest)).unwrap();
+
+    let (carrier, listener, _mtu) = memory_stream_channel(16_384);
+    let wire_tx = Arc::new(Mutex::new(Vec::new()));
+    let spy = WireSpyCarrier {
+        inner: carrier,
+        wire_tx: Arc::clone(&wire_tx),
+    };
+    origin.register_stream_carrier("mem", spy).unwrap();
+    let guard = dest.publish_stream_endpoint(endpoint_name, handler).unwrap();
+
+    let node_srv = Arc::clone(&node);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = node_srv.serve_stream_listener(listener).await;
+    }));
+
+    NativeCoreFixture {
+        origin,
+        dest,
+        _node: node,
+        _guard: guard,
+        wire_tx,
+        gate,
+    }
+}
+
+#[test]
+fn native_e2e_tls13_pads_via_st_pad_unmodified_dest_zero_traffic_gate_charge_and_zero_steady_state()
+{
+    let tr = TestRuntime::new();
+    // Completely UNMODIFIED standard Destination StreamEndpointHandler (ZERO Seam 4 wrapper!).
+    let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+    let fx = setup_native_core_pair(&tr, "raw-echo", raw_dest);
+    let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+
+    let ch = tls13_client_hello(380);
+    let ccs = tls_ccs();
+    let app1 = tls_app_data(140, 0x11);
+    let app2 = tls_app_data(210, 0x22);
+    let app3 = tls_app_data(260, 0x33);
+    let steady1 = tls_app_data(1500, 0x44);
+    let steady2 = tls_app_data(3000, 0x55);
+
+    let total_plaintext = (ch.len()
+        + ccs.len()
+        + app1.len()
+        + app2.len()
+        + app3.len()
+        + steady1.len()
+        + steady2.len()) as u64;
+
+    let res = tr.spawner.try_block_on(async {
+        let path = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+        let raw_e2e = origin
+            .dial_stream_via(dest.public_key(), "raw-echo", path)
+            .await?;
+
+        let mut padded = TlsPaddedStream::from_e2e_native_with_rng(
+            raw_e2e,
+            PadderConfig::tls_detect(),
+            SeededPadRng::new(2027),
+        );
+
+        let mut total_wire_pad: u64 = 0;
+
+        // 1. TLS 1.3 ClientHello -> ONE atomic outer ST_DATA chunk carrying [ST_DATA || ST_PAD]!
+        let before = wire_tx.lock().unwrap().len();
+        padded.write_all(&ch).await?;
+        padded.flush().await?;
+        let mut echo = vec![0u8; ch.len()];
+        padded.read_exact(&mut echo).await?;
+        assert_eq!(echo, ch, "unmodified destination must receive exact raw ClientHello");
+
+        let ch_wire_body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+        let ch_pad_wire = ch_wire_body
+            .checked_sub(ST_OVERHEAD + ch.len())
+            .expect("ClientHello outer ST_DATA must include encrypted e2e::ST_PAD");
+        assert!(
+            (900..=1400).contains(&(ch.len() + ch_pad_wire)),
+            "ClientHello E2E data+pad={} outside 900..=1400",
+            ch.len() + ch_pad_wire
+        );
+        total_wire_pad += ch_pad_wire as u64;
+
+        // 2. CCS + first 3 post-handshake AppData writes -> each carries encrypted e2e::ST_PAD
+        for msg in [&ccs, &app1, &app2, &app3] {
+            let before = wire_tx.lock().unwrap().len();
+            padded.write_all(msg).await?;
+            padded.flush().await?;
+            let mut echo = vec![0u8; msg.len()];
+            padded.read_exact(&mut echo).await?;
+            assert_eq!(&echo, msg);
+
+            let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+            let pad_wire = body
+                .checked_sub(ST_OVERHEAD + msg.len())
+                .expect("handshake/early app write must carry e2e::ST_PAD");
+            assert!(pad_wire >= 64, "expected >= 64 B e2e::ST_PAD, got {pad_wire}");
+            total_wire_pad += pad_wire as u64;
+        }
+        assert!(padded.is_passthrough());
+
+        // 3. Steady-state post-handshake AppData writes -> EXACTLY ZERO e2e::ST_PAD bytes!
+        for msg in [&steady1, &steady2] {
+            let before = wire_tx.lock().unwrap().len();
+            padded.write_all(msg).await?;
+            padded.flush().await?;
+            let mut echo = vec![0u8; msg.len()];
+            padded.read_exact(&mut echo).await?;
+            assert_eq!(&echo, msg);
+
+            let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+            assert_eq!(
+                body,
+                ST_OVERHEAD + msg.len(),
+                "steady-state write must emit ZERO e2e::ST_PAD bytes on wire"
+            );
+        }
+
+        // Verify stats match exact wire padding emitted!
+        let stats = padded.stats();
+        assert!(stats.tls_detected);
+        assert!(stats.passthrough);
+        assert_eq!(stats.padded_writes, 5);
+        assert_eq!(stats.app_bytes, total_plaintext);
+        assert_eq!(stats.pad_bytes, total_wire_pad);
+        assert!(total_wire_pad > 0);
+
+        // Clean ST_FIN half-close in both directions!
+        padded.shutdown().await?;
+        let mut eof = [0u8; 8];
+        assert_eq!(padded.read(&mut eof).await?, 0);
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    tr.spawner.drive_until_idle();
+
+    // Destination TrafficGate MUST charge ONLY real application payload bytes (ZERO e2e::ST_PAD!).
+    assert_eq!(gate.ingress(), total_plaintext);
+    assert_eq!(gate.egress(), total_plaintext);
+}
+
+#[test]
+fn native_e2e_non_tls_http_and_ssh_emit_zero_st_pad_on_wire() {
+    let tr = TestRuntime::new();
+
+    for (name, opening) in [
+        ("HTTP", &b"GET /status HTTP/1.1\r\nHost: example.org\r\n\r\n"[..]),
+        ("SSH", &b"SSH-2.0-OpenSSH_9.7\r\n"[..]),
+    ] {
+        let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+        let fx = setup_native_core_pair(&tr, "plain-echo", raw_dest);
+        let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+        let follow_up = b"second plain application message";
+
+        let res = tr.spawner.try_block_on(async {
+            let path = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+            let raw_e2e = origin
+                .dial_stream_via(dest.public_key(), "plain-echo", path)
+                .await?;
+            let mut padded = TlsPaddedStream::from_e2e_native_with_rng(
+                raw_e2e,
+                PadderConfig::tls_detect(),
+                SeededPadRng::new(71),
+            );
+
+            for msg in [opening, &follow_up[..]] {
+                let before = wire_tx.lock().unwrap().len();
+                padded.write_all(msg).await?;
+                padded.flush().await?;
+                let mut echo = vec![0u8; msg.len()];
+                padded.read_exact(&mut echo).await?;
+                assert_eq!(&echo[..], msg);
+
+                let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+                assert_eq!(
+                    body,
+                    ST_OVERHEAD + msg.len(),
+                    "{name}: non-TLS stream must emit ZERO e2e::ST_PAD on wire"
+                );
+            }
+            assert!(!padded.stats().tls_detected);
+            assert!(padded.is_passthrough());
+            assert_eq!(padded.stats().pad_bytes, 0);
+
+            padded.shutdown().await?;
+            assert_eq!(padded.read(&mut [0u8; 4]).await?, 0);
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(res, Some(Ok(())));
+        tr.spawner.drive_until_idle();
+
+        let expected = (opening.len() + follow_up.len()) as u64;
+        assert_eq!(gate.ingress(), expected);
+        assert_eq!(gate.egress(), expected);
+    }
+}
+
+#[test]
+fn native_e2e_first_n_and_starttls_work_against_unmodified_destination() {
+    let tr = TestRuntime::new();
+
+    // Case A: FirstN { writes: 4, min_pad: 64, max_pad: 200 } over native E2eStream
+    {
+        let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+        let fx = setup_native_core_pair(&tr, "firstn-echo", raw_dest);
+        let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+        let msg = b"first-n opaque payload chunk";
+
+        let res = tr.spawner.try_block_on(async {
+            let path = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+            let raw_e2e = origin
+                .dial_stream_via(dest.public_key(), "firstn-echo", path)
+                .await?;
+            let mut padded = TlsPaddedStream::from_e2e_native_with_rng(
+                raw_e2e,
+                PadderConfig::first_n(4, 64, 200),
+                SeededPadRng::new(81),
+            );
+
+            for idx in 0..6 {
+                let before = wire_tx.lock().unwrap().len();
+                padded.write_all(msg).await?;
+                padded.flush().await?;
+                let mut echo = vec![0u8; msg.len()];
+                padded.read_exact(&mut echo).await?;
+                assert_eq!(&echo[..], msg);
+
+                let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+                let pad_wire = body - (ST_OVERHEAD + msg.len());
+                if idx < 4 {
+                    assert!(
+                        (64..=200).contains(&pad_wire),
+                        "FirstN write {idx}: expected pad in 64..=200, got {pad_wire}"
+                    );
+                } else {
+                    assert_eq!(pad_wire, 0, "FirstN write {idx} must emit 0 pad");
+                }
+            }
+            assert!(padded.is_passthrough());
+            assert_eq!(padded.stats().padded_writes, 4);
+            padded.shutdown().await?;
+            assert_eq!(padded.read(&mut [0u8; 4]).await?, 0);
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(res, Some(Ok(())));
+        tr.spawner.drive_until_idle();
+        assert_eq!(gate.ingress(), (msg.len() * 6) as u64);
+    }
+
+    // Case B: STARTTLS (`probe_writes = 4`) over native E2eStream against unmodified Destination
+    {
+        let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+        let fx = setup_native_core_pair(&tr, "starttls-echo", raw_dest);
+        let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+
+        let ehlo = b"EHLO client.example\r\n";
+        let starttls = b"STARTTLS\r\n";
+        let ch = tls13_client_hello(300);
+        let app1 = tls_app_data(120, 1);
+        let app2 = tls_app_data(120, 2);
+        let app3 = tls_app_data(120, 3);
+        let steady = tls_app_data(400, 4);
+        let total_plain = (ehlo.len()
+            + starttls.len()
+            + ch.len()
+            + app1.len()
+            + app2.len()
+            + app3.len()
+            + steady.len()) as u64;
+
+        let res = tr.spawner.try_block_on(async {
+            let path = ExplicitPath::direct(2, "mem", b"dest".to_vec());
+            let raw_e2e = origin
+                .dial_stream_via(dest.public_key(), "starttls-echo", path)
+                .await?;
+            let mut padded = TlsPaddedStream::from_e2e_native_with_rng(
+                raw_e2e,
+                PadderConfig::starttls(4),
+                SeededPadRng::new(82),
+            );
+
+            // Plaintext SMTP greeting -> 0 pad on wire
+            for plain in [&ehlo[..], &starttls[..]] {
+                let before = wire_tx.lock().unwrap().len();
+                padded.write_all(plain).await?;
+                padded.flush().await?;
+                let mut echo = vec![0u8; plain.len()];
+                padded.read_exact(&mut echo).await?;
+                assert_eq!(&echo[..], plain);
+                let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+                assert_eq!(body, ST_OVERHEAD + plain.len());
+            }
+
+            // Upgrade to TLS 1.3 ClientHello -> padded via e2e::ST_PAD!
+            let before = wire_tx.lock().unwrap().len();
+            padded.write_all(&ch).await?;
+            padded.flush().await?;
+            let mut echo_ch = vec![0u8; ch.len()];
+            padded.read_exact(&mut echo_ch).await?;
+            assert_eq!(echo_ch, ch);
+            let ch_body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+            let ch_pad = ch_body - (ST_OVERHEAD + ch.len());
+            assert!((900..=1400).contains(&(ch.len() + ch_pad)));
+
+            // 3 post-handshake AppData writes -> padded via e2e::ST_PAD
+            for msg in [&app1, &app2, &app3] {
+                let before = wire_tx.lock().unwrap().len();
+                padded.write_all(msg).await?;
+                padded.flush().await?;
+                let mut echo = vec![0u8; msg.len()];
+                padded.read_exact(&mut echo).await?;
+                assert_eq!(&echo, msg);
+                let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+                assert!(body - (ST_OVERHEAD + msg.len()) >= 64);
+            }
+            assert!(padded.is_passthrough());
+
+            // Steady state -> 0 pad on wire
+            let before = wire_tx.lock().unwrap().len();
+            padded.write_all(&steady).await?;
+            padded.flush().await?;
+            let mut echo_st = vec![0u8; steady.len()];
+            padded.read_exact(&mut echo_st).await?;
+            assert_eq!(echo_st, steady);
+            let st_body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+            assert_eq!(st_body, ST_OVERHEAD + steady.len());
+
+            padded.shutdown().await?;
+            assert_eq!(padded.read(&mut [0u8; 4]).await?, 0);
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(res, Some(Ok(())));
+        tr.spawner.drive_until_idle();
+        assert_eq!(gate.ingress(), total_plain);
+    }
+}
+
+#[test]
+fn native_e2e_stream_and_write_half_direct_sink_constructors() {
+    let tr = TestRuntime::new();
+    let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+    let fx = setup_native_core_pair(&tr, "direct-sink", raw_dest);
+    let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+
+    let res = tr.spawner.try_block_on(async {
+        // 1. Direct `impl PaddedWriteSink for E2eStream` (calling `PaddedWriteSinkExt::write_padded`)
+        let path1 = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+        let mut e2e_direct = origin
+            .dial_stream_via(dest.public_key(), "direct-sink", path1)
+            .await?;
+        assert_eq!(PaddedWriteSink::pad_overhead(&e2e_direct), ST_OVERHEAD);
+        let before = wire_tx.lock().unwrap().len();
+        let n = e2e_direct.write_padded(b"direct-st-pad", 128).await?;
+        assert_eq!(n, 13);
+        e2e_direct.flush_padded().await?;
+        let mut echo = [0u8; 13];
+        e2e_direct.read_exact(&mut echo).await?;
+        assert_eq!(&echo, b"direct-st-pad");
+        let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+        assert_eq!(body, ST_OVERHEAD + 13 + 128);
+        e2e_direct.shutdown_padded().await?;
+        assert_eq!(e2e_direct.read(&mut [0u8; 4]).await?, 0);
+
+        // 2. `TlsPaddedWrite::from_e2e_write` + `TlsPaddedStream::from_e2e_native` (OS CSPRNG defaults)
+        let path2 = ExplicitPath::direct(2, "mem", b"dest".to_vec());
+        let e2e_split = origin
+            .dial_stream_via(dest.public_key(), "direct-sink", path2)
+            .await?;
+        let (mut r, w_raw) = e2e_split.split();
+        let mut w = TlsPaddedWrite::from_e2e_write(w_raw, PadderConfig::tls_detect());
+        let ch = tls13_client_hello(250);
+        w.write_all(&ch).await?;
+        w.flush().await?;
+        let mut got = vec![0u8; ch.len()];
+        r.read_exact(&mut got).await?;
+        assert_eq!(got, ch);
+        assert!(w.stats().tls_detected);
+        assert!(w.stats().pad_bytes >= 64);
+        w.shutdown().await?;
+        assert_eq!(r.read(&mut [0u8; 4]).await?, 0);
+
+        let path3 = ExplicitPath::direct(3, "mem", b"dest".to_vec());
+        let e2e_native = origin
+            .dial_stream_via(dest.public_key(), "direct-sink", path3)
+            .await?;
+        let mut st = TlsPaddedStream::from_e2e_native(e2e_native, PadderConfig::tls_detect());
+        st.write_all(&ch).await?;
+        st.flush().await?;
+        let mut got2 = vec![0u8; ch.len()];
+        st.read_exact(&mut got2).await?;
+        assert_eq!(got2, ch);
+        assert!(st.stats().tls_detected);
+        st.shutdown().await?;
+        assert_eq!(st.read(&mut [0u8; 4]).await?, 0);
+
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    tr.spawner.drive_until_idle();
+    assert_eq!(gate.ingress(), (13 + 255 + 255) as u64);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,17 +1,17 @@
 //! Opcode-level padded write sink abstraction (`PaddedWriteSink`).
 //!
-//! [`PaddedWriteSink`] decouples [`crate::TlsPaddedStream`] from Core's concrete
-//! `E2eStream::poll_write_padded` / `E2eStreamWrite::poll_write_padded` (Core PR-0012),
-//! enabling zero-cost direct integration once PR-0012 lands as well as deterministic
-//! in-memory mock sinks for testing right now.
+//! [`PaddedWriteSink`] bridges [`crate::TlsPaddedStream`] directly to Confluence Core's
+//! opcode-level `e2e::ST_PAD` (`0x12`) primitives ([`E2eStream::poll_write_padded`] and
+//! [`E2eStreamWrite::poll_write_padded`] from Core PR-0012), while remaining mockable for
+//! deterministic unit tests and custom transport sinks.
 
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use confluence_core::CoreError;
 use confluence_core::channel::StreamWrite;
 use confluence_core::constants::ST_OVERHEAD;
+use confluence_core::{CoreError, E2eStream, E2eStreamWrite};
 
 /// Object-safe poll-based write sink capable of emitting data + atomic padding in a single
 /// sealed record (mapping directly to Confluence Core's `e2e::ST_PAD` opcode from PR-0012).
@@ -55,6 +55,70 @@ pub trait PaddedWriteSink: Send + Unpin + 'static {
 
     /// Half-closes the outbound write direction cleanly (e.g., emitting authenticated `ST_FIN`).
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>>;
+}
+
+impl PaddedWriteSink for E2eStreamWrite {
+    #[inline]
+    fn max_write_size(&self) -> usize {
+        E2eStreamWrite::max_write_size(self)
+    }
+
+    #[inline]
+    fn pad_overhead(&self) -> usize {
+        ST_OVERHEAD
+    }
+
+    #[inline]
+    fn poll_write_padded(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>> {
+        E2eStreamWrite::poll_write_padded(self, cx, data, pad_len)
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        StreamWrite::poll_flush(self, cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        StreamWrite::poll_shutdown(self, cx)
+    }
+}
+
+impl PaddedWriteSink for E2eStream {
+    #[inline]
+    fn max_write_size(&self) -> usize {
+        E2eStream::max_write_size(self)
+    }
+
+    #[inline]
+    fn pad_overhead(&self) -> usize {
+        ST_OVERHEAD
+    }
+
+    #[inline]
+    fn poll_write_padded(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>> {
+        E2eStream::poll_write_padded(self, cx, data, pad_len)
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        StreamWrite::poll_flush(self, cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        StreamWrite::poll_shutdown(self, cx)
+    }
 }
 
 impl PaddedWriteSink for Box<dyn PaddedWriteSink> {

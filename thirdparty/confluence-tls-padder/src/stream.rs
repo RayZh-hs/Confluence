@@ -10,10 +10,10 @@ use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::io;
 
-use confluence_core::CoreError;
 use confluence_core::channel::{
     ChannelCaps, IntoStreamHalves, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
 };
+use confluence_core::{CoreError, E2eStream, E2eStreamRead, E2eStreamWrite};
 
 use crate::detector::{
     CommitAction, DetectionState, PadderEngine, TLS_RECORD_HEADER_LEN, WritePlan,
@@ -163,6 +163,24 @@ impl<W: PaddedWriteSink> TlsPaddedWrite<W, OsPadRng> {
     #[must_use]
     pub fn new(sink: W, config: PadderConfig) -> Self {
         Self::with_rng(sink, config, OsPadRng)
+    }
+}
+
+impl TlsPaddedWrite<E2eStreamWrite, OsPadRng> {
+    /// Wraps a Confluence Core [`E2eStreamWrite`] half for native opcode-level
+    /// `e2e::ST_PAD` (`0x12`) padding using [`OsPadRng`].
+    #[must_use]
+    pub fn from_e2e_write(write: E2eStreamWrite, config: PadderConfig) -> Self {
+        Self::with_rng(write, config, OsPadRng)
+    }
+}
+
+impl<G: PadRng> TlsPaddedWrite<E2eStreamWrite, G> {
+    /// Wraps a Confluence Core [`E2eStreamWrite`] half for native opcode-level
+    /// `e2e::ST_PAD` (`0x12`) padding with an explicit [`PadRng`].
+    #[must_use]
+    pub fn from_e2e_write_with_rng(write: E2eStreamWrite, config: PadderConfig, rng: G) -> Self {
+        Self::with_rng(write, config, rng)
     }
 }
 
@@ -476,6 +494,36 @@ pub struct TlsPaddedStream<R, W, G: PadRng = OsPadRng> {
     write: TlsPaddedWrite<W, G>,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+}
+
+impl TlsPaddedStream<E2eStreamRead, E2eStreamWrite, OsPadRng> {
+    /// Wraps a Confluence Core [`E2eStream`] directly in native opcode-level `e2e::ST_PAD`
+    /// (`0x12`) padding mode using [`OsPadRng`].
+    ///
+    /// Splits `stream` via [`E2eStream::split`] with zero shared mutexes and requires
+    /// **zero Destination-side Seam 4 wrapper** because Core strips `e2e::ST_PAD` after E2E
+    /// decryption.
+    #[must_use]
+    pub fn from_e2e_native(stream: E2eStream, config: PadderConfig) -> Self {
+        Self::from_e2e_native_with_rng(stream, config, OsPadRng)
+    }
+}
+
+impl<G: PadRng> TlsPaddedStream<E2eStreamRead, E2eStreamWrite, G> {
+    /// Wraps a Confluence Core [`E2eStream`] directly in native opcode-level `e2e::ST_PAD`
+    /// (`0x12`) padding mode with an explicit [`PadRng`] (e.g., [`crate::SeededPadRng`]).
+    #[must_use]
+    pub fn from_e2e_native_with_rng(stream: E2eStream, config: PadderConfig, rng: G) -> Self {
+        let caps = stream.caps();
+        let source_tag = stream.source_tag();
+        let (read, write) = stream.split();
+        Self {
+            read: TlsPaddedRead::new(read),
+            write: TlsPaddedWrite::with_rng(write, config, rng),
+            caps,
+            source_tag,
+        }
+    }
 }
 
 impl<R: StreamRead, W: PaddedWriteSink> TlsPaddedStream<R, W, OsPadRng> {

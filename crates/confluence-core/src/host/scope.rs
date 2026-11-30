@@ -21,7 +21,7 @@ use crate::seam::auth::{
 };
 use crate::seam::channel::{
     BoxedStream, DatagramCarrier, DatagramIngress, DatagramLink, DatagramListener,
-    IntoStreamHalves, StreamCarrier, StreamListener,
+    IntoStreamHalves, PadPolicy, StreamCarrier, StreamListener,
 };
 use crate::seam::handler::{
     DatagramEndpointHandler, DatagramTransitHandler, StreamEndpointHandler, StreamTransitHandler,
@@ -44,6 +44,7 @@ pub struct ScopeBuilder {
     authorizer: Arc<dyn Authorizer>,
     credentials: Arc<dyn CredentialProvider>,
     path_source: Arc<dyn PathSource>,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl ScopeBuilder {
@@ -60,6 +61,7 @@ impl ScopeBuilder {
             authorizer: Arc::new(DenyAllAuthorizer),
             credentials: Arc::new(EmptyCredentials),
             path_source: Arc::new(NoRoutes),
+            pad_policy: None,
         }
     }
 
@@ -140,6 +142,17 @@ impl ScopeBuilder {
         self
     }
 
+    /// Configures an optional scope-wide fallback hop-local [`crate::channel::PadPolicy`]
+    /// (default `None` — zero padding).
+    ///
+    /// Per-channel policies returned by [`crate::channel::IntoStreamHalves::pad_policy`] or
+    /// [`crate::channel::DatagramLink::pad_policy`] take precedence over this fallback.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Arc<dyn PadPolicy>) -> Self {
+        self.pad_policy = Some(policy);
+        self
+    }
+
     /// Builds the [`ScopeInstance`] and spawns its revocation listener task (if any streams exist).
     #[must_use]
     pub fn build(self) -> Arc<ScopeInstance> {
@@ -153,6 +166,7 @@ impl ScopeBuilder {
             self.authorizer,
             self.credentials,
             self.path_source,
+            self.pad_policy,
         );
         let resolver = SingleScopeResolver::new(&core);
         let standalone_ports = PortRegistry::new(
@@ -177,6 +191,7 @@ impl fmt::Debug for ScopeBuilder {
             .field("limits", &self.limits)
             .field("auth_limits", &self.auth_limits)
             .field("setup_timeout", &self.setup_timeout)
+            .field("has_pad_policy", &self.pad_policy.is_some())
             .finish_non_exhaustive()
     }
 }

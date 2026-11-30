@@ -15,7 +15,7 @@ use futures_util::stream::FuturesUnordered;
 use rand_core::OsRng;
 
 use crate::constants::{
-    CREDENTIAL_MAX, DATAGRAM_SESSION_QUEUE_CAP, DG_OVERHEAD, MAX_WIRE_LEASE_TTL,
+    CREDENTIAL_MAX, DATAGRAM_SESSION_QUEUE_CAP, DG_E2E_PAD_HEADER, DG_OVERHEAD, MAX_WIRE_LEASE_TTL,
 };
 use crate::crypto::cipher::{ControlCipher, DatagramRx, DatagramTx};
 use crate::engine::context::{
@@ -32,14 +32,17 @@ use crate::protocol::renewal::{
 };
 use crate::runtime::sync::{Watch, WatchReceiver};
 use crate::seam::auth::{AuthRequest, CredentialRequest, DatagramAction, Lease};
-use crate::seam::channel::{ChannelCaps, DatagramLink, MtuSender, MtuWatch, TrySendError};
+use crate::seam::channel::{
+    ChannelCaps, DatagramLink, MtuSender, MtuWatch, PadFrameKind, TrySendError,
+};
 use crate::seam::path::PathOutcome;
 use crate::trust::lease::{LeaseHandle, TrafficGateCache};
 use crate::types::{Cid, Credential, Direction, LinkId, Plane, PublicKey, Role, TargetRef};
 use crate::wire::datagram::{
-    DgHopControlHeader, decode_mtu_ack_payload, decode_mtu_payload, decode_renew_ok_payload,
-    decode_renew_payload, encode_mtu_ack_payload, encode_mtu_payload, encode_renew_ok_payload,
-    encode_renew_payload, prepend_dg_data_header, strip_dg_data_header,
+    DG_E2E_PAD_MIN_HEADROOM, DgHopControlHeader, decode_mtu_ack_payload, decode_mtu_payload,
+    decode_renew_ok_payload, decode_renew_payload, encode_mtu_ack_payload, encode_mtu_payload,
+    encode_renew_ok_payload, encode_renew_payload, prepare_dg_data_padded, prepend_dg_data_header,
+    strip_dg_data_header, unwrap_dg_data_padded_in_place,
 };
 use crate::wire::opcodes::{decode_wire_error_bytes, e2e_dg, encode_wire_error_bytes, outer};
 
@@ -96,20 +99,25 @@ enum QueuePushError {
     Closed,
 }
 
-struct PacketQueueState {
-    buf: VecDeque<PacketBuf>,
+struct OutboundDatagram {
+    pkt: PacketBuf,
+    pad_len: usize,
+}
+
+struct PacketQueueState<T> {
+    buf: VecDeque<T>,
     space_waiters: VecDeque<Waker>,
     data_waiters: VecDeque<Waker>,
     closed: bool,
 }
 
-struct PacketQueue {
+struct PacketQueue<T> {
     cap: usize,
     closed: AtomicBool,
-    state: Mutex<PacketQueueState>,
+    state: Mutex<PacketQueueState<T>>,
 }
 
-impl PacketQueue {
+impl<T> PacketQueue<T> {
     fn new(cap: usize) -> Self {
         let cap = cap.max(1);
         Self {
@@ -139,7 +147,7 @@ impl PacketQueue {
         &self,
         mut first_batch: WakeBatch,
         mut remaining: usize,
-        select: fn(&mut PacketQueueState) -> &mut VecDeque<Waker>,
+        select: fn(&mut PacketQueueState<T>) -> &mut VecDeque<Waker>,
     ) {
         first_batch.wake_all();
         while remaining > 0 {
@@ -166,16 +174,16 @@ impl PacketQueue {
         Poll::Pending
     }
 
-    fn try_push(&self, pkt: PacketBuf) -> Result<(), (QueuePushError, PacketBuf)> {
+    fn try_push(&self, item: T) -> Result<(), (QueuePushError, T)> {
         let (batch, remaining) = {
             let mut st = lock_unpoisoned(&self.state);
             if st.closed {
-                return Err((QueuePushError::Closed, pkt));
+                return Err((QueuePushError::Closed, item));
             }
             if st.buf.len() >= self.cap {
-                return Err((QueuePushError::Full, pkt));
+                return Err((QueuePushError::Full, item));
             }
-            st.buf.push_back(pkt);
+            st.buf.push_back(item);
             let mut remaining = st.data_waiters.len();
             let batch = WakeBatch::pop_from(&mut st.data_waiters, &mut remaining);
             (batch, remaining)
@@ -184,13 +192,13 @@ impl PacketQueue {
         Ok(())
     }
 
-    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<PacketBuf>> {
-        let (pkt, batch, remaining) = {
+    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        let (item, batch, remaining) = {
             let mut st = lock_unpoisoned(&self.state);
-            if let Some(pkt) = st.buf.pop_front() {
+            if let Some(item) = st.buf.pop_front() {
                 let mut remaining = st.space_waiters.len();
                 let batch = WakeBatch::pop_from(&mut st.space_waiters, &mut remaining);
-                (pkt, batch, remaining)
+                (item, batch, remaining)
             } else if st.closed {
                 return Poll::Ready(None);
             } else {
@@ -199,11 +207,11 @@ impl PacketQueue {
             }
         };
         self.finish_wake(batch, remaining, |st| &mut st.space_waiters);
-        Poll::Ready(Some(pkt))
+        Poll::Ready(Some(item))
     }
 
     fn close_internal(&self, discard_buffered: bool) {
-        let mut discarded: [Option<PacketBuf>; DATAGRAM_SESSION_QUEUE_CAP] =
+        let mut discarded: [Option<T>; DATAGRAM_SESSION_QUEUE_CAP] =
             [const { None }; DATAGRAM_SESSION_QUEUE_CAP];
         let mut discarded_len = 0usize;
 
@@ -212,12 +220,12 @@ impl PacketQueue {
             st.closed = true;
             self.closed.store(true, Ordering::Release);
             if discard_buffered {
-                while let Some(pkt) = st.buf.pop_front() {
+                while let Some(item) = st.buf.pop_front() {
                     if discarded_len < discarded.len() {
-                        discarded[discarded_len] = Some(pkt);
+                        discarded[discarded_len] = Some(item);
                         discarded_len += 1;
                     } else {
-                        drop(pkt);
+                        drop(item);
                     }
                 }
             }
@@ -258,8 +266,8 @@ fn derive_e2e_source_tag(peer: PublicKey) -> [u8; 16] {
 }
 
 struct SessionShared {
-    tx_queue: PacketQueue,
-    rx_queue: PacketQueue,
+    tx_queue: PacketQueue<OutboundDatagram>,
+    rx_queue: PacketQueue<PacketBuf>,
     current_mtu: AtomicU16,
     max_payload: AtomicUsize,
     initial_wire_mtu: u16,
@@ -404,11 +412,28 @@ impl E2eDatagram {
     ///   without transmitting or closing the session.
     /// - Fails with [`CoreError::WouldBlock`] if the 16-packet outbound queue is full.
     pub fn send(&self, pkt: PacketBuf) -> Result<(), CoreError> {
+        self.send_padded(pkt, 0)
+    }
+
+    /// Non-blocking padded datagram send using encrypted end-to-end `e2e::DG_DATA_PADDED` (`0x02`).
+    ///
+    /// - Fails synchronously with [`CoreError::MessageTooLarge`] if `pkt.len() > max_payload`
+    ///   without transmitting or closing the session (identical to [`Self::send`]).
+    /// - Fails with [`CoreError::WouldBlock`] if the 16-packet outbound queue is full.
+    /// - Emits standard unpadded `e2e::DG_DATA` (`0x01`) when `pad_len == 0` or when
+    ///   `max_payload.saturating_sub(pkt.len()) < DG_E2E_PAD_HEADER (2)`.
+    /// - Otherwise requests `pad_len` additional encrypted E2E wire bytes (`2 B` `pad_len`
+    ///   prefix + trailing zero-filled pad bytes) clamped strictly to live `max_payload`.
+    pub fn send_padded(&self, pkt: PacketBuf, pad_len: usize) -> Result<(), CoreError> {
         let max = self.max_payload();
         if pkt.len() > max {
             return Err(CoreError::MessageTooLarge(max));
         }
-        match self.shared.tx_queue.try_push(pkt) {
+        match self
+            .shared
+            .tx_queue
+            .try_push(OutboundDatagram { pkt, pad_len })
+        {
             Ok(()) => Ok(()),
             Err((QueuePushError::Full, _)) => Err(CoreError::WouldBlock),
             Err((QueuePushError::Closed, _)) => Err(self.shared.terminal_err()),
@@ -416,17 +441,31 @@ impl E2eDatagram {
     }
 
     /// Awaits outbound queue capacity, re-checks live `max_payload`, and enqueues `pkt` (Spec §6.5).
-    pub async fn send_wait(&self, mut pkt: PacketBuf) -> Result<(), CoreError> {
+    pub async fn send_wait(&self, pkt: PacketBuf) -> Result<(), CoreError> {
+        self.send_wait_padded(pkt, 0).await
+    }
+
+    /// Awaits outbound queue capacity, re-checks live `max_payload`, and enqueues `pkt` for
+    /// encrypted end-to-end padded transmission (see [`Self::send_padded`]).
+    pub async fn send_wait_padded(
+        &self,
+        mut pkt: PacketBuf,
+        pad_len: usize,
+    ) -> Result<(), CoreError> {
         loop {
             let max = self.max_payload();
             if pkt.len() > max {
                 return Err(CoreError::MessageTooLarge(max));
             }
-            match self.shared.tx_queue.try_push(pkt) {
+            match self
+                .shared
+                .tx_queue
+                .try_push(OutboundDatagram { pkt, pad_len })
+            {
                 Ok(()) => return Ok(()),
                 Err((QueuePushError::Closed, _)) => return Err(self.shared.terminal_err()),
                 Err((QueuePushError::Full, returned)) => {
-                    pkt = returned;
+                    pkt = returned.pkt;
                     poll_fn(|cx| self.shared.poll_tx_ready(cx)).await?;
                 }
             }
@@ -541,11 +580,16 @@ impl DatagramLink for E2eDatagramLink {
             let max_u16 = u16::try_from(max).unwrap_or(u16::MAX);
             return Err(TrySendError::new(CoreError::MtuTooSmall(max_u16), packet));
         }
-        match self.shared.tx_queue.try_push(packet) {
+        match self.shared.tx_queue.try_push(OutboundDatagram {
+            pkt: packet,
+            pad_len: 0,
+        }) {
             Ok(()) => Ok(()),
-            Err((QueuePushError::Full, pkt)) => Err(TrySendError::new(CoreError::WouldBlock, pkt)),
-            Err((QueuePushError::Closed, pkt)) => {
-                Err(TrySendError::new(self.shared.terminal_err(), pkt))
+            Err((QueuePushError::Full, item)) => {
+                Err(TrySendError::new(CoreError::WouldBlock, item.pkt))
+            }
+            Err((QueuePushError::Closed, item)) => {
+                Err(TrySendError::new(self.shared.terminal_err(), item.pkt))
             }
         }
     }
@@ -734,6 +778,7 @@ async fn run_datagram_session(
                                 &mut tx,
                                 e2e_dg::DG_MTU,
                                 &encode_mtu_payload(ep, advertised),
+                                binding.mtu().min(orig.path_mtu.local_mtu()),
                             ) {
                                 Err(err) if !err.is_retryable() => Some(err),
                                 _ => None,
@@ -751,6 +796,7 @@ async fn run_datagram_session(
                                 &mut tx,
                                 e2e_dg::DG_MTU,
                                 &encode_mtu_payload(ep, advertised),
+                                binding.mtu().min(orig.path_mtu.local_mtu()),
                             ) {
                                 Err(err) if !err.is_retryable() => Some(err),
                                 _ => None,
@@ -771,6 +817,7 @@ async fn run_datagram_session(
                         &mut tx,
                         e2e_dg::DG_MTU,
                         &encode_mtu_payload(ep, advertised),
+                        binding.mtu().min(dest.path_mtu.local_mtu()),
                     ) {
                         if !err.is_retryable() {
                             send_fatal = Some(err);
@@ -807,7 +854,7 @@ async fn run_datagram_session(
                 LocalClose(CoreError),
                 MtuChanged(u16),
                 Inbound(Result<PacketBuf, CoreError>),
-                Outbound(Option<PacketBuf>),
+                Outbound(Option<OutboundDatagram>),
                 CredFetched(RenewalSlot, Result<Credential, CoreError>),
                 DestAuthDone(u64, Result<Lease, CoreError>),
                 TimerFired,
@@ -900,6 +947,7 @@ async fn run_datagram_session(
                                             &mut tx,
                                             e2e_dg::DG_MTU,
                                             &encode_mtu_payload(ep, advertised),
+                                            binding.mtu().min(orig.path_mtu.local_mtu()),
                                         ) {
                                             if !err.is_retryable() {
                                                 break err;
@@ -921,6 +969,7 @@ async fn run_datagram_session(
                                     &mut tx,
                                     e2e_dg::DG_MTU,
                                     &encode_mtu_payload(ep, advertised),
+                                    binding.mtu().min(dest.path_mtu.local_mtu()),
                                 ) {
                                     if !err.is_retryable() {
                                         break err;
@@ -951,7 +1000,13 @@ async fn run_datagram_session(
                             continue;
                         };
                         match e2e_op {
-                            e2e_dg::DG_DATA => {
+                            e2e_dg::DG_DATA | e2e_dg::DG_DATA_PADDED => {
+                                if e2e_op == e2e_dg::DG_DATA_PADDED
+                                    && unwrap_dg_data_padded_in_place(&mut pkt).is_err()
+                                {
+                                    // Malformed `0x02` silently discarded per Spec §5.8.1.
+                                    continue;
+                                }
                                 // Spec §5.8.1: Destination suppresses originator `seq == 0 && body.is_empty()`
                                 // in BOTH AwaitingConfirm AND steady state!
                                 if matches!(role, DatagramSessionRole::Destination(_))
@@ -997,12 +1052,14 @@ async fn run_datagram_session(
                                     continue;
                                 };
                                 // Always ACK even for stale/duplicate epochs (Spec §6.6).
+                                let eff_mtu = binding.mtu().min(role_local_mtu(&role));
                                 let _ = send_e2e_control(
                                     &binding,
                                     remote_cid,
                                     &mut tx,
                                     e2e_dg::DG_MTU_ACK,
                                     &encode_mtu_ack_payload(epoch),
+                                    eff_mtu,
                                 );
                                 let now = clock.now();
                                 match &mut role {
@@ -1031,6 +1088,9 @@ async fn run_datagram_session(
                                                         &mut tx,
                                                         e2e_dg::DG_MTU,
                                                         &encode_mtu_payload(ep, advertised),
+                                                        binding
+                                                            .mtu()
+                                                            .min(orig.path_mtu.local_mtu()),
                                                     );
                                                 }
                                             }
@@ -1096,12 +1156,14 @@ async fn run_datagram_session(
                                             let rem_ms = u64::try_from(rem.as_millis())
                                                 .unwrap_or(u64::MAX)
                                                 .max(1);
+                                            let eff_mtu = binding.mtu().min(role_local_mtu(&role));
                                             let _ = send_e2e_control(
                                                 &binding,
                                                 remote_cid,
                                                 &mut tx,
                                                 e2e_dg::DG_RENEW_OK,
                                                 &encode_renew_ok_payload(ack_id, rem_ms),
+                                                eff_mtu,
                                             );
                                         }
                                         VerifierRenewalAction::AuthorizeNew(new_id) => {
@@ -1220,7 +1282,12 @@ async fn run_datagram_session(
                                         cid: remote_cid,
                                     }
                                     .encode_packet(&sealed);
-                                    let _ = binding.send_now(ack_pkt);
+                                    let eff_mtu = binding.mtu().min(orig.path_mtu.local_mtu());
+                                    let _ = binding.send_now_kind(
+                                        ack_pkt,
+                                        PadFrameKind::HopControl,
+                                        eff_mtu,
+                                    );
                                 }
                                 let now = clock.now();
                                 match orig.path_mtu.on_hop_mtu(dist, epoch, mtu) {
@@ -1240,6 +1307,7 @@ async fn run_datagram_session(
                                                 &mut tx,
                                                 e2e_dg::DG_MTU,
                                                 &encode_mtu_payload(ep, advertised),
+                                                binding.mtu().min(orig.path_mtu.local_mtu()),
                                             );
                                         }
                                     }
@@ -1283,7 +1351,7 @@ async fn run_datagram_session(
                 Ev::Outbound(None) => {
                     break close_req_rx.borrow_cloned().unwrap_or(CoreError::Closed);
                 }
-                Ev::Outbound(Some(mut pkt)) => {
+                Ev::Outbound(Some(OutboundDatagram { mut pkt, pad_len })) => {
                     let max = shared.max_payload();
                     if pkt.len() > max {
                         continue;
@@ -1304,13 +1372,28 @@ async fn run_datagram_session(
                         }
                     }
                     let payload_len = pkt.len();
-                    if let Err(err) = tx.seal(e2e_dg::DG_DATA, &mut pkt) {
+                    let avail = max.saturating_sub(payload_len);
+                    let e2e_opcode = if pad_len > 0
+                        && avail >= DG_E2E_PAD_HEADER
+                        && pkt.headroom() >= DG_E2E_PAD_MIN_HEADROOM
+                    {
+                        let effective_extra = pad_len.max(DG_E2E_PAD_HEADER).min(avail);
+                        let pad_bytes = effective_extra - DG_E2E_PAD_HEADER;
+                        if let Err(err) = prepare_dg_data_padded(&mut pkt, pad_bytes) {
+                            break err;
+                        }
+                        e2e_dg::DG_DATA_PADDED
+                    } else {
+                        e2e_dg::DG_DATA
+                    };
+                    if let Err(err) = tx.seal(e2e_opcode, &mut pkt) {
                         break err;
                     }
                     if let Err(err) = prepend_dg_data_header(&mut pkt, remote_cid) {
                         break err;
                     }
-                    match binding.send_now(pkt) {
+                    let eff_mtu = binding.mtu().min(role_local_mtu(&role));
+                    match binding.send_now_kind(pkt, PadFrameKind::Data, eff_mtu) {
                         Ok(()) => {
                             scope
                                 .metrics
@@ -1345,6 +1428,7 @@ async fn run_datagram_session(
                                                     &mut tx,
                                                     e2e_dg::DG_MTU,
                                                     &encode_mtu_payload(ep, advertised),
+                                                    binding.mtu().min(orig.path_mtu.local_mtu()),
                                                 );
                                             }
                                         }
@@ -1358,6 +1442,7 @@ async fn run_datagram_session(
                                                     &mut tx,
                                                     e2e_dg::DG_MTU,
                                                     &encode_mtu_payload(ep, advertised),
+                                                    binding.mtu().min(orig.path_mtu.local_mtu()),
                                                 );
                                             }
                                         }
@@ -1378,6 +1463,7 @@ async fn run_datagram_session(
                                             &mut tx,
                                             e2e_dg::DG_MTU,
                                             &encode_mtu_payload(ep, adv),
+                                            binding.mtu().min(dest.path_mtu.local_mtu()),
                                         );
                                     }
                                     match change {
@@ -1429,12 +1515,14 @@ async fn run_datagram_session(
                             Err(err) => break err,
                         };
                         let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
+                        let eff_mtu = binding.mtu().min(role_local_mtu(&role));
                         let _ = send_e2e_control(
                             &binding,
                             remote_cid,
                             &mut tx,
                             e2e_dg::DG_RENEW_OK,
                             &encode_renew_ok_payload(id, rem_ms),
+                            eff_mtu,
                         );
                     }
                     Err(err) if err.is_retryable() => {
@@ -1463,6 +1551,7 @@ async fn run_datagram_session(
                             renewal_id,
                             credential,
                         } => {
+                            let eff_mtu = binding.mtu().min(orig.path_mtu.local_mtu());
                             if let Err(err) = send_origin_dg_renewal(
                                 &binding,
                                 remote_cid,
@@ -1471,6 +1560,7 @@ async fn run_datagram_session(
                                 &credential,
                                 &mut tx,
                                 &mut orig.hops,
+                                eff_mtu,
                             ) {
                                 if !err.is_retryable() {
                                     break err;
@@ -1493,12 +1583,14 @@ async fn run_datagram_session(
                     let now = clock.now();
                     // 1. Poll E2E MTU reporter retries.
                     if let Some((epoch, mtu)) = e2e_mtu_reporter.poll_retry(now) {
+                        let eff_mtu = binding.mtu().min(role_local_mtu(&role));
                         let _ = send_e2e_control(
                             &binding,
                             remote_cid,
                             &mut tx,
                             e2e_dg::DG_MTU,
                             &encode_mtu_payload(epoch, mtu),
+                            eff_mtu,
                         );
                     }
                     // 2. Poll Originator RenewalDriver actions.
@@ -1589,6 +1681,7 @@ async fn run_datagram_session(
                                             .renewal_retries
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
+                                    let eff_mtu = binding.mtu().min(orig.path_mtu.local_mtu());
                                     if let Err(err) = send_origin_dg_renewal(
                                         &binding,
                                         remote_cid,
@@ -1597,6 +1690,7 @@ async fn run_datagram_session(
                                         &credential,
                                         &mut tx,
                                         &mut orig.hops,
+                                        eff_mtu,
                                     ) {
                                         if !err.is_retryable() {
                                             fatal_err = Some(err);
@@ -1628,10 +1722,12 @@ async fn run_datagram_session(
 
     // Teardown per Spec §6.5:
     // Best-effort (50 ms) e2e::DG_CLOSE(reason), plus (if Origin) hop::DG_CLOSE(reason) N-1..0.
+    let eff_mtu = binding.mtu().min(role_local_mtu(&role));
     let err_bytes = encode_wire_error_bytes(&terminal_reason);
-    if let Ok(mut close_pkt) = build_e2e_packet(&mut tx, e2e_dg::DG_CLOSE, &err_bytes, remote_cid) {
-        let _ = &mut close_pkt;
-        binding.send_best_effort(close_pkt).await;
+    if let Ok(close_pkt) = build_e2e_packet(&mut tx, e2e_dg::DG_CLOSE, &err_bytes, remote_cid) {
+        binding
+            .send_best_effort_kind(close_pkt, PadFrameKind::E2eControl, eff_mtu)
+            .await;
     }
 
     if let DatagramSessionRole::Origin(orig) = &mut role {
@@ -1646,7 +1742,9 @@ async fn run_datagram_session(
                     cid: remote_cid,
                 }
                 .encode_packet(&sealed);
-                binding.send_best_effort(pkt).await;
+                binding
+                    .send_best_effort_kind(pkt, PadFrameKind::HopControl, eff_mtu)
+                    .await;
             }
         }
         let outcome = if terminal_reason == CoreError::Closed {
@@ -1655,6 +1753,14 @@ async fn run_datagram_session(
             PathOutcome::Failed(terminal_reason)
         };
         scope.path_source.report_outcome(orig.path_id, outcome);
+    }
+}
+
+#[inline]
+fn role_local_mtu(role: &DatagramSessionRole) -> u16 {
+    match role {
+        DatagramSessionRole::Origin(orig) => orig.path_mtu.local_mtu(),
+        DatagramSessionRole::Destination(dest) => dest.path_mtu.local_mtu(),
     }
 }
 
@@ -1710,14 +1816,16 @@ fn send_e2e_control(
     tx: &mut DatagramTx,
     opcode: u8,
     body: &[u8],
+    effective_mtu: u16,
 ) -> Result<(), CoreError> {
     let pkt = build_e2e_packet(tx, opcode, body, remote_cid)?;
-    match binding.send_now(pkt) {
+    match binding.send_now_kind(pkt, PadFrameKind::E2eControl, effective_mtu) {
         Ok(()) | Err(CoreError::WouldBlock) => Ok(()),
         Err(err) => Err(err),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_origin_dg_renewal(
     binding: &Binding,
     remote_cid: Cid,
@@ -1726,12 +1834,18 @@ fn send_origin_dg_renewal(
     credential: &Credential,
     tx: &mut DatagramTx,
     hops: &mut [(PublicKey, String, ControlCipher)],
+    effective_mtu: u16,
 ) -> Result<(), CoreError> {
     let payload = encode_renew_payload(renewal_id, credential.as_bytes())?;
     match slot {
-        RenewalSlot::Endpoint => {
-            send_e2e_control(binding, remote_cid, tx, e2e_dg::DG_RENEW, &payload)
-        }
+        RenewalSlot::Endpoint => send_e2e_control(
+            binding,
+            remote_cid,
+            tx,
+            e2e_dg::DG_RENEW,
+            &payload,
+            effective_mtu,
+        ),
         RenewalSlot::Hop(i) => {
             let ttl = u8::try_from(i).map_err(|_| CoreError::Malformed)?;
             let sealed = hops
@@ -1745,7 +1859,7 @@ fn send_origin_dg_renewal(
                 cid: remote_cid,
             }
             .encode_packet(&sealed);
-            match binding.send_now(pkt) {
+            match binding.send_now_kind(pkt, PadFrameKind::HopControl, effective_mtu) {
                 Ok(()) | Err(CoreError::WouldBlock) => Ok(()),
                 Err(err) => Err(err),
             }
@@ -1762,8 +1876,11 @@ pub(crate) async fn abort_datagram_staged(
     mut hop_ctrls: Vec<ControlCipher>,
 ) {
     let err_bytes = encode_wire_error_bytes(&CoreError::Closed);
+    let eff_mtu = binding.mtu();
     if let Ok(close_pkt) = build_e2e_packet(&mut tx, e2e_dg::DG_CLOSE, &err_bytes, remote_cid) {
-        binding.send_best_effort(close_pkt).await;
+        binding
+            .send_best_effort_kind(close_pkt, PadFrameKind::E2eControl, eff_mtu)
+            .await;
     }
     for (i, ctrl) in hop_ctrls.iter_mut().enumerate().rev() {
         if let (Ok(ttl), Ok(sealed)) = (u8::try_from(i), ctrl.seal(outer::DG_CLOSE, &err_bytes)) {
@@ -1773,7 +1890,9 @@ pub(crate) async fn abort_datagram_staged(
                 cid: remote_cid,
             }
             .encode_packet(&sealed);
-            binding.send_best_effort(pkt).await;
+            binding
+                .send_best_effort_kind(pkt, PadFrameKind::HopControl, eff_mtu)
+                .await;
         }
     }
 }
@@ -1881,7 +2000,7 @@ mod tests {
         //    while 11 other waiters are queued (> 8 batch boundary). Must wake ALL 12 original
         //    waiters and terminate cleanly without looping forever!
         struct ReentrantWaker {
-            q: Arc<PacketQueue>,
+            q: Arc<PacketQueue<PacketBuf>>,
             woken: AtomicUsize,
             reenter: AtomicBool,
         }

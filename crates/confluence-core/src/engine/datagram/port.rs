@@ -20,7 +20,7 @@ use core::future::{Future, poll_fn};
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::constants::{CLOSE_SEND_TIMEOUT, DATAGRAM_MAILBOX_CAP, FWD_HEADER, MAX_SEGMENT};
@@ -32,7 +32,7 @@ use crate::engine::context::{
 use crate::error::CoreError;
 use crate::packet::PacketBuf;
 use crate::protocol::fragment::{
-    FeedOutcome, FragmentBurst, FragmentReassembler, FragmentReceipt, OpeningVerdict,
+    FeedOutcome, FragmentBurst, FragmentKey, FragmentReassembler, FragmentReceipt, OpeningVerdict,
     PreparedFlight,
 };
 use crate::protocol::slab::{SlabHistory, SlabTable};
@@ -40,10 +40,11 @@ use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch, WatchRece
 use crate::runtime::{Clock, MonotonicTime, TaskSpawner};
 use crate::seam::channel::{
     AdmissionAttempt, AdmissionTracker, DatagramIngress, DatagramLink, DatagramLinkExt,
-    IngressDetacher, MtuWatch, TrySendError,
+    IngressDetacher, MtuWatch, PadFrameKind, PadPolicy, TrySendError,
 };
 use crate::stats::{NodeMetrics, ScopeMetrics, should_warn_pow2};
 use crate::types::{Cid, LinkId, Plane, ScopeKid};
+use crate::wire::datagram::{try_wrap_dg_padded, unwrap_dg_padded_in_place};
 use crate::wire::opcodes::outer;
 use crate::wire::setup::{
     ForwardHeader, ParsedSegment, SetupCookieFrame, SetupFragAck, route_cid,
@@ -513,13 +514,25 @@ impl DatagramPort {
     }
 
     /// Allocates a unique bound [`Cid`] and 32-slot circuit mailbox on this port's [`SlabTable`].
-    ///
-    /// Acquires locks strictly in monotonic hierarchy order: Level 3 (`self.state`) -> Level 4
-    /// (`self.slab`) so `bind()` can never invert locks against teardown (R2-DG-01).
+    #[allow(dead_code)]
     pub fn bind(
         self: &Arc<Self>,
         metrics: Option<Arc<ScopeMetrics>>,
     ) -> Result<Binding, CoreError> {
+        self.bind_with_pad_policy(metrics, None)
+    }
+
+    /// Allocates a unique bound [`Cid`] and 32-slot circuit mailbox on this port's [`SlabTable`],
+    /// resolving the effective hop-local [`PadPolicy`] (channel override > scope fallback).
+    ///
+    /// Acquires locks strictly in monotonic hierarchy order: Level 3 (`self.state`) -> Level 4
+    /// (`self.slab`) so `bind()` can never invert locks against teardown (R2-DG-01).
+    pub fn bind_with_pad_policy(
+        self: &Arc<Self>,
+        metrics: Option<Arc<ScopeMetrics>>,
+        scope_pad_policy: Option<Arc<dyn PadPolicy>>,
+    ) -> Result<Binding, CoreError> {
+        let pad_policy = self.link.pad_policy().or(scope_pad_policy);
         let (tx, rx) = async_channel::bounded::<PacketBuf>(DATAGRAM_MAILBOX_CAP);
         let (cid, hold) = {
             let st = lock_unpoisoned(&self.state);
@@ -540,14 +553,102 @@ impl DatagramPort {
             port: Arc::clone(self),
             cid,
             rx,
+            pad_policy,
+            tx_frame_index: AtomicU64::new(0),
             _hold: hold,
         })
     }
 
-    /// Best-effort bounded send (`50 ms`) directly on the underlying link.
-    pub async fn send_best_effort(&self, packet: PacketBuf) {
+    /// Best-effort bounded send (`50 ms`) directly on the underlying link with optional
+    /// hop-local `DG_PADDED` (`0x21`) wrapping (`frame_index = 0`) and in-place `0x21` peel
+    /// recovery if `try_send` returns `MtuTooSmall(bound)` with `inner_len <= bound`.
+    pub async fn send_best_effort_padded(
+        &self,
+        mut packet: PacketBuf,
+        scope_pad_policy: Option<&Arc<dyn PadPolicy>>,
+        kind: PadFrameKind,
+    ) {
+        let inner_len = packet.len();
+        let policy = self.link.pad_policy().or_else(|| scope_pad_policy.cloned());
+        let is_wrapped = if let Some(p) = policy.as_deref() {
+            let req = p.pad_len(kind, 0, inner_len);
+            try_wrap_dg_padded(&mut packet, req, self.link.current_mtu())
+        } else {
+            false
+        };
+        self.send_best_effort_with_peel(packet, inner_len, is_wrapped)
+            .await;
+    }
+
+    /// Bounded `send_ready` + `try_send` best-effort loop (`CLOSE_SEND_TIMEOUT = 50 ms`)
+    /// preserving `TrySendError::packet` for in-place `0x21` peel recovery on `MtuTooSmall`.
+    async fn send_best_effort_with_peel(
+        &self,
+        mut packet: PacketBuf,
+        inner_len: usize,
+        mut is_wrapped: bool,
+    ) {
         let deadline = self.clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
-        let _ = with_deadline(&*self.clock, deadline, self.link.send(packet)).await;
+        let _ = with_deadline(&*self.clock, deadline, async {
+            let mut consecutive_would_block = 0u32;
+            loop {
+                if self.link.send_ready().await.is_err() {
+                    return Ok::<(), CoreError>(());
+                }
+                match self.link.try_send(packet) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError {
+                        error: CoreError::MtuTooSmall(bound),
+                        packet: mut returned,
+                    }) if is_wrapped && inner_len <= usize::from(bound) => {
+                        if unwrap_dg_padded_in_place(&mut returned).is_ok() {
+                            is_wrapped = false;
+                            packet = returned;
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                    Err(TrySendError {
+                        error: CoreError::WouldBlock,
+                        packet: returned,
+                    }) => {
+                        packet = returned;
+                        consecutive_would_block = consecutive_would_block.saturating_add(1);
+                        if consecutive_would_block < 4 {
+                            yield_once().await;
+                        } else {
+                            self.clock.sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Non-blocking stateless setup reply transmit (`SETUP_COOKIE` / `SETUP_FRAG_ACK`) with
+    /// hop-local `DG_PADDED (0x21)` wrapping and one-shot `MtuTooSmall` in-place peel recovery.
+    fn try_send_stateless_setup(&self, mut packet: PacketBuf, policy: Option<&dyn PadPolicy>) {
+        let inner_len = packet.len();
+        let is_wrapped = if let Some(p) = policy {
+            let req = p.pad_len(PadFrameKind::Setup, 0, inner_len);
+            try_wrap_dg_padded(&mut packet, req, self.link.current_mtu())
+        } else {
+            false
+        };
+        if let Err(TrySendError {
+            error: CoreError::MtuTooSmall(bound),
+            packet: mut returned,
+        }) = self.link.try_send(packet)
+        {
+            if is_wrapped
+                && inner_len <= usize::from(bound)
+                && unwrap_dg_padded_in_place(&mut returned).is_ok()
+            {
+                let _ = self.link.try_send(returned);
+            }
+        }
     }
 
     /// Resolves `kid` according to this port's explicit scope list / `node_wide` policy.
@@ -748,7 +849,13 @@ impl DatagramPort {
         retired
     }
 
-    fn dispatch_inbound_packet(self: &Arc<Self>, pkt: PacketBuf) {
+    fn dispatch_inbound_packet(self: &Arc<Self>, mut pkt: PacketBuf) {
+        // Hop-local `DG_PADDED` (`0x21`): peel strictly once in place at ingress (0 heap
+        // allocations, 0 copies) before `route_cid`, `SlabTable`, `FragmentReassembler`,
+        // Transit `TrafficGate`, or session handlers ever inspect the packet.
+        if unwrap_dg_padded_in_place(&mut pkt).is_err() {
+            return;
+        }
         let bytes = pkt.payload();
         let Some(cid) = route_cid(bytes) else {
             return;
@@ -792,9 +899,10 @@ impl DatagramPort {
     fn handle_setup_frag(self: &Arc<Self>, packet: &[u8]) {
         let now = self.clock.now();
         let source_tag = self.link.source_tag();
-        let outcome = {
+        let mut challenge_scope_pad: Option<Arc<dyn PadPolicy>> = None;
+        let (outcome, reack_kid) = {
             let mut reasm = lock_unpoisoned(&self.reassembler);
-            reasm.feed(packet, now, |kid, seg, has_mac2| {
+            let outcome = reasm.feed(packet, now, |kid, seg, has_mac2| {
                 let Some(scope) = self.resolve_scope_for_setup(kid) else {
                     self.record_unknown_scope();
                     return OpeningVerdict::DropMac1;
@@ -813,17 +921,35 @@ impl DatagramPort {
                             .metrics
                             .mac2_challenges_total
                             .fetch_add(1, Ordering::Relaxed);
+                        challenge_scope_pad = scope.pad_policy.clone();
                         OpeningVerdict::Challenge(challenge)
                     }
                     CookieDecision::Verified(_) => OpeningVerdict::Verified,
                 }
-            })
+            });
+            let reack_kid = if let FeedOutcome::ReAck(ack) = outcome {
+                reasm.completed_scope_kid(FragmentKey {
+                    upstream_cid: ack.upstream_cid,
+                    message_id: ack.message_id,
+                })
+            } else {
+                None
+            };
+            (outcome, reack_kid)
         };
 
+        // `self.reassembler` is dropped; resolve fallback `PadPolicy` strictly outside all locks.
         match outcome {
             FeedOutcome::Ignore | FeedOutcome::NeedMore | FeedOutcome::DropMac1 => {}
             FeedOutcome::ReAck(ack) => {
-                let _ = self.link.try_send(PacketBuf::from_payload(&ack.encode()));
+                let scope_pad = reack_kid
+                    .and_then(|kid| self.resolve_scope_for_setup(kid))
+                    .and_then(|sc| sc.pad_policy.clone());
+                let policy = self.link.pad_policy().or(scope_pad);
+                self.try_send_stateless_setup(
+                    PacketBuf::from_payload(&ack.encode()),
+                    policy.as_deref(),
+                );
             }
             FeedOutcome::Challenge {
                 upstream_cid,
@@ -835,7 +961,8 @@ impl DatagramPort {
                     challenge,
                 }
                 .encode();
-                let _ = self.link.try_send(PacketBuf::from_payload(&frame));
+                let policy = self.link.pad_policy().or(challenge_scope_pad);
+                self.try_send_stateless_setup(PacketBuf::from_payload(&frame), policy.as_deref());
             }
             FeedOutcome::Complete { wire, key } => {
                 let receipt = FragmentReceipt::new(Arc::clone(&self.reassembler), key);
@@ -914,6 +1041,8 @@ pub(crate) struct Binding {
     port: Arc<DatagramPort>,
     cid: Cid,
     rx: async_channel::Receiver<PacketBuf>,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
+    tx_frame_index: AtomicU64,
     _hold: OutboundPortHold,
 }
 
@@ -933,9 +1062,17 @@ impl Binding {
         self.port.is_closing()
     }
 
-    /// Discards any queued stale packets from this binding's mailbox before reusing it on retry.
+    /// Resets per-circuit outbound `PadPolicy` `frame_index` back to `0` for cookie-retry attempts.
+    #[inline]
+    pub fn reset_tx_frame_index(&self) {
+        self.tx_frame_index.store(0, Ordering::Relaxed);
+    }
+
+    /// Discards any queued stale packets from this binding's mailbox before reusing it on retry
+    /// and resets `tx_frame_index` to `0` for deterministic cookie-retry indexing.
     pub fn drain_rx(&self) {
         while self.rx.try_recv().is_ok() {}
+        self.reset_tx_frame_index();
     }
 
     #[must_use]
@@ -957,24 +1094,78 @@ impl Binding {
             .map_err(|_| self.port.terminal_err())
     }
 
-    pub fn send_now(&self, packet: PacketBuf) -> Result<(), CoreError> {
-        self.port.link.try_send(packet).map_err(CoreError::from)
+    #[inline]
+    fn maybe_wrap_padded(
+        &self,
+        pkt: &mut PacketBuf,
+        kind: PadFrameKind,
+        effective_mtu: u16,
+    ) -> bool {
+        let Some(policy) = self.pad_policy.as_ref() else {
+            return false;
+        };
+        let idx = self.tx_frame_index.fetch_add(1, Ordering::Relaxed);
+        let req = policy.pad_len(kind, idx, pkt.len());
+        try_wrap_dg_padded(pkt, req, effective_mtu)
+    }
+
+    /// Non-blocking transmit with hop-local `DG_PADDED` (`0x21`) wrapping clamped to
+    /// `effective_mtu`, plus one-shot in-place `0x21` peel-and-retry if `try_send` returns
+    /// `MtuTooSmall(bound)` and `inner_len <= bound`.
+    pub fn send_now_kind(
+        &self,
+        mut packet: PacketBuf,
+        kind: PadFrameKind,
+        effective_mtu: u16,
+    ) -> Result<(), CoreError> {
+        let inner_len = packet.len();
+        let is_wrapped = self.maybe_wrap_padded(&mut packet, kind, effective_mtu);
+        match self.port.link.try_send(packet) {
+            Ok(()) => Ok(()),
+            Err(TrySendError {
+                error: CoreError::MtuTooSmall(bound),
+                packet: mut returned,
+            }) if is_wrapped && inner_len <= usize::from(bound) => {
+                if unwrap_dg_padded_in_place(&mut returned).is_ok() {
+                    self.port.link.try_send(returned).map_err(CoreError::from)
+                } else {
+                    Err(CoreError::MtuTooSmall(bound))
+                }
+            }
+            Err(err) => Err(err.error),
+        }
     }
 
     /// Waits for link send readiness and retries transient [`CoreError::WouldBlock`] until
-    /// accepted, a fatal error occurs, or `deadline` expires (DG-09).
-    pub async fn send_reliable_until(
+    /// accepted, a fatal error occurs, or `deadline` expires (DG-09), wrapping `DG_PADDED`
+    /// (`0x21`) at most once before the retry loop and recovering from `MtuTooSmall(bound)`
+    /// via in-place `0x21` peel whenever `inner_len <= bound`.
+    pub async fn send_reliable_until_kind(
         &self,
         mut packet: PacketBuf,
+        kind: PadFrameKind,
         clock: &dyn Clock,
         deadline: MonotonicTime,
     ) -> Result<(), CoreError> {
+        let inner_len = packet.len();
+        let mut is_wrapped = self.maybe_wrap_padded(&mut packet, kind, self.mtu());
         with_deadline(clock, deadline, async {
             let mut consecutive_would_block = 0u32;
             loop {
                 self.port.link.send_ready().await?;
                 match self.port.link.try_send(packet) {
                     Ok(()) => return Ok(()),
+                    Err(TrySendError {
+                        error: CoreError::MtuTooSmall(bound),
+                        packet: mut returned,
+                    }) if is_wrapped && inner_len <= usize::from(bound) => {
+                        if unwrap_dg_padded_in_place(&mut returned).is_ok() {
+                            is_wrapped = false;
+                            packet = returned;
+                            continue;
+                        }
+                        return Err(CoreError::MtuTooSmall(bound));
+                    }
                     Err(TrySendError {
                         error: CoreError::WouldBlock,
                         packet: returned,
@@ -994,8 +1185,19 @@ impl Binding {
         .await
     }
 
-    pub async fn send_best_effort(&self, packet: PacketBuf) {
-        self.port.send_best_effort(packet).await;
+    /// Best-effort bounded send (`50 ms`) with hop-local `DG_PADDED` (`0x21`) wrapping clamped
+    /// to `effective_mtu` and in-place `0x21` peel recovery on `MtuTooSmall`.
+    pub async fn send_best_effort_kind(
+        &self,
+        mut packet: PacketBuf,
+        kind: PadFrameKind,
+        effective_mtu: u16,
+    ) {
+        let inner_len = packet.len();
+        let is_wrapped = self.maybe_wrap_padded(&mut packet, kind, effective_mtu);
+        self.port
+            .send_best_effort_with_peel(packet, inner_len, is_wrapped)
+            .await;
     }
 }
 
@@ -1073,7 +1275,9 @@ impl<'a> SetupReplies<'a> {
         let prepared = FragmentBurst::prepare(wire, binding.mtu(), binding.cid())?;
         match prepared {
             PreparedFlight::Single(pkt) => {
-                binding.send_reliable_until(pkt, clock, deadline).await?;
+                binding
+                    .send_reliable_until_kind(pkt, PadFrameKind::Setup, clock, deadline)
+                    .await?;
                 Ok(Self {
                     binding,
                     clock,
@@ -1083,7 +1287,7 @@ impl<'a> SetupReplies<'a> {
             }
             PreparedFlight::Fragmented(burst) => {
                 for frame in burst.frames() {
-                    send_ignoring_would_block(binding, frame.clone())?;
+                    send_ignoring_would_block(binding, frame.clone(), PadFrameKind::Setup)?;
                 }
                 let next_retry = burst.next_retry_deadline(clock.now());
                 Ok(Self {
@@ -1136,7 +1340,11 @@ impl<'a> SetupReplies<'a> {
                     if let Some(ref mut burst) = self.burst {
                         if !burst.is_acked() {
                             for frame in burst.frames() {
-                                send_ignoring_would_block(self.binding, frame.clone())?;
+                                send_ignoring_would_block(
+                                    self.binding,
+                                    frame.clone(),
+                                    PadFrameKind::Setup,
+                                )?;
                             }
                             burst.mark_retry_sent();
                             self.next_retry = burst.next_retry_deadline(self.clock.now());
@@ -1166,8 +1374,12 @@ impl<'a> SetupReplies<'a> {
     }
 }
 
-fn send_ignoring_would_block(binding: &Binding, pkt: PacketBuf) -> Result<(), CoreError> {
-    match binding.send_now(pkt) {
+fn send_ignoring_would_block(
+    binding: &Binding,
+    pkt: PacketBuf,
+    kind: PadFrameKind,
+) -> Result<(), CoreError> {
+    match binding.send_now_kind(pkt, kind, binding.mtu()) {
         Ok(()) | Err(CoreError::WouldBlock) => Ok(()),
         Err(err) => Err(err),
     }

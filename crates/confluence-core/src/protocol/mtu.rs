@@ -196,6 +196,11 @@ impl OriginPathMtu {
     }
 
     #[must_use]
+    pub fn local_mtu(&self) -> u16 {
+        self.legs.first().copied().unwrap_or(0)
+    }
+
+    #[must_use]
     pub const fn max_payload(&self) -> usize {
         (self.effective as usize).saturating_sub(DG_OVERHEAD)
     }

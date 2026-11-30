@@ -528,11 +528,23 @@ impl SetupFragAck {
 
 /// Extracts the inbound datagram dispatch CID per Spec §5.7.1 (`route_cid`).
 ///
-/// Returns `Some(Cid::UNBOUND)` for setup/fragment packets (`0x11`, `0x15`), `Some(cid)` for
-/// bound circuit packets (`0x12..=0x14`, `0x16`, `0x20`, `0x23..=0x27`), and `None` for
-/// reserved, unknown, or truncated packets.
+/// Peels a single non-recursive outer `DG_PADDED` (`0x21`) wrapper if present with zero
+/// heap allocations, then returns `Some(Cid::UNBOUND)` for setup/fragment packets (`0x11`,
+/// `0x15`), `Some(cid)` for bound circuit packets (`0x12..=0x14`, `0x16`, `0x20`, `0x23..=0x27`),
+/// and `None` for reserved, unknown, nested-`0x21`, or truncated packets.
 #[must_use]
 pub fn route_cid(packet: &[u8]) -> Option<Cid> {
+    let &op = packet.first()?;
+    if op == outer::DG_PADDED {
+        let inner = crate::wire::datagram::unwrap_dg_padded_slice(packet)?;
+        return route_cid_inner(inner);
+    }
+    route_cid_inner(packet)
+}
+
+#[inline]
+#[must_use]
+fn route_cid_inner(packet: &[u8]) -> Option<Cid> {
     let &op = packet.first()?;
     if outer::is_reserved(op) {
         return None;
@@ -607,8 +619,31 @@ mod tests {
         assert_eq!(route_cid(&[0x11]), Some(Cid::UNBOUND));
         assert_eq!(route_cid(&[0x15]), Some(Cid::UNBOUND));
 
+        // 0x21 DG_PADDED wraps any valid non-0x21 Datagram frame and strips trailing pad bytes.
+        assert_eq!(
+            route_cid(&[0x21, 0, 0, 2, 0x11, 0x00, 0x00]),
+            Some(Cid::UNBOUND)
+        );
+        assert_eq!(
+            route_cid(&[0x21, 0, 0, 3, 0x20, cb[0], cb[1], cb[2], cb[3], 0, 0, 0]),
+            Some(cid)
+        );
+        assert_eq!(
+            route_cid(&[0x21, 0, 0, 1, 0x23, 0, cb[0], cb[1], cb[2], cb[3], 0]),
+            Some(cid)
+        );
+        assert_eq!(
+            route_cid(&[0x21, 0, 0, 0, 0x12, 0, 0, 0, cb[0], cb[1], cb[2], cb[3]]),
+            Some(cid)
+        );
+        // Malformed 0x21: non-zero byte 1, truncated pad_len, nested 0x21, or invalid inner op.
+        assert_eq!(route_cid(&[0x21, 1, 0, 0, 0x11]), None);
+        assert_eq!(route_cid(&[0x21, 0, 0, 2, 0x11, 0]), None);
+        assert_eq!(route_cid(&[0x21, 0, 0, 0, 0x21, 0, 0, 0, 0x11]), None);
+        assert_eq!(route_cid(&[0x21, 0, 0, 0, 0x30, 0, 0, 0]), None);
+
         // Reserved & stream opcodes -> None
-        for op in [0x21u8, 0x22, 0x30, 0x31, 0x32, 0x33, 0xFF] {
+        for op in [0x22u8, 0x30, 0x31, 0x32, 0x33, 0xFF] {
             assert_eq!(route_cid(&[op, 0, 0, 0, 1, 2, 3, 4]), None);
         }
         assert_eq!(route_cid(&[]), None);

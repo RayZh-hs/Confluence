@@ -5305,3 +5305,1072 @@ fn pr0008_recursive_nested_scope_over_e2e_datagram_link_and_shutdown_drain() {
     assert!(outer_origin.is_drained());
     assert!(outer_dest.is_drained());
 }
+
+// ---------------------------------------------------------------------------
+// PR-0012: Algorithm-Agnostic Opcode-Level Padding (Datagram Plane: 0x21 & 0x02)
+// ---------------------------------------------------------------------------
+
+struct DgRecordingPadPolicy {
+    setup_pad: usize,
+    hop_ctrl_pad: usize,
+    e2e_ctrl_pad: usize,
+    data_pad: usize,
+    calls: Mutex<Vec<(confluence_core::channel::PadFrameKind, u64, usize)>>,
+}
+
+impl DgRecordingPadPolicy {
+    fn new(setup_pad: usize, hop_ctrl_pad: usize, e2e_ctrl_pad: usize, data_pad: usize) -> Arc<Self> {
+        Arc::new(Self {
+            setup_pad,
+            hop_ctrl_pad,
+            e2e_ctrl_pad,
+            data_pad,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn snapshot(&self) -> Vec<(confluence_core::channel::PadFrameKind, u64, usize)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl confluence_core::channel::PadPolicy for DgRecordingPadPolicy {
+    fn pad_len(
+        &self,
+        kind: confluence_core::channel::PadFrameKind,
+        frame_index: u64,
+        wire_len: usize,
+    ) -> usize {
+        self.calls.lock().unwrap().push((kind, frame_index, wire_len));
+        match kind {
+            confluence_core::channel::PadFrameKind::Setup => self.setup_pad,
+            confluence_core::channel::PadFrameKind::HopControl => self.hop_ctrl_pad,
+            confluence_core::channel::PadFrameKind::E2eControl => self.e2e_ctrl_pad,
+            confluence_core::channel::PadFrameKind::Data => self.data_pad,
+        }
+    }
+}
+
+/// Wrapper attaching an explicit `Option<Arc<dyn PadPolicy>>` onto any `DatagramLink`,
+/// preserving the underlying `LinkId` and `source_tag`.
+struct PaddedDatagramLink {
+    inner: Arc<MemoryDatagramLink>,
+    pad: Option<Arc<dyn confluence_core::channel::PadPolicy>>,
+}
+
+impl DatagramLink for PaddedDatagramLink {
+    fn caps(&self) -> ChannelCaps {
+        self.inner.caps()
+    }
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        self.inner.poll_send_ready(cx)
+    }
+    fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+        self.inner.try_send(packet)
+    }
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+        self.inner.poll_recv(cx)
+    }
+    fn source_tag(&self) -> [u8; 16] {
+        self.inner.source_tag()
+    }
+    fn link_id(&self) -> LinkId {
+        self.inner.link_id()
+    }
+    fn pad_policy(&self) -> Option<Arc<dyn confluence_core::channel::PadPolicy>> {
+        self.pad.clone()
+    }
+}
+
+#[derive(Clone)]
+struct PaddedDatagramCarrier {
+    link: Arc<PaddedDatagramLink>,
+}
+
+impl DatagramCarrier for PaddedDatagramCarrier {
+    type Link = Arc<PaddedDatagramLink>;
+    fn caps(&self) -> ChannelCaps {
+        self.link.caps()
+    }
+    async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+        Ok(Arc::clone(&self.link))
+    }
+}
+
+struct SinglePaddedDgListener {
+    rx: async_channel::Receiver<Arc<PaddedDatagramLink>>,
+}
+
+impl DatagramListener for SinglePaddedDgListener {
+    type Link = Arc<PaddedDatagramLink>;
+    async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+        self.rx.recv().await.map_err(|_| CoreError::Closed)
+    }
+}
+
+#[test]
+fn pr0012_datagram_hop_local_dg_padded_multihop_locality_and_cookie_retry_index() {
+    use confluence_core::auth::{DatagramAction, StreamAction, TrafficGate};
+    use confluence_core::channel::PadFrameKind;
+    use confluence_core::wire::outer;
+    use confluence_core::Direction;
+
+    struct CountingDgGate {
+        ingress: AtomicUsize,
+        egress: AtomicUsize,
+    }
+    impl TrafficGate for CountingDgGate {
+        fn check_datagram(&self, dir: Direction, bytes: usize) -> DatagramAction {
+            match dir {
+                Direction::Ingress => {
+                    self.ingress.fetch_add(bytes, Ordering::SeqCst);
+                }
+                Direction::Egress => {
+                    self.egress.fetch_add(bytes, Ordering::SeqCst);
+                }
+            }
+            DatagramAction::Allow
+        }
+        fn charge_stream(&self, _dir: Direction, _bytes: usize) -> StreamAction {
+            StreamAction::Allow
+        }
+    }
+    struct GatedAuthorizer(Arc<CountingDgGate>);
+    impl Authorizer for GatedAuthorizer {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let g = Arc::clone(&self.0);
+            Box::pin(async move { Ok(Lease::new(Duration::from_secs(60)).with_gate(g)) })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let hop_gate = Arc::new(CountingDgGate {
+        ingress: AtomicUsize::new(0),
+        egress: AtomicUsize::new(0),
+    });
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuthorizer(Arc::clone(&hop_gate))))
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    // Leg 1 (A <-> H0): padded on BOTH ends via `Arc<PaddedDatagramLink>` (proving blanket Arc forwarding!).
+    let a_h0 = shared_datagram_channel(1_500);
+    a_h0.a_faults.set_capture(true);
+    a_h0.b_faults.set_capture(true);
+    let a_pad = DgRecordingPadPolicy::new(120, 80, 90, 140);
+    let h0_pad = DgRecordingPadPolicy::new(100, 70, 80, 110);
+
+    let a_padded = Arc::new(PaddedDatagramLink {
+        inner: Arc::clone(&a_h0.a_link),
+        pad: Some(Arc::clone(&a_pad) as _),
+    });
+    let h0_padded = Arc::new(PaddedDatagramLink {
+        inner: Arc::clone(&a_h0.b_link),
+        pad: Some(Arc::clone(&h0_pad) as _),
+    });
+    let (h0_tx, h0_rx) = async_channel::bounded(1);
+    let _ = h0_tx.try_send(h0_padded);
+
+    // Leg 2 (H0 <-> B): CLEAN unpadded leg!
+    let h0_b = shared_datagram_channel(1_500);
+    h0_b.a_faults.set_capture(true);
+    h0_b.b_faults.set_capture(true);
+
+    origin
+        .register_datagram_carrier("edge", PaddedDatagramCarrier { link: a_padded })
+        .unwrap();
+    let _t0 = hop0
+        .publish_datagram_transit("to-b", static_dg_transit(h0_b.carrier.clone(), b"b".to_vec()))
+        .unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_200, echo).unwrap();
+
+    spawn_scope_dg_listener(&tr, &hop0, SinglePaddedDgListener { rx: h0_rx });
+    spawn_scope_dg_listener(&tr, &dest, h0_b.listener);
+    tr.drive_until_idle();
+
+    // Force SETUP_COOKIE on H0 so Originator exercises cookie retry frame_index reset!
+    hop0.set_under_load(Some(true));
+
+    let mut path = ExplicitPath::direct(1, "edge", b"h0".to_vec());
+    path.hops = vec![HopSpec {
+        peer: hop0.public_key(),
+        target: "to-b".into(),
+    }];
+
+    let dg = tr
+        .spawner
+        .try_block_on(async {
+            let dg = origin
+                .dial_datagram_via(dest.public_key(), "echo", 1_200, path)
+                .await?;
+            for msg in [b"hello-dg-pad-1".as_slice(), b"hello-dg-pad-2".as_slice()] {
+                dg.send(PacketBuf::from_payload(msg))?;
+                let r = dg.recv().await?;
+                assert_eq!(r.payload(), msg);
+            }
+            Ok::<E2eDatagram, CoreError>(dg)
+        })
+        .unwrap()
+        .unwrap();
+    tr.drive_until_idle();
+
+    // 1. Inspect Leg 1 (A -> H0): ALL setup & data packets wrapped in `DG_PADDED (0x21)`,
+    //    clamped `<= 1500`, zero-filled tails, and cookie retry reset `frame_index == 0`!
+    let a_sent = a_h0.a_faults.drain_captured();
+    assert!(a_sent.len() >= 5, "expected initial SETUP_FWD, cookie retry, confirm, 2 data pkts");
+    for pkt in &a_sent {
+        assert!(pkt.len() <= 1_500);
+        assert_eq!(pkt.payload()[0], outer::DG_PADDED);
+        let inner =
+            confluence_core::__conformance::unwrap_dg_padded_slice(pkt.payload()).unwrap();
+        let pad_len = pkt.len() - 4 - inner.len();
+        assert!(pad_len > 0);
+        assert!(
+            pkt.payload()[pkt.len() - pad_len..].iter().all(|&b| b == 0),
+            "0x21 tail pad bytes must be 0x00"
+        );
+        assert_ne!(inner[0], outer::DG_PADDED, "0x21 must never nest");
+    }
+
+    // Verify Originator `PadPolicy` saw TWO `PadFrameKind::Setup` calls BOTH with `frame_index == 0`
+    // (initial SETUP_FWD + cookie-retry SETUP_FWD after `reset_tx_frame_index()`!).
+    let a_calls = a_pad.snapshot();
+    let setup_calls: Vec<_> = a_calls
+        .iter()
+        .filter(|(k, _, _)| *k == PadFrameKind::Setup)
+        .collect();
+    assert_eq!(setup_calls.len(), 2, "expected initial + cookie-retry Setup calls");
+    assert_eq!(setup_calls[0].1, 0);
+    assert_eq!(
+        setup_calls[1].1, 0,
+        "Originator cookie retry MUST reset tx_frame_index to 0"
+    );
+
+    // 2. Inspect Leg 1 (H0 -> A): SETUP_COOKIE, SETUP_OK, and echoed DG_DATA all wrapped in `0x21`!
+    let h0_sent_left = a_h0.b_faults.drain_captured();
+    assert!(
+        h0_sent_left.iter().any(|p| {
+            confluence_core::__conformance::unwrap_dg_padded_slice(p.payload())
+                .map(|inner| inner[0] == 0x14)
+                .unwrap_or(false)
+        }),
+        "H0 SETUP_COOKIE must be 0x21-wrapped on padded leg"
+    );
+    assert!(
+        h0_sent_left.iter().any(|p| {
+            confluence_core::__conformance::unwrap_dg_padded_slice(p.payload())
+                .map(|inner| inner[0] == 0x12)
+                .unwrap_or(false)
+        }),
+        "H0 SETUP_OK must be 0x21-wrapped on padded leg"
+    );
+    assert!(
+        h0_sent_left.iter().all(|p| p.payload()[0] == outer::DG_PADDED && p.len() <= 1_500),
+        "all H0->A packets on padded leg must be 0x21-wrapped <= 1500"
+    );
+
+    // 3. Inspect Leg 2 (CLEAN H0 <-> B): ZERO `0x21` packets in EITHER direction!
+    let h0_to_b = h0_b.a_faults.drain_captured();
+    let b_to_h0 = h0_b.b_faults.drain_captured();
+    assert!(!h0_to_b.is_empty());
+    assert!(!b_to_h0.is_empty());
+    assert!(
+        h0_to_b.iter().all(|p| p.payload()[0] != outer::DG_PADDED),
+        "clean leg H0->B must carry ZERO 0x21 packets"
+    );
+    assert!(
+        b_to_h0.iter().all(|p| p.payload()[0] != outer::DG_PADDED),
+        "clean leg B->H0 must carry ZERO 0x21 packets"
+    );
+
+    // 4. Transit `TrafficGate` and `ScopeStats` MUST match the exact UNWRAPPED `DG_DATA` bytes
+    //    forwarded across clean leg 2 (ZERO `0x21` header or tail bytes counted)!
+    let clean_fwd_bytes: usize = h0_to_b
+        .iter()
+        .filter(|p| p.payload()[0] == 0x20)
+        .map(|p| p.len())
+        .sum();
+    let clean_rev_bytes: usize = b_to_h0
+        .iter()
+        .filter(|p| p.payload()[0] == 0x20)
+        .map(|p| p.len())
+        .sum();
+    assert_eq!(hop_gate.ingress.load(Ordering::SeqCst), clean_fwd_bytes);
+    assert_eq!(hop_gate.egress.load(Ordering::SeqCst), clean_rev_bytes);
+    let h0_stats = hop0.stats();
+    assert_eq!(h0_stats.datagram.bytes_received, clean_fwd_bytes as u64);
+    assert_eq!(h0_stats.datagram.bytes_sent, clean_rev_bytes as u64);
+
+    drop(dg);
+    tr.drive_until_idle();
+}
+
+#[test]
+fn pr0012_datagram_fragmented_setup_single_wrap_and_multiscope_frag_fallback() {
+    use confluence_core::wire::outer;
+    use confluence_core::NoPadding;
+
+    struct LargeCreds;
+    impl CredentialProvider for LargeCreds {
+        fn credential<'a>(
+            &'a self,
+            _req: CredentialRequest<'a>,
+        ) -> BoxFuture<'a, Result<Credential, CoreError>> {
+            Box::pin(async { Ok(Credential::from_slice(&[0xCC; 128]).unwrap()) })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_credentials(Arc::new(LargeCreds))
+        .with_pad_policy(DgRecordingPadPolicy::new(64, 64, 64, 64))
+        .build();
+    // Multi-scope Node: `hop0_padded` has `ScopeBuilder::with_pad_policy`, `hop0_clean` has `None`!
+    let hop0_padded = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .with_pad_policy(DgRecordingPadPolicy::new(80, 80, 80, 80))
+        .build();
+    let hop0_clean = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let hop1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let hop2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let node = Node::builder(tr.runtime.clone()).build();
+    node.add_scope(Arc::clone(&hop0_padded)).unwrap();
+    node.add_scope(Arc::clone(&hop0_clean)).unwrap();
+
+    // Shared UN-PADDED link feeding the multi-scope Node (MTU 1200 -> forces 2+ SETUP_FRAG packets!).
+    let a_node = shared_datagram_channel(1_200);
+    let h0_h1 = shared_datagram_channel(1_200);
+    let h1_h2 = shared_datagram_channel(1_200);
+    let h2_b = shared_datagram_channel(1_200);
+
+    let hop0_t = "transit-target-hop-zero-long-name-padding-to-exceed-1200-bytes-aa";
+    let hop1_t = "transit-target-hop-one-long-name-padding-to-exceed-1200-bytes-bbb";
+    let hop2_t = "transit-target-hop-two-long-name-padding-to-exceed-1200-bytes-ccc";
+    let ep_name = "endpoint-long-name-padding-to-guarantee-setup-fragmentation-ddd";
+
+    // Carrier 1 on origin: `pad = None` -> inherits Origin's scope fallback (`64` B)!
+    origin
+        .register_datagram_carrier("to_node", a_node.carrier.clone())
+        .unwrap();
+    // Carrier 2 on origin: explicit `NoPadding` opt-out overrides scope fallback!
+    let optout_chan = shared_datagram_channel(1_200);
+    optout_chan.a_faults.set_capture(true);
+    let optout_link = Arc::new(PaddedDatagramLink {
+        inner: Arc::clone(&optout_chan.a_link),
+        pad: Some(Arc::new(NoPadding)),
+    });
+    origin
+        .register_datagram_carrier("optout", PaddedDatagramCarrier { link: optout_link })
+        .unwrap();
+
+    let _t0a = hop0_padded
+        .publish_datagram_transit(hop0_t, static_dg_transit(h0_h1.carrier.clone(), b"1".to_vec()))
+        .unwrap();
+    let _t0b = hop0_clean
+        .publish_datagram_transit(hop0_t, static_dg_transit(h0_h1.carrier.clone(), b"1".to_vec()))
+        .unwrap();
+    let _t1 = hop1
+        .publish_datagram_transit(hop1_t, static_dg_transit(h1_h2.carrier.clone(), b"2".to_vec()))
+        .unwrap();
+    let _t2 = hop2
+        .publish_datagram_transit(hop2_t, static_dg_transit(h2_b.carrier.clone(), b"b".to_vec()))
+        .unwrap();
+    let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint(ep_name, 1_152, echo).unwrap();
+
+    let node_srv = Arc::clone(&node);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = node_srv.serve_datagram_listener(a_node.listener).await;
+    }));
+    let _ing_opt = node.attach_datagram(Arc::clone(&optout_chan.b_link)).unwrap();
+    spawn_scope_dg_listener(&tr, &hop1, h0_h1.listener);
+    spawn_scope_dg_listener(&tr, &hop2, h1_h2.listener);
+    spawn_scope_dg_listener(&tr, &dest, h2_b.listener);
+    tr.drive_until_idle();
+
+    let make_path = |id: u64, chan: &str, hop0_pk: PublicKey| {
+        let mut p = ExplicitPath::direct(id, chan, b"h0".to_vec());
+        p.hops = vec![
+            HopSpec {
+                peer: hop0_pk,
+                target: hop0_t.into(),
+            },
+            HopSpec {
+                peer: hop1.public_key(),
+                target: hop1_t.into(),
+            },
+            HopSpec {
+                peer: hop2.public_key(),
+                target: hop2_t.into(),
+            },
+        ];
+        p
+    };
+
+    // Part A: Oversized fragmented dial to `hop0_padded` — drop initial 2-packet burst so
+    // Originator retransmits at 150 ms; verify single-wrap on BOTH initial & retry bursts,
+    // `precheck_datagram_setup` accepts 0x21-wrapped frag 0, and `hop0_padded` replies 0x21-padded!
+    a_node.a_faults.set_capture(true);
+    a_node.b_faults.set_capture(true);
+    a_node.a_faults.drop_next(2);
+
+    let dg_a = run_with_clock(
+        &tr,
+        origin.dial_datagram_via(
+            dest.public_key(),
+            ep_name,
+            1_152,
+            make_path(1, "to_node", hop0_padded.public_key()),
+        ),
+        Duration::from_millis(50),
+        40,
+    )
+    .unwrap();
+
+    let sent_a = a_node.a_faults.drain_captured();
+    let recv_a = a_node.b_faults.drain_captured();
+    let mut frag_seen = 0usize;
+    let mut padded_frag0: Option<PacketBuf> = None;
+    let mut padded_short_frag = false;
+    for pkt in &sent_a {
+        assert!(pkt.len() <= 1_200, "fragment burst must never exceed 1200 B MTU");
+        if pkt.payload()[0] == outer::DG_PADDED {
+            let inner =
+                confluence_core::__conformance::unwrap_dg_padded_slice(pkt.payload()).unwrap();
+            let pad_len = pkt.len() - 4 - inner.len();
+            assert_ne!(inner[0], outer::DG_PADDED, "retry burst must NEVER double-wrap 0x21");
+            if inner[0] == 0x15 {
+                frag_seen += 1;
+                if inner[1] == 0 {
+                    padded_frag0 = Some(pkt.clone());
+                } else if pad_len > 0 {
+                    padded_short_frag = true;
+                }
+            }
+        } else if pkt.payload()[0] == 0x15 {
+            frag_seen += 1;
+            if pkt.payload()[1] == 0 && padded_frag0.is_none() {
+                padded_frag0 = Some(pkt.clone());
+            }
+        }
+    }
+    assert!(frag_seen >= 4, "expected >= 2 initial + >= 2 retry SETUP_FRAG packets");
+    assert!(padded_short_frag, "short final SETUP_FRAG must be 0x21-wrapped");
+
+    // `precheck_datagram_setup` accepts 0x21-wrapped frag 0 on BOTH ScopeInstance & Node,
+    // and rejects nested 0x21!
+    let f0_a = padded_frag0.expect("expected captured frag 0");
+    let mut f0_a_wrapped = f0_a.clone();
+    if f0_a_wrapped.payload()[0] != outer::DG_PADDED {
+        confluence_core::__conformance::wrap_dg_padded(&mut f0_a_wrapped, 16).unwrap();
+    }
+    assert!(hop0_padded.precheck_datagram_setup(f0_a_wrapped.payload()));
+    assert!(node.precheck_datagram_setup(f0_a_wrapped.payload()));
+    let mut nested = f0_a_wrapped.clone();
+    nested
+        .prepend_mut(4)
+        .unwrap()
+        .copy_from_slice(&[outer::DG_PADDED, 0, 0, 0]);
+    assert!(!hop0_padded.precheck_datagram_setup(nested.payload()));
+    assert!(!node.precheck_datagram_setup(nested.payload()));
+
+    // Verify `hop0_padded`'s `SETUP_FRAG_ACK` (0x16) and `SETUP_OK` (0x12) used Scope A fallback `0x21`!
+    assert!(
+        recv_a.iter().any(|p| {
+            p.payload()[0] == outer::DG_PADDED
+                && confluence_core::__conformance::unwrap_dg_padded_slice(p.payload())
+                    .map(|i| i[0] == 0x16)
+                    .unwrap_or(false)
+        }),
+        "hop0_padded SETUP_FRAG_ACK must use ScopeBuilder fallback 0x21"
+    );
+
+    // Part B: Duplicate frag 0 replay on `hop0_padded` -> `FragmentReassembler` `ReAck` uses
+    // `completed_scope_kid` -> `0x21`-wrapped `SETUP_FRAG_ACK`!
+    let _ = a_node.b_faults.drain_captured();
+    a_node.a_link.try_send(f0_a.clone()).unwrap();
+    tr.drive_until_idle();
+    let reack_a = a_node.b_faults.drain_captured();
+    assert!(
+        reack_a.iter().any(|p| {
+            p.payload()[0] == outer::DG_PADDED
+                && confluence_core::__conformance::unwrap_dg_padded_slice(p.payload())
+                    .map(|i| i[0] == 0x16)
+                    .unwrap_or(false)
+        }),
+        "FragmentReassembler ReAck on padded Scope A MUST be 0x21-wrapped via completed_scope_kid"
+    );
+
+    // Part C: Same multi-scope link dialing `hop0_clean` via `optout` (`NoPadding`) channel ->
+    // ZERO `0x21` from Originator (opt-out works!) AND ZERO `0x21` on `hop0_clean`'s `ReAck`!
+    optout_chan.b_faults.set_capture(true);
+    let dg_b = run_with_clock(
+        &tr,
+        origin.dial_datagram_via(
+            dest.public_key(),
+            ep_name,
+            1_152,
+            make_path(2, "optout", hop0_clean.public_key()),
+        ),
+        Duration::from_millis(50),
+        40,
+    )
+    .unwrap();
+    let sent_opt = optout_chan.a_faults.drain_captured();
+    let recv_clean = optout_chan.b_faults.drain_captured();
+    assert!(
+        sent_opt.iter().all(|p| p.payload()[0] != outer::DG_PADDED),
+        "NoPadding channel MUST override ScopeBuilder fallback to 0x21-free wire"
+    );
+    assert!(
+        recv_clean.iter().all(|p| p.payload()[0] != outer::DG_PADDED),
+        "hop0_clean on shared Node link MUST emit unpadded replies"
+    );
+    let f0_b = sent_opt
+        .iter()
+        .find(|p| p.payload()[0] == 0x15 && p.payload()[1] == 0)
+        .unwrap()
+        .clone();
+    optout_chan.a_link.try_send(f0_b).unwrap();
+    tr.drive_until_idle();
+    let reack_b = optout_chan.b_faults.drain_captured();
+    assert!(
+        reack_b.iter().any(|p| p.payload()[0] == 0x16),
+        "hop0_clean ReAck must be unpadded 0x16"
+    );
+
+    // Part D: Mid-reassembly `under_load` flip on `hop0_padded` -> `FragmentReassembler`
+    // `Challenge` (`SETUP_COOKIE`) uses stack-captured Scope A fallback `0x21`!
+    let cap_chan = shared_datagram_channel(1_200);
+    cap_chan.a_faults.set_capture(true);
+    let cap_link = Arc::new(PaddedDatagramLink {
+        inner: Arc::clone(&cap_chan.a_link),
+        pad: Some(Arc::new(NoPadding)),
+    });
+    origin
+        .register_datagram_carrier("cap", PaddedDatagramCarrier { link: cap_link })
+        .unwrap();
+    let o_bg = Arc::clone(&origin);
+    let d_pk = dest.public_key();
+    let ep_owned = ep_name.to_owned();
+    let cap_path = make_path(3, "cap", hop0_padded.public_key());
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = o_bg.dial_datagram_via(d_pk, &ep_owned, 1_152, cap_path).await;
+    }));
+    tr.drive_until_idle();
+    let frags: Vec<PacketBuf> = cap_chan
+        .a_faults
+        .drain_captured()
+        .into_iter()
+        .filter(|p| !p.is_empty() && p.payload()[0] == 0x15)
+        .collect();
+    assert!(frags.len() >= 2);
+
+    let mid_chan = shared_datagram_channel(1_200);
+    mid_chan.b_faults.set_capture(true);
+    let _ing_mid = node.attach_datagram(Arc::clone(&mid_chan.b_link)).unwrap();
+    mid_chan.a_link.try_send(frags[0].clone()).unwrap();
+    tr.drive_until_idle();
+    hop0_padded.set_under_load(Some(true));
+    for f in &frags[1..] {
+        mid_chan.a_link.try_send(f.clone()).unwrap();
+    }
+    tr.drive_until_idle();
+    let challenge_replies = mid_chan.b_faults.drain_captured();
+    assert!(
+        challenge_replies.iter().any(|p| {
+            p.payload()[0] == outer::DG_PADDED
+                && confluence_core::__conformance::unwrap_dg_padded_slice(p.payload())
+                    .map(|i| i[0] == 0x14)
+                    .unwrap_or(false)
+        }),
+        "mid-reassembly FragmentReassembler Challenge on padded Scope A MUST be 0x21-wrapped"
+    );
+
+    drop(dg_a);
+    drop(dg_b);
+    tr.drive_until_idle();
+}
+
+#[test]
+fn pr0012_datagram_stale_mtu_blackhole_setup_mtu_recovery_and_low_headroom() {
+    use confluence_core::wire::outer;
+
+    /// Link wrapper whose `caps()` / `current_mtu()` stays stale at `reported_mtu` while
+    /// `try_send()` rejects any packet exceeding `enforced_cap` with `MtuTooSmall(enforced_cap)`!
+    struct StaleMtuLink {
+        inner: Arc<MemoryDatagramLink>,
+        id: LinkId,
+        reported_mtu: u16,
+        enforced_cap: AtomicUsize,
+        pad: Option<Arc<dyn confluence_core::channel::PadPolicy>>,
+    }
+    impl DatagramLink for StaleMtuLink {
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(self.reported_mtu, false)
+        }
+        fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+            self.inner.poll_send_ready(cx)
+        }
+        fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+            let cap = self.enforced_cap.load(Ordering::Acquire);
+            if packet.len() > cap {
+                return Err(TrySendError::new(CoreError::MtuTooSmall(cap as u16), packet));
+            }
+            self.inner.try_send(packet)
+        }
+        fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+            self.inner.poll_recv(cx)
+        }
+        fn source_tag(&self) -> [u8; 16] {
+            self.inner.source_tag()
+        }
+        fn link_id(&self) -> LinkId {
+            self.id
+        }
+        fn pad_policy(&self) -> Option<Arc<dyn confluence_core::channel::PadPolicy>> {
+            self.pad.clone()
+        }
+    }
+    #[derive(Clone)]
+    struct StaleCarrier(Arc<StaleMtuLink>);
+    impl DatagramCarrier for StaleCarrier {
+        type Link = Arc<StaleMtuLink>;
+        fn caps(&self) -> ChannelCaps {
+            self.0.caps()
+        }
+        async fn open_link(&self, _locator: &[u8]) -> Result<Self::Link, CoreError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    // Part A: Setup/confirm `MtuTooSmall(bound)` in-place `0x21` peel recovery (`inner_len <= bound`)
+    //         AND stale `link.current_mtu()` steady-state blackhole prevention across 2 hops!
+    {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+
+        let leg1 = shared_datagram_channel(1_500);
+        let leg2 = shared_datagram_channel(1_500);
+        let heavy_pad = DgRecordingPadPolicy::new(500, 500, 500, 500);
+
+        // Leg 1 reports stale `1400` MTU but enforces `1280` cap on BOTH sides (so setup packets
+        // + 500 B pad > 1280 trigger `MtuTooSmall(1280)` in-place `0x21` peel recovery!).
+        let a_stale = Arc::new(StaleMtuLink {
+            inner: Arc::clone(&leg1.a_link),
+            id: LinkId::allocate(),
+            reported_mtu: 1_400,
+            enforced_cap: AtomicUsize::new(1_280),
+            pad: Some(Arc::clone(&heavy_pad) as _),
+        });
+        let h0_in_stale = Arc::new(StaleMtuLink {
+            inner: Arc::clone(&leg1.b_link),
+            id: LinkId::allocate(),
+            reported_mtu: 1_400,
+            enforced_cap: AtomicUsize::new(1_280),
+            pad: Some(Arc::clone(&heavy_pad) as _),
+        });
+        let h0_out_stale = Arc::new(StaleMtuLink {
+            inner: Arc::clone(&leg2.a_link),
+            id: LinkId::allocate(),
+            reported_mtu: 1_400,
+            enforced_cap: AtomicUsize::new(1_280),
+            pad: Some(Arc::clone(&heavy_pad) as _),
+        });
+        let b_in_stale = Arc::new(StaleMtuLink {
+            inner: Arc::clone(&leg2.b_link),
+            id: LinkId::allocate(),
+            reported_mtu: 1_400,
+            enforced_cap: AtomicUsize::new(1_280),
+            pad: Some(Arc::clone(&heavy_pad) as _),
+        });
+
+        origin
+            .register_datagram_carrier("stale", StaleCarrier(Arc::clone(&a_stale)))
+            .unwrap();
+        let _t0 = hop0
+            .publish_datagram_transit(
+                "to-b",
+                static_dg_transit(StaleCarrier(Arc::clone(&h0_out_stale)), b"b".to_vec()),
+            )
+            .unwrap();
+        let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+        let _ep = dest.publish_datagram_endpoint("echo", 1_152, echo).unwrap();
+        let _ing_h0 = hop0.attach_datagram(h0_in_stale).unwrap();
+        let _ing_b = dest.attach_datagram(b_in_stale).unwrap();
+        tr.drive_until_idle();
+
+        let mut path = ExplicitPath::direct(1, "stale", b"h0".to_vec());
+        path.hops = vec![HopSpec {
+            peer: hop0.public_key(),
+            target: "to-b".into(),
+        }];
+
+        // Even with 500 B Setup padding exceeding 1280 B, in-place 0x21 peel recovery succeeds!
+        let dg = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(dest.public_key(), "echo", 1_152, path))
+            .unwrap()
+            .expect("setup + confirm MUST succeed via in-place 0x21 peel on MtuTooSmall(1280)");
+
+        // Trigger a 1260 B datagram (~1290 B wire + 500 B pad > 1280) so Originator, Transit, and
+        // Destination ALL learn the 1280 B live cap despite stale `link.current_mtu() == 1400`!
+        let max_before = dg.max_payload();
+        assert!(max_before >= 1_260);
+        dg.send(PacketBuf::from_payload(&vec![0x42u8; 1_255])).unwrap();
+        tr.drive_until_idle();
+
+        // Now send 1100 B payloads (+ 30 B overhead = 1130 B; + 500 B pad = 1630 B > 1280!):
+        // MUST clamp `0x21` strictly to learned `1280` (NOT stale `1400`!) and echo cleanly!
+        let echo_ok = tr.spawner.try_block_on(async {
+            for seq in 0u8..4 {
+                let payload = vec![0xA0 + seq; 1_100];
+                dg.send(PacketBuf::from_payload(&payload))?;
+                let r = dg.recv().await?;
+                assert_eq!(r.payload(), payload.as_slice());
+            }
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(
+            echo_ok,
+            Some(Ok(())),
+            "steady-state 0x21 MUST clamp to clamped_leg_mtu (1280) without blackholing on stale link MTU (1400)"
+        );
+
+        // Part C: Low-headroom `PacketBuf` (`headroom == 14 < 16`) on `send_padded`:
+        // MUST fall back cleanly to unpadded `0x01` without `InvalidParameter`!
+        leg1.a_faults.set_capture(true);
+        let mut low_hr = PacketBuf::with_capacity(64);
+        low_hr.prepend_mut(50).unwrap();
+    let _ = low_hr.truncate(12);
+        low_hr.payload_mut().copy_from_slice(b"low-headroom");
+        assert_eq!(low_hr.headroom(), 14);
+        let low_ok = tr.spawner.try_block_on(async {
+            dg.send_padded(low_hr, 100)?;
+            let r = dg.recv().await?;
+            assert_eq!(r.payload(), b"low-headroom");
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(low_ok, Some(Ok(())));
+    }
+
+    // Part B: Honest `MtuTooSmall(bound)` propagation when `inner_len > bound`!
+    {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let chan = shared_datagram_channel(1_500);
+        let tiny_cap = Arc::new(StaleMtuLink {
+            inner: Arc::clone(&chan.a_link),
+            id: LinkId::allocate(),
+            reported_mtu: 1_500,
+            enforced_cap: AtomicUsize::new(100),
+            pad: Some(DgRecordingPadPolicy::new(64, 64, 64, 64)),
+        });
+        origin
+            .register_datagram_carrier("tiny", StaleCarrier(tiny_cap))
+            .unwrap();
+        let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
+        let _ep = dest.publish_datagram_endpoint("echo", 1_152, echo).unwrap();
+        let _ing = dest.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+        tr.drive_until_idle();
+
+        let err = tr
+            .spawner
+            .try_block_on(origin.dial_datagram_via(
+                dest.public_key(),
+                "echo",
+                1_152,
+                ExplicitPath::direct(2, "tiny", b"d".to_vec()),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::MtuTooSmall(100),
+            "when inner_len > bound, MtuTooSmall(bound) must propagate honestly"
+        );
+        let _ = outer::DG_PADDED;
+    }
+}
+
+#[test]
+fn pr0012_datagram_e2e_send_padded_unmodified_dest_mtu_drop_and_malformed_drops() {
+    use confluence_core::auth::{DatagramAction, StreamAction, TrafficGate};
+    use confluence_core::constants::{DG_E2E_PAD_HEADER, DG_OVERHEAD};
+    use confluence_core::wire::outer;
+    use confluence_core::Direction;
+
+    struct CountingGate {
+        ingress: AtomicUsize,
+        egress: AtomicUsize,
+    }
+    impl TrafficGate for CountingGate {
+        fn check_datagram(&self, dir: Direction, bytes: usize) -> DatagramAction {
+            match dir {
+                Direction::Ingress => {
+                    self.ingress.fetch_add(bytes, Ordering::SeqCst);
+                }
+                Direction::Egress => {
+                    self.egress.fetch_add(bytes, Ordering::SeqCst);
+                }
+            }
+            DatagramAction::Allow
+        }
+        fn charge_stream(&self, _dir: Direction, _bytes: usize) -> StreamAction {
+            StreamAction::Allow
+        }
+    }
+    struct GatedAuth(Arc<CountingGate>);
+    impl Authorizer for GatedAuth {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let g = Arc::clone(&self.0);
+            Box::pin(async move { Ok(Lease::new(Duration::from_secs(60)).with_gate(g)) })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let dest_gate = Arc::new(CountingGate {
+        ingress: AtomicUsize::new(0),
+        egress: AtomicUsize::new(0),
+    });
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuth(Arc::clone(&dest_gate))))
+        .build();
+
+    let chan = shared_datagram_channel(1_500);
+    chan.a_faults.set_capture(true);
+    chan.b_faults.set_capture(true);
+    origin
+        .register_datagram_carrier("mem", chan.carrier.clone())
+        .unwrap();
+
+    // Unmodified standard `DatagramEchoEndpoint` (ZERO Destination padding wrapper!).
+    let (echo, _, seen_payloads) = DatagramEchoEndpoint::new(&tr);
+    let _ep = dest.publish_datagram_endpoint("echo", 1_152, echo).unwrap();
+    let _ing = dest.attach_datagram(Arc::clone(&chan.b_link)).unwrap();
+    tr.drive_until_idle();
+
+    let dg = tr
+        .spawner
+        .try_block_on(origin.dial_datagram_via(
+            dest.public_key(),
+            "echo",
+            1_152,
+            ExplicitPath::direct(1, "mem", b"b".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dg.max_payload(), 1_500 - DG_OVERHEAD);
+    let _ = chan.a_faults.drain_captured();
+
+    // 1. `send_padded` (pad_len = 120), `send_wait_padded` (pad_len = 200), and `send_padded(..., 0)`!
+    let ok1 = tr.spawner.try_block_on(async {
+        dg.send_padded(PacketBuf::from_payload(b"e2e-pad-1"), 120)?;
+        assert_eq!(dg.recv().await?.payload(), b"e2e-pad-1");
+
+        dg.send_wait_padded(PacketBuf::from_payload(b"e2e-pad-2"), 200)
+            .await?;
+        assert_eq!(dg.recv().await?.payload(), b"e2e-pad-2");
+
+        dg.send_padded(PacketBuf::from_payload(b"e2e-plain"), 0)?;
+        assert_eq!(dg.recv().await?.payload(), b"e2e-plain");
+
+        // Oversized payload > max_payload returns MessageTooLarge without closing session!
+        let max = dg.max_payload();
+        assert_eq!(
+            dg.send_padded(PacketBuf::with_payload_len(max + 1), 64),
+            Err(CoreError::MessageTooLarge(max))
+        );
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(ok1, Some(Ok(())));
+
+    let wire_pkts: Vec<PacketBuf> = chan
+        .a_faults
+        .drain_captured()
+        .into_iter()
+        .filter(|p| p.payload()[0] == 0x20)
+        .collect();
+    assert_eq!(wire_pkts.len(), 3);
+    // Packet 0: 9 B payload + 120 total extra bytes (2 B pad_len + 118 B tail) + 30 B DG_OVERHEAD = 159 B!
+    assert_eq!(wire_pkts[0].len(), DG_OVERHEAD + 9 + 120);
+    // Packet 1: 9 B payload + 200 total extra bytes (2 B pad_len + 198 B tail) + 30 B DG_OVERHEAD = 239 B!
+    assert_eq!(wire_pkts[1].len(), DG_OVERHEAD + 9 + 200);
+    // Packet 2 (`pad_len == 0`): standard `0x01`, NO +2 B header -> 9 + 30 = 39 B!
+    assert_eq!(wire_pkts[2].len(), DG_OVERHEAD + 9);
+    let _ = DG_E2E_PAD_HEADER;
+
+    // Destination `TrafficGate` and `ScopeStats` MUST count ONLY the 27 plaintext bytes!
+    let expected_bytes = 9 + 9 + 9;
+    assert_eq!(dest_gate.ingress.load(Ordering::SeqCst), expected_bytes);
+    assert_eq!(dest_gate.egress.load(Ordering::SeqCst), expected_bytes);
+    assert_eq!(dest.stats().datagram.bytes_received, expected_bytes as u64);
+    assert_eq!(dest.stats().datagram.bytes_sent, expected_bytes as u64);
+
+    // 2. Mid-queue live MTU drop (1500 -> 1300) re-clamps queued `send_padded` without spurious MtuTooSmall!
+    // Queue a 1269 B payload with 200 B pad BEFORE dropping MTU to 1300 (new max_payload = 1270,
+    // so `1269 + 2 > 1270` forces automatic fallback to unpadded `0x01`, while a 1000 B + 400 B pad
+    // packet re-clamps pad cleanly to `1270 - 1000 - 2 = 268` B!).
+    let p_edge = vec![0x55u8; 1_269];
+    let p_clamp = vec![0x66u8; 1_000];
+    dg.send_padded(PacketBuf::from_payload(&p_edge), 200).unwrap();
+    dg.send_padded(PacketBuf::from_payload(&p_clamp), 400).unwrap();
+    chan.a_faults.set_mtu(1_300);
+    let ok2 = tr.spawner.try_block_on(async {
+        let r1 = dg.recv().await?;
+        let r2 = dg.recv().await?;
+        assert_eq!(r1.payload(), p_edge.as_slice());
+        assert_eq!(r2.payload(), p_clamp.as_slice());
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(ok2, Some(Ok(())));
+
+    // 3. Inject malformed / nested `0x21` frames on the wire -> silently dropped without closing!
+    let valid_cid = &wire_pkts[0].payload()[1..5];
+    let malformed_21: Vec<Vec<u8>> = vec![
+        vec![outer::DG_PADDED, 0, 0],                              // truncated < 4 B
+        vec![outer::DG_PADDED, 1, 0, 0, 0x20, 0, 0, 0, 0],         // non-zero flags
+        vec![outer::DG_PADDED, 0, 0, 50, 0x20, 0, 0, 0, 0],        // pad_len overflow
+        vec![outer::DG_PADDED, 0, 0, 4, 0, 0, 0, 0],               // empty inner
+        vec![outer::DG_PADDED, 0, 0, 0, outer::DG_PADDED, 0, 0, 0, 0x20], // nested 0x21
+        {
+            // Valid CID, forged ciphertext on 0x20 -> AEAD failure drop
+            let mut v = vec![0x20];
+            v.extend_from_slice(valid_cid);
+            v.extend_from_slice(&[0xEE; 32]);
+            v
+        },
+    ];
+    for raw in malformed_21 {
+        let _ = chan.a_link.try_send(PacketBuf::from_payload(&raw));
+        let _ = chan.b_link.try_send(PacketBuf::from_payload(&raw));
+    }
+    tr.drive_until_idle();
+
+    // Session MUST still be completely healthy after all malformed drops!
+    let ok3 = tr.spawner.try_block_on(async {
+        dg.send_padded(PacketBuf::from_payload(b"survived-malformed"), 64)?;
+        assert_eq!(dg.recv().await?.payload(), b"survived-malformed");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(ok3, Some(Ok(())));
+    drop(dg);
+    tr.drive_until_idle();
+
+    // 4. Unit-level malformed `0x02` E2E body & `seq == 0 && empty` `0x02` suppression parity:
+    //    Build a raw session against `dest`, inject:
+    //    (a) `e2e::DG_DATA_PADDED` with `seq == 0 && empty payload` + 32 B pad -> confirms session
+    //        WITHOUT delivering an empty datagram to `DatagramEchoEndpoint`!
+    //    (b) `e2e::DG_DATA_PADDED` with truncated 1-byte body -> silently dropped!
+    //    (c) `e2e::DG_DATA_PADDED` with `pad_len = 50 > body.len() - 2` -> silently dropped!
+    //    (d) Valid `e2e::DG_DATA_PADDED("after-bad-02")` -> delivered cleanly!
+    {
+        use confluence_core::__conformance::{
+            DatagramRx, DatagramTx, SetupFlightBuilder, SetupFlightParams, e2e_dg,
+            prepend_dg_data_header, strip_dg_data_header,
+        };
+        use confluence_core::Cid;
+        use std::collections::HashMap;
+
+        seen_payloads.lock().unwrap().clear();
+        let orig_kp = ScopeKeypair::generate();
+        let raw_chan = shared_datagram_channel(1_500);
+        let _ing_raw = dest.attach_datagram(Arc::clone(&raw_chan.b_link)).unwrap();
+        let cookies = HashMap::new();
+        let orig_cid = Cid::from_raw(0x0102_0304);
+        let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
+            local: &orig_kp,
+            plane: Plane::Datagram,
+            origin_local_mtu: 1_500,
+            min_mtu: 1_152,
+            upstream_cid: orig_cid,
+            destination: dest.public_key(),
+            endpoint: "echo",
+            dest_credential: b"",
+            hops: &[],
+            cookies: &cookies,
+            wall_time_ms: tr.runtime.wall_time_ms(),
+        })
+        .unwrap();
+        raw_chan
+            .a_link
+            .try_send(PacketBuf::from_payload(&flight))
+            .unwrap();
+        let ok_pkt = tr.spawner.try_block_on(raw_chan.a_link.recv()).unwrap().unwrap();
+        let est = st.finish_setup_ok(ok_pkt.payload()).unwrap();
+        let dest_cid = est.responder_cid;
+
+        let mut tx = DatagramTx::new(est.session_keys.tx_key());
+        let mut rx = DatagramRx::new(est.session_keys.rx_key());
+
+        let send_raw_e2e = |tx: &mut DatagramTx, e2e_op: u8, body: &[u8]| {
+            let mut pkt = PacketBuf::from_payload(body);
+            tx.seal(e2e_op, &mut pkt).unwrap();
+            prepend_dg_data_header(&mut pkt, dest_cid).unwrap();
+            raw_chan.a_link.try_send(pkt).unwrap();
+        };
+
+        // (a) seq == 0 empty `e2e::DG_DATA_PADDED` (`pad_len = 32`, 32 zero bytes, 0 payload bytes):
+        let mut empty_padded = vec![0u8; 2 + 32];
+        empty_padded[0..2].copy_from_slice(&32u16.to_be_bytes());
+        send_raw_e2e(&mut tx, e2e_dg::DG_DATA_PADDED, &empty_padded);
+        tr.drive_until_idle();
+        assert!(
+            seen_payloads.lock().unwrap().is_empty(),
+            "seq == 0 empty e2e::DG_DATA_PADDED MUST confirm session without delivering empty payload"
+        );
+
+        // (b) Truncated 1-byte `e2e::DG_DATA_PADDED` -> silently dropped!
+        send_raw_e2e(&mut tx, e2e_dg::DG_DATA_PADDED, &[0x00]);
+        // (c) Overflowing `pad_len = 50` in 6-byte body -> silently dropped!
+        send_raw_e2e(&mut tx, e2e_dg::DG_DATA_PADDED, &[0, 50, 1, 2, 3, 4]);
+        // (d) Valid `e2e::DG_DATA_PADDED` -> delivered & echoed!
+        let mut valid_padded = Vec::new();
+        valid_padded.extend_from_slice(&16u16.to_be_bytes());
+        valid_padded.extend_from_slice(b"after-bad-02");
+        valid_padded.resize(valid_padded.len() + 16, 0);
+        send_raw_e2e(&mut tx, e2e_dg::DG_DATA_PADDED, &valid_padded);
+
+        let reply = tr.spawner.try_block_on(raw_chan.a_link.recv()).unwrap().unwrap();
+        let mut r_pkt = reply;
+        let got_cid = strip_dg_data_header(&mut r_pkt).unwrap();
+        assert_eq!(got_cid, orig_cid);
+        let (_r_seq, r_op) = rx.open(&mut r_pkt).unwrap();
+        assert_eq!(r_op, e2e_dg::DG_DATA);
+        assert_eq!(r_pkt.payload(), b"after-bad-02");
+        assert_eq!(
+            seen_payloads.lock().unwrap().as_slice(),
+            &[b"after-bad-02".to_vec()]
+        );
+    }
+
+    origin.begin_shutdown();
+    dest.begin_shutdown();
+    tr.drive_until_idle();
+    assert!(origin.is_drained());
+    assert!(dest.is_drained());
+}

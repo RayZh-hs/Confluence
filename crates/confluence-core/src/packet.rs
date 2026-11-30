@@ -396,6 +396,54 @@ impl PacketBuf {
         }
     }
 
+    /// Appends `pad_len` explicit zero bytes (`0x00`) at `self.tail` while ensuring at least
+    /// `min_tailroom` trailing bytes remain after the padded payload.
+    ///
+    /// - Fast path (`self.tailroom() >= pad_len + min_tailroom`): performs **zero heap
+    ///   allocations**, explicitly zeroes `self.buf[self.tail..self.tail + pad_len]` (preventing
+    ///   stale residue leaks on reused `reset()` / `strip_tail()` buffers), and advances `self.tail`.
+    /// - Reallocation path: grows the backing buffer while keeping `self.head` unchanged.
+    ///   If `self.is_sensitive()`, copies active payload into a fresh zero-initialized buffer,
+    ///   explicitly calls `self.wipe_sensitive()` on the old backing buffer BEFORE freeing it,
+    ///   swaps in the new buffer, and sets `self.sensitive_range` to
+    ///   `(old_head < old_tail).then_some((old_head, old_tail))`.
+    pub(crate) fn append_zero_pad_preserving_tailroom(
+        &mut self,
+        pad_len: usize,
+        min_tailroom: usize,
+    ) {
+        let needed = pad_len.saturating_add(min_tailroom);
+        if self.tailroom() >= needed {
+            if pad_len > 0 {
+                let new_tail = self.tail + pad_len;
+                self.buf[self.tail..new_tail].fill(0u8);
+                self.tail = new_tail;
+            }
+            return;
+        }
+        let new_total = self.tail.saturating_add(needed);
+        if self.sensitive_range.is_some() {
+            let mut new_buf = vec![0u8; new_total];
+            let old_head = self.head;
+            let old_tail = self.tail;
+            if old_head < old_tail {
+                new_buf[old_head..old_tail].copy_from_slice(&self.buf[old_head..old_tail]);
+            }
+            // Fail-closed zeroization: wipe the old sensitive backing buffer BEFORE freeing it.
+            self.wipe_sensitive();
+            self.buf = new_buf;
+            self.sensitive_range = (old_head < old_tail).then_some((old_head, old_tail));
+            self.tail = old_tail + pad_len;
+        } else {
+            self.buf.resize(new_total, 0u8);
+            if pad_len > 0 {
+                let new_tail = self.tail + pad_len;
+                self.buf[self.tail..new_tail].fill(0u8);
+                self.tail = new_tail;
+            }
+        }
+    }
+
     /// Resets cursors back to the default `HEADROOM_BYTES` origin so the backing buffer can be reused.
     ///
     /// Automatically zeroizes any tracked sensitive range before releasing cursors.
@@ -736,5 +784,62 @@ mod tests {
         diff_same_len.mark_payload_sensitive();
         assert_ne!(d, diff_same_len);
         assert_ne!(a, diff_same_len);
+    }
+
+    #[test]
+    fn append_zero_pad_zero_fills_reused_buffer_and_preserves_sensitive_zeroization() {
+        // 1. Reused `reset()` buffer with dirty 0xAA tail residue MUST be explicitly zero-filled
+        //    on the non-reallocating fast path (keeping interior payload pointer identical).
+        let mut reused = PacketBuf::with_capacity(512);
+        reused.spare_payload()[..256].fill(0xAA);
+        reused.advance_payload(256).unwrap();
+        reused.reset();
+        reused.spare_payload()[..8].copy_from_slice(b"PAYLOAD!");
+        reused.advance_payload(8).unwrap();
+        let orig_ptr = reused.payload().as_ptr();
+
+        reused.append_zero_pad_preserving_tailroom(64, TAILROOM_BYTES);
+        assert_eq!(reused.payload().as_ptr(), orig_ptr);
+        assert_eq!(&reused.payload()[..8], b"PAYLOAD!");
+        assert!(
+            reused.payload()[8..].iter().all(|&b| b == 0),
+            "reused PacketBuf fast path MUST zero-fill dirty tail residue"
+        );
+        assert!(reused.tailroom() >= TAILROOM_BYTES);
+
+        // 2. Non-sensitive reallocation path when dirty bytes exist between tail and buf.len().
+        let mut dirty_realloc = PacketBuf::from_payload(b"0123456789ABCDEF");
+        dirty_realloc.truncate(4).unwrap();
+        assert_eq!(dirty_realloc.payload(), b"0123");
+        dirty_realloc.append_zero_pad_preserving_tailroom(128, TAILROOM_BYTES);
+        assert_eq!(&dirty_realloc.payload()[..4], b"0123");
+        assert!(dirty_realloc.payload()[4..].iter().all(|&b| b == 0));
+        assert!(dirty_realloc.tailroom() >= TAILROOM_BYTES);
+
+        // 3. Sensitive reallocation path preserves sensitivity, copies active bytes, and zeroes pad.
+        let mut sens = PacketBuf::from_payload(b"TOP-SECRET-TOKEN");
+        sens.mark_payload_sensitive();
+        assert!(sens.is_sensitive());
+        sens.append_zero_pad_preserving_tailroom(256, TAILROOM_BYTES);
+        assert!(sens.is_sensitive());
+        assert_eq!(&sens.payload()[..16], b"TOP-SECRET-TOKEN");
+        assert!(sens.payload()[16..].iter().all(|&b| b == 0));
+        assert!(sens.tailroom() >= TAILROOM_BYTES);
+        // `into_vec()` still fails closed while sensitive!
+        assert_eq!(sens.clone().into_vec(), Err(CoreError::InvalidParameter));
+        sens.reset();
+        assert!(!sens.is_sensitive());
+        assert!(sens.raw_backing_bytes().iter().all(|&b| b == 0));
+
+        // 4. Truncated-empty sensitive buffer reallocation wipes old sensitive bytes and clears
+        //    `sensitive_range` cleanly (`(head < tail).then_some(...)`).
+        let mut empty_sens = PacketBuf::from_payload(b"WIPED-BEFORE-FREE");
+        empty_sens.mark_payload_sensitive();
+        empty_sens.truncate(0).unwrap();
+        assert!(empty_sens.is_sensitive());
+        empty_sens.append_zero_pad_preserving_tailroom(128, TAILROOM_BYTES);
+        assert!(!empty_sens.is_sensitive());
+        assert!(empty_sens.payload().iter().all(|&b| b == 0));
+        assert!(empty_sens.raw_backing_bytes().iter().all(|&b| b == 0));
     }
 }

@@ -552,12 +552,21 @@ impl HopSetupRewrite {
 /// Stack-only, zero-allocation datagram setup precheck (Spec §8.2.3 & §5.6).
 ///
 /// Validates both unfragmented `SETUP_FWD` (`0x11`) and fragment 0 of `SETUP_FRAG` (`0x15`)
+/// — including when wrapped inside a single non-recursive `DG_PADDED` (`0x21`) hop wrapper —
 /// before delegating `(ScopeKid, encrypted_segment, has_mac2)` to `verify_scope`.
 #[must_use]
 pub fn precheck_datagram_setup_frame(
     wire: &[u8],
     verify_scope: impl FnOnce(ScopeKid, &[u8], bool) -> bool,
 ) -> bool {
+    let wire = if wire.first().copied() == Some(outer::DG_PADDED) {
+        let Some(inner) = crate::wire::datagram::unwrap_dg_padded_slice(wire) else {
+            return false;
+        };
+        inner
+    } else {
+        wire
+    };
     let Some(&op) = wire.first() else {
         return false;
     };

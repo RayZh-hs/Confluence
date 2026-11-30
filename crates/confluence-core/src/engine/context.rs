@@ -26,6 +26,7 @@ use crate::runtime::{Clock, MonotonicTime, Runtime};
 use crate::seam::auth::{
     Authorizer, CredentialProvider, Revocation, RevocationReceiver, RevocationRecvError,
 };
+use crate::seam::channel::PadPolicy;
 use crate::seam::path::PathSource;
 use crate::stats::{NodeMetrics, ScopeMetrics, should_warn_pow2};
 use crate::trust::gate::{AuthGate, AuthLimits};
@@ -383,6 +384,7 @@ pub(crate) struct ScopeCore {
     pub auth_gate: Arc<AuthGate>,
     pub credentials: Arc<dyn CredentialProvider>,
     pub path_source: Arc<dyn PathSource>,
+    pub pad_policy: Option<Arc<dyn PadPolicy>>,
     pub replay: Arc<SetupReplay>,
     pub cookies: Arc<CookieProtector>,
     pub pending: Arc<CloseableSemaphore>,
@@ -410,6 +412,7 @@ impl ScopeCore {
         authorizer: Arc<dyn Authorizer>,
         credentials: Arc<dyn CredentialProvider>,
         path_source: Arc<dyn PathSource>,
+        pad_policy: Option<Arc<dyn PadPolicy>>,
     ) -> Arc<Self> {
         let limits = limits.clamped();
         let auth_limits = auth_limits.clamped();
@@ -457,6 +460,7 @@ impl ScopeCore {
             auth_gate,
             credentials,
             path_source,
+            pad_policy,
             replay,
             cookies,
             pending,
@@ -1105,6 +1109,7 @@ mod tests {
             Arc::new(DenyAllAuthorizer),
             Arc::new(EmptyCredentials),
             Arc::new(NoRoutes),
+            None,
         )
     }
 

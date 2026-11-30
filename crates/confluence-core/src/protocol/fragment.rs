@@ -173,6 +173,7 @@ pub enum FeedOutcome {
 }
 
 struct ActiveAssembly {
+    scope_kid: ScopeKid,
     count: u8,
     stride: usize,
     total: usize,
@@ -188,7 +189,7 @@ struct ActiveAssembly {
 pub struct FragmentReassembler {
     active: HashMap<FragmentKey, ActiveAssembly>,
     allocated_bytes: usize,
-    completed: VecDeque<(FragmentKey, MonotonicTime)>,
+    completed: VecDeque<(FragmentKey, Option<ScopeKid>, MonotonicTime)>,
 }
 
 impl Default for FragmentReassembler {
@@ -224,7 +225,7 @@ impl FragmentReassembler {
         while self
             .completed
             .front()
-            .is_some_and(|&(_, exp)| exp <= now)
+            .is_some_and(|&(_, _, exp)| exp <= now)
         {
             self.completed.pop_front();
         }
@@ -251,7 +252,7 @@ impl FragmentReassembler {
         };
 
         // Rule 3: completed cache hit -> re-ACK fragment 0 without re-running setup.
-        if self.completed.iter().any(|&(k, _)| k == key) {
+        if self.completed.iter().any(|&(k, _, _)| k == key) {
             return if hdr.index == 0 {
                 FeedOutcome::ReAck(SetupFragAck {
                     upstream_cid: hdr.upstream_cid,
@@ -316,7 +317,8 @@ impl FragmentReassembler {
             return FeedOutcome::Ignore;
         }
 
-        match verify_opening(seg.scope_kid(), seg.encrypted, seg.prefix.has_mac2) {
+        let scope_kid = seg.scope_kid();
+        match verify_opening(scope_kid, seg.encrypted, seg.prefix.has_mac2) {
             OpeningVerdict::DropMac1 => return FeedOutcome::DropMac1,
             OpeningVerdict::Challenge(challenge) => {
                 return FeedOutcome::Challenge {
@@ -341,6 +343,7 @@ impl FragmentReassembler {
         self.active.insert(
             key,
             ActiveAssembly {
+                scope_kid,
                 count: hdr.count,
                 stride: payload.len(),
                 total,
@@ -356,19 +359,30 @@ impl FragmentReassembler {
     /// budget exactly once, inserts into the bounded 32-entry FIFO `completed` cache, and returns
     /// the `SETUP_FRAG_ACK` to send.
     pub fn acknowledge(&mut self, key: FragmentKey, now: MonotonicTime) -> SetupFragAck {
-        if let Some(removed) = self.active.remove(&key) {
+        let scope_kid = if let Some(removed) = self.active.remove(&key) {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(removed.total);
-        }
+            Some(removed.scope_kid)
+        } else {
+            None
+        };
         self.expire(now);
         if self.completed.len() >= FRAG_MAX_COMPLETED {
             self.completed.pop_front();
         }
         self.completed
-            .push_back((key, now.saturating_add(SETUP_TIMEOUT)));
+            .push_back((key, scope_kid, now.saturating_add(SETUP_TIMEOUT)));
         SetupFragAck {
             upstream_cid: key.upstream_cid,
             message_id: key.message_id,
         }
+    }
+
+    /// Returns the authenticated [`ScopeKid`] recorded for a completed fragment flight, if any.
+    #[must_use]
+    pub fn completed_scope_kid(&self, key: FragmentKey) -> Option<ScopeKid> {
+        self.completed
+            .iter()
+            .find_map(|&(k, kid, _)| (k == key).then_some(kid).flatten())
     }
 
     /// Abandons a reassembled flight that failed cookie re-check or `Responder::authenticate`:

@@ -15,7 +15,7 @@ use rand_core::OsRng;
 use zeroize::Zeroizing;
 
 use crate::constants::{
-    CREDENTIAL_MAX, MAX_WIRE_LEASE_TTL, ST_OVERHEAD, STREAM_CHUNK,
+    CREDENTIAL_MAX, MAX_CONSECUTIVE_PAD, MAX_WIRE_LEASE_TTL, ST_OVERHEAD, STREAM_CHUNK,
 };
 use crate::crypto::cipher::{ControlCipher, StreamCipher};
 use crate::engine::context::{
@@ -23,8 +23,8 @@ use crate::engine::context::{
     sleep_optional, wait_mtu_below_floor, wait_shutdown, wait_signal, with_deadline,
 };
 use crate::engine::stream::framing::{
-    InboundStreamFrame, PriorityCtrlFrame, StreamFrameReader, StreamWriterHandle, TryWriterSend,
-    WriterDataCmd,
+    InboundStreamFrame, PriorityCtrlFrame, StreamFrameReader, StreamPadState, StreamWriterHandle,
+    TryWriterSend, WriterDataCmd,
 };
 use crate::error::CoreError;
 use crate::protocol::renewal::{
@@ -35,7 +35,7 @@ use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch, WatchRece
 use crate::runtime::{Clock, MonotonicTime};
 use crate::seam::auth::{AuthRequest, CredentialRequest, Lease, StreamAction};
 use crate::seam::channel::{
-    ChannelCaps, IntoStreamHalves, MtuWatch, StreamRead, StreamReadExt, StreamWrite,
+    ChannelCaps, IntoStreamHalves, MtuWatch, PadFrameKind, StreamRead, StreamReadExt, StreamWrite,
     StreamWriteExt,
 };
 use crate::seam::path::PathOutcome;
@@ -55,9 +55,42 @@ const APP_WRITE_CAPACITY: usize = 16;
 const APP_WRITE_CHANNEL_CAPACITY: usize = 64;
 
 enum AppWriteMsg {
-    Data(Vec<u8>, SemaphorePermit),
+    Data {
+        data: Vec<u8>,
+        pad_body_len: Option<usize>,
+        permit: SemaphorePermit,
+    },
     Flush(async_channel::Sender<Result<(), CoreError>>),
     Shutdown(async_channel::Sender<Result<(), CoreError>>),
+}
+
+/// Strictly monotonic Option B buffer-preserving slicing rule for `poll_write_padded` /
+/// `write_padded` (PR-0012 §2):
+///
+/// - `buf_len == 0` -> `(0, None)` (never emits standalone `e2e::ST_PAD`).
+/// - `pad_len == 0` or `max_write_size <= ST_OVERHEAD (19)` -> `(buf_len.min(max_write_size.max(1)), None)`.
+/// - Otherwise:
+///   `n = buf_len.min(max_write_size - ST_OVERHEAD)`,
+///   `pad_wire = pad_len.clamp(ST_OVERHEAD, max_write_size - n)`,
+///   `pad_body_len = pad_wire - ST_OVERHEAD`,
+///   guaranteeing `(19 + n) + (19 + pad_body_len) <= 19 + max_write_size <= min(negotiated_mtu, 16384)`.
+#[inline]
+pub(crate) fn plan_e2e_stream_padded_write(
+    buf_len: usize,
+    pad_len: usize,
+    max_write_size: usize,
+) -> (usize, Option<usize>) {
+    if buf_len == 0 {
+        return (0, None);
+    }
+    let max_w = max_write_size.max(1);
+    if pad_len == 0 || max_w <= ST_OVERHEAD {
+        return (buf_len.min(max_w), None);
+    }
+    let n = buf_len.min(max_w - ST_OVERHEAD);
+    let pad_wire = pad_len.clamp(ST_OVERHEAD, max_w - n);
+    let pad_body_len = pad_wire - ST_OVERHEAD;
+    (n, Some(pad_body_len))
 }
 
 type ReadChunkRx = Pin<Box<async_channel::Receiver<Result<Vec<u8>, CoreError>>>>;
@@ -188,36 +221,27 @@ impl E2eStreamWrite {
         self.max_write_size
     }
 
-    /// Writes some prefix of `buf`.
-    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError> {
-        StreamWriteExt::write(self, buf).await
-    }
-
-    /// Writes all bytes in `buf` (automatically splitting across `max_write_size` records).
-    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError> {
-        StreamWriteExt::write_all(self, buf).await
-    }
-
-    /// Flushes all previously written records through the carrier.
-    pub async fn flush(&mut self) -> Result<(), CoreError> {
-        StreamWriteExt::flush(self).await
-    }
-
-    /// Sends an authenticated end-to-end `ST_FIN` half-close record and flushes it.
-    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
-        StreamWriteExt::shutdown(self).await
-    }
-
-    fn terminal_err(&self) -> CoreError {
-        self.closed_err.borrow_cloned().unwrap_or(CoreError::Closed)
-    }
-}
-
-impl StreamWrite for E2eStreamWrite {
-    fn poll_write(
+    /// Poll-based padded write coalescing some non-empty prefix of `buf` with an encrypted
+    /// end-to-end `e2e::ST_PAD` (`0x12`) record requesting `pad_len` additional E2E wire bytes.
+    ///
+    /// [`StreamWrite::poll_write`] delegates directly to `self.poll_write_padded(cx, buf, 0)`,
+    /// and [`Self::write_padded`] delegates via `core::future::poll_fn`, sharing the exact
+    /// cancellation-safe `pending_permit` state machine with zero extra allocations.
+    ///
+    /// - Returns `Poll::Ready(Ok(0))` without emitting any frame when `buf.is_empty()`.
+    /// - Emits standard unpadded `e2e::ST_DATA` when `pad_len == 0` or
+    ///   `self.max_write_size() <= ST_OVERHEAD`.
+    /// - Otherwise, uses the strictly monotonic buffer-preserving fill rule:
+    ///   `n = buf.len().min(max_write_size - ST_OVERHEAD)`,
+    ///   `pad_wire = pad_len.clamp(ST_OVERHEAD, max_write_size - n)`,
+    ///   `pad_body_len = pad_wire - ST_OVERHEAD`,
+    ///   sealing `[e2e::ST_DATA(buf[..n]) || e2e::ST_PAD(pad_body_len zeros)]` atomically into
+    ///   one outbound `ST_DATA` chunk (`<= min(negotiated_mtu, 16384)`) and returning `Ok(n)`.
+    pub fn poll_write_padded(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
+        pad_len: usize,
     ) -> Poll<Result<usize, CoreError>> {
         if self.shutdown_done
             || self.shutdown_rx.is_some()
@@ -264,8 +288,13 @@ impl StreamWrite for E2eStreamWrite {
             }
         };
 
-        let len = buf.len().min(self.max_write_size.max(1));
-        let msg = AppWriteMsg::Data(buf[..len].to_vec(), permit);
+        let (len, pad_body_len) =
+            plan_e2e_stream_padded_write(buf.len(), pad_len, self.max_write_size);
+        let msg = AppWriteMsg::Data {
+            data: buf[..len].to_vec(),
+            pad_body_len,
+            permit,
+        };
         match self.tx.try_send(msg) {
             Ok(()) => {
                 // Any previous uncompleted flush no longer covers this newly accepted data.
@@ -276,6 +305,45 @@ impl StreamWrite for E2eStreamWrite {
             Err(async_channel::TrySendError::Closed(_)) => Poll::Ready(Err(self.terminal_err())),
             Err(async_channel::TrySendError::Full(_)) => Poll::Ready(Err(CoreError::Busy)),
         }
+    }
+
+    /// Async convenience wrapper around [`Self::poll_write_padded`] via `core::future::poll_fn`.
+    pub async fn write_padded(&mut self, buf: &[u8], pad_len: usize) -> Result<usize, CoreError> {
+        poll_fn(|cx| Pin::new(&mut *self).poll_write_padded(cx, buf, pad_len)).await
+    }
+
+    /// Writes some prefix of `buf`.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError> {
+        StreamWriteExt::write(self, buf).await
+    }
+
+    /// Writes all bytes in `buf` (automatically splitting across `max_write_size` records).
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError> {
+        StreamWriteExt::write_all(self, buf).await
+    }
+
+    /// Flushes all previously written records through the carrier.
+    pub async fn flush(&mut self) -> Result<(), CoreError> {
+        StreamWriteExt::flush(self).await
+    }
+
+    /// Sends an authenticated end-to-end `ST_FIN` half-close record and flushes it.
+    pub async fn shutdown(&mut self) -> Result<(), CoreError> {
+        StreamWriteExt::shutdown(self).await
+    }
+
+    fn terminal_err(&self) -> CoreError {
+        self.closed_err.borrow_cloned().unwrap_or(CoreError::Closed)
+    }
+}
+
+impl StreamWrite for E2eStreamWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        self.poll_write_padded(cx, buf, 0)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
@@ -474,6 +542,21 @@ impl E2eStream {
         self.read.read_exact(buf).await
     }
 
+    /// Poll-based padded write delegating to [`E2eStreamWrite::poll_write_padded`].
+    pub fn poll_write_padded(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>> {
+        Pin::new(&mut self.write).poll_write_padded(cx, buf, pad_len)
+    }
+
+    /// Async convenience wrapper delegating to [`E2eStreamWrite::write_padded`].
+    pub async fn write_padded(&mut self, buf: &[u8], pad_len: usize) -> Result<usize, CoreError> {
+        self.write.write_padded(buf, pad_len).await
+    }
+
     /// Writes some prefix of `buf`.
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError> {
         self.write.write(buf).await
@@ -590,6 +673,7 @@ pub(crate) struct StreamSessionParams {
     pub rx_cipher: StreamCipher,
     pub lease: Arc<LeaseHandle>,
     pub session_permit: SessionPermit,
+    pub pad_state: StreamPadState,
     pub role: StreamSessionRole,
 }
 
@@ -856,6 +940,7 @@ async fn run_stream_session(
         mut rx_cipher,
         lease,
         session_permit: _session_permit,
+        pad_state,
         mut role,
     } = params;
 
@@ -883,6 +968,7 @@ async fn run_stream_session(
         floor,
         Arc::clone(&clock),
         &*scope.runtime.spawner,
+        pad_state,
     );
     let mut outbound = OutboundWriterQueue::new(writer_handle.clone());
 
@@ -899,6 +985,8 @@ async fn run_stream_session(
             let _ = race2(
                 async move {
                     let mut data_seq: u64 = 0;
+                    let mut consecutive_e2e_pad: usize = 0;
+                    let mut reader_received_fin = false;
                     loop {
                         match frame_reader.next_frame(&mut *reader, &mut rx_cipher).await {
                             Ok(InboundStreamFrame::Eof) => {
@@ -921,12 +1009,39 @@ async fn run_stream_session(
                                 }
                             }
                             Ok(InboundStreamFrame::E2eRenew(body)) => {
+                                // Never reset `consecutive_e2e_pad` on renewal frames (PR-0012).
                                 if ctrl_tx.send(InboundCtrlMsg::E2eRenew(body)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(InboundStreamFrame::E2ePad { body_len }) => {
+                                // PR-0012 DoS caps:
+                                // - Forbidden after `e2e::ST_FIN` -> Malformed.
+                                // - `body_len > max_write_size` -> Malformed.
+                                // - `consecutive_e2e_pad > MAX_CONSECUTIVE_PAD (1)` without an
+                                //   intervening non-empty `e2e::ST_DATA` -> Malformed.
+                                consecutive_e2e_pad = consecutive_e2e_pad.saturating_add(1);
+                                if reader_received_fin
+                                    || body_len > max_write_size
+                                    || consecutive_e2e_pad > MAX_CONSECUTIVE_PAD
+                                {
+                                    let _ = ctrl_tx
+                                        .send(InboundCtrlMsg::ReadError {
+                                            after_seq: data_seq,
+                                            err: CoreError::Malformed,
+                                        })
+                                        .await;
                                     break;
                                 }
                             }
                             Ok(InboundStreamFrame::E2eRecord { opcode, body }) => match opcode {
                                 e2e_st::ST_DATA => {
+                                    // Reset `consecutive_e2e_pad` EXCLUSIVELY on non-empty
+                                    // `e2e::ST_DATA` (prior to `ST_FIN`) to block all empty-data
+                                    // and control-frame amplification loops.
+                                    if !reader_received_fin && !body.is_empty() {
+                                        consecutive_e2e_pad = 0;
+                                    }
                                     data_seq = data_seq.saturating_add(1);
                                     if data_tx
                                         .send((data_seq, InboundDataMsg::Data(body)))
@@ -946,6 +1061,7 @@ async fn run_stream_session(
                                             .await;
                                         break;
                                     }
+                                    reader_received_fin = true;
                                     data_seq = data_seq.saturating_add(1);
                                     if data_tx
                                         .send((data_seq, InboundDataMsg::Fin))
@@ -1037,7 +1153,7 @@ async fn run_stream_session(
 
     // Paced TrafficGate delays & non-blocking app/writer states (never stall control frames!).
     let mut delayed_ingress: Option<(Vec<u8>, MonotonicTime)> = None;
-    let mut delayed_egress: Option<(Vec<u8>, SemaphorePermit, MonotonicTime)> = None;
+    let mut delayed_egress: Option<(Vec<u8>, Option<usize>, SemaphorePermit, MonotonicTime)> = None;
     let mut pending_app_read: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
     let mut pending_app_writes: VecDeque<AppWriteMsg> = VecDeque::new();
     let mut pending_fin_ack: Option<UnitResultFut> = None;
@@ -1113,7 +1229,7 @@ async fn run_stream_session(
                 StreamSessionRole::Destination(_) => None,
             };
             let ingress_dl = delayed_ingress.as_ref().map(|(_, dl)| *dl);
-            let egress_dl = delayed_egress.as_ref().map(|(_, _, dl)| *dl);
+            let egress_dl = delayed_egress.as_ref().map(|(_, _, _, dl)| *dl);
             let next_timer = [renewal_dl, ingress_dl, egress_dl]
                 .into_iter()
                 .flatten()
@@ -1614,17 +1730,17 @@ async fn run_stream_session(
                         }
                     }
                     // 2. Check delayed egress write (Destination TrafficGate).
-                    if let Some((_, _, dl)) = &delayed_egress {
+                    if let Some((_, _, _, dl)) = &delayed_egress {
                         if now >= *dl {
-                            if let Some((data, permit, _)) = delayed_egress.take() {
+                            if let Some((data, pad_body_len, permit, _)) = delayed_egress.take() {
                                 if let Err(err) = lease.remaining() {
                                     break err;
                                 }
                                 let len = data.len();
-                                if let Err(err) = seal_and_queue_e2e(
+                                if let Err(err) = seal_and_queue_e2e_data(
                                     &mut tx_cipher,
-                                    e2e_st::ST_DATA,
                                     &data,
+                                    pad_body_len,
                                     &mut e2e_scratch,
                                     &mut outbound,
                                     Some(permit),
@@ -1914,7 +2030,7 @@ async fn run_stream_session(
                         break;
                     };
                     match msg {
-                        AppWriteMsg::Data(_, _permit) => {}
+                        AppWriteMsg::Data { .. } => {}
                         AppWriteMsg::Flush(ack_tx) | AppWriteMsg::Shutdown(ack_tx) => {
                             if sent_fin {
                                 let _ = ack_tx.try_send(Ok(()));
@@ -1931,14 +2047,19 @@ async fn run_stream_session(
                 }
                 if let Some(msg) = pending_app_writes.pop_front() {
                     match msg {
-                        AppWriteMsg::Data(data, permit) => {
+                        AppWriteMsg::Data {
+                            data,
+                            pad_body_len,
+                            permit,
+                        } => {
                             if matches!(role, StreamSessionRole::Destination(_)) {
                                 if let Some(gate) = gate_cache.get(&lease) {
                                     match gate.charge_stream(Direction::Egress, data.len()) {
                                         StreamAction::Allow => {}
                                         StreamAction::Delay(d) => {
                                             let dl = clock.now().saturating_add(d);
-                                            delayed_egress = Some((data, permit, dl));
+                                            delayed_egress =
+                                                Some((data, pad_body_len, permit, dl));
                                             break;
                                         }
                                         StreamAction::Close(err) => {
@@ -1949,10 +2070,10 @@ async fn run_stream_session(
                                 }
                             }
                             let len = data.len();
-                            if let Err(err) = seal_and_queue_e2e(
+                            if let Err(err) = seal_and_queue_e2e_data(
                                 &mut tx_cipher,
-                                e2e_st::ST_DATA,
                                 &data,
+                                pad_body_len,
                                 &mut e2e_scratch,
                                 &mut outbound,
                                 Some(permit),
@@ -2060,7 +2181,7 @@ async fn run_stream_session(
             AppWriteMsg::Flush(tx) | AppWriteMsg::Shutdown(tx) => {
                 let _ = tx.try_send(Err(terminal_reason.clone()));
             }
-            AppWriteMsg::Data(_, _) => {}
+            AppWriteMsg::Data { .. } => {}
         }
     }
     outbound.fail_pending_waiters(&terminal_reason);
@@ -2177,7 +2298,44 @@ fn seal_and_queue_e2e(
     permit: Option<SemaphorePermit>,
 ) -> Result<(), CoreError> {
     tx_cipher.seal_into(opcode, body, scratch)?;
-    outbound.enqueue_data(WriterDataCmd::E2eBytes(scratch.clone()), permit)
+    let pad_kind = if opcode == e2e_st::ST_DATA {
+        PadFrameKind::Data
+    } else {
+        PadFrameKind::E2eControl
+    };
+    outbound.enqueue_data(
+        WriterDataCmd::E2eBytes {
+            raw: scratch.clone(),
+            pad_kind,
+        },
+        permit,
+    )
+}
+
+fn seal_and_queue_e2e_data(
+    tx_cipher: &mut StreamCipher,
+    data: &[u8],
+    pad_body_len: Option<usize>,
+    scratch: &mut Vec<u8>,
+    outbound: &mut OutboundWriterQueue,
+    permit: Option<SemaphorePermit>,
+) -> Result<(), CoreError> {
+    if let Some(pad_len) = pad_body_len {
+        if !tx_cipher.has_capacity(2) {
+            return Err(CoreError::Closed);
+        }
+        tx_cipher.seal_into(e2e_st::ST_DATA, data, scratch)?;
+        tx_cipher.seal_zero_pad_append(pad_len, scratch)?;
+    } else {
+        tx_cipher.seal_into(e2e_st::ST_DATA, data, scratch)?;
+    }
+    outbound.enqueue_data(
+        WriterDataCmd::E2eBytes {
+            raw: scratch.clone(),
+            pad_kind: PadFrameKind::Data,
+        },
+        permit,
+    )
 }
 
 fn initiate_fin(
@@ -2194,7 +2352,13 @@ fn initiate_fin(
     }
     *fin_queued = true;
     tx_cipher.seal_into(e2e_st::ST_FIN, &[], e2e_scratch)?;
-    outbound.enqueue_data(WriterDataCmd::E2eBytes(e2e_scratch.clone()), None)?;
+    outbound.enqueue_data(
+        WriterDataCmd::E2eBytes {
+            raw: e2e_scratch.clone(),
+            pad_kind: PadFrameKind::E2eControl,
+        },
+        None,
+    )?;
     let (fin_tx, fin_rx) = async_channel::bounded::<Result<(), CoreError>>(1);
     outbound.enqueue_data(WriterDataCmd::FlushAck(fin_tx), None)?;
     let wh = outbound.writer().clone();
@@ -2249,22 +2413,28 @@ pub(crate) async fn abort_stream_hops(
     mut writer: Box<dyn StreamWrite>,
     mut hop_ctrls: Vec<ControlCipher>,
     clock: Arc<dyn Clock>,
+    mut pad_state: StreamPadState,
+    current_mtu: u16,
 ) {
     let deadline = clock
         .now()
         .saturating_add(crate::constants::CLOSE_SEND_TIMEOUT);
     let err_bytes = encode_wire_error_bytes(&CoreError::Closed);
+    let mut scratch = Vec::new();
     for (i, ctrl) in hop_ctrls.iter_mut().enumerate().rev() {
         if let (Ok(ttl), Ok(sealed)) = (u8::try_from(i), ctrl.seal(outer::ST_CLOSE, &err_bytes)) {
             let _ = with_deadline(
                 &*clock,
                 deadline,
-                crate::engine::stream::framing::write_hop_control(
+                crate::engine::stream::framing::write_hop_control_padded(
                     &mut *writer,
                     outer::ST_CLOSE,
                     ttl,
                     &sealed,
                     &*clock,
+                    &mut pad_state,
+                    current_mtu,
+                    &mut scratch,
                 ),
             )
             .await;
@@ -2298,5 +2468,233 @@ where
         Either::Left(Either::Left(err)) => Err(err),
         Either::Left(Either::Right(mtu)) => Err(CoreError::MtuTooSmall(mtu)),
         Either::Right(res) => res,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pr0012_write_padded_slicing_monotonicity_and_bounds() {
+        for max_write_size in [1usize, 19, 20, 64, 512, 16_365] {
+            // Empty buffer always returns (0, None).
+            assert_eq!(plan_e2e_stream_padded_write(0, 0, max_write_size), (0, None));
+            assert_eq!(
+                plan_e2e_stream_padded_write(0, 1000, max_write_size),
+                (0, None)
+            );
+
+            let buf_lens = [
+                1usize,
+                100,
+                517,
+                max_write_size.saturating_sub(ST_OVERHEAD).max(1),
+                max_write_size,
+                max_write_size + 500,
+            ];
+            for buf_len in buf_lens {
+                // `pad_len == 0` -> exact unpadded write.
+                assert_eq!(
+                    plan_e2e_stream_padded_write(buf_len, 0, max_write_size),
+                    (buf_len.min(max_write_size), None)
+                );
+                if max_write_size <= ST_OVERHEAD {
+                    assert_eq!(
+                        plan_e2e_stream_padded_write(buf_len, 100, max_write_size),
+                        (buf_len.min(max_write_size), None)
+                    );
+                    continue;
+                }
+
+                let mut prev: Option<(usize, usize, usize)> = None;
+                let mut probe_pads = vec![
+                    1usize,
+                    2,
+                    18,
+                    19,
+                    20,
+                    50,
+                    517,
+                    max_write_size.saturating_sub(buf_len),
+                    max_write_size.saturating_sub(ST_OVERHEAD),
+                    max_write_size.saturating_sub(1),
+                    max_write_size,
+                    max_write_size + 1,
+                    max_write_size + 100,
+                    usize::MAX,
+                ];
+                probe_pads.sort_unstable();
+                probe_pads.dedup();
+                for pad_len in probe_pads {
+                    if pad_len == 0 {
+                        continue;
+                    }
+                    let (n, pad_body_opt) =
+                        plan_e2e_stream_padded_write(buf_len, pad_len, max_write_size);
+                    let pad_body = pad_body_opt.expect("expected Some(pad_body_len)");
+                    let pad_wire = pad_body + ST_OVERHEAD;
+                    let total_wire = (n + ST_OVERHEAD) + pad_wire;
+
+                    assert!((1..=buf_len).contains(&n));
+                    assert!(
+                        total_wire <= max_write_size + ST_OVERHEAD,
+                        "chunk overflow: max_w={max_write_size}, buf={buf_len}, pad={pad_len}, total={total_wire}"
+                    );
+                    if let Some((prev_n, prev_pad_wire, prev_total)) = prev {
+                        assert_eq!(n, prev_n, "n must stay invariant across pad_len >= 1");
+                        assert!(
+                            pad_wire >= prev_pad_wire,
+                            "pad_wire must be monotonic: prev={prev_pad_wire}, now={pad_wire}"
+                        );
+                        assert!(
+                            total_wire >= prev_total,
+                            "total_wire must be monotonic: prev={prev_total}, now={total_wire}"
+                        );
+                    }
+                    prev = Some((n, pad_wire, total_wire));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn pr0012_destination_delayed_egress_preserves_e2e_st_pad_and_excludes_from_gate_and_metrics() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use core::time::Duration;
+
+        use crate::channel::{IntoStreamHalves, StreamReadExt};
+        use crate::constants::ST_HOP_HEADER;
+        use crate::crypto::cipher::{ControlCipher, StreamCipher};
+        use crate::crypto::identity::ScopeKeypair;
+        use crate::host::scope::ScopeInstance;
+        use crate::seam::auth::{DatagramAction, Lease, StreamAction, TrafficGate};
+        use crate::testing::{MemoryStreamPair, TestRuntime};
+        use crate::trust::lease::LeaseHandle;
+        use crate::types::{Direction, Plane};
+        use crate::wire::opcodes::{e2e_st, outer};
+        use crate::wire::stream::StHopHeader;
+
+        struct DelayOnceGate {
+            egress_bytes: AtomicUsize,
+            delayed_once: AtomicBool,
+        }
+        impl TrafficGate for DelayOnceGate {
+            fn check_datagram(&self, _dir: Direction, _bytes: usize) -> DatagramAction {
+                DatagramAction::Allow
+            }
+            fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction {
+                if dir == Direction::Egress {
+                    self.egress_bytes.fetch_add(bytes, Ordering::SeqCst);
+                    if !self.delayed_once.swap(true, Ordering::SeqCst) {
+                        return StreamAction::Delay(Duration::from_millis(20));
+                    }
+                }
+                StreamAction::Allow
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let peer_kp = ScopeKeypair::generate();
+        let gate = Arc::new(DelayOnceGate {
+            egress_bytes: AtomicUsize::new(0),
+            delayed_once: AtomicBool::new(false),
+        });
+        let lease = LeaseHandle::new(
+            peer_kp.public_key(),
+            Lease::new(Duration::from_secs(60)).with_gate(Arc::clone(&gate) as _),
+            Duration::from_secs(60),
+            Arc::clone(&tr.runtime.clock),
+        )
+        .unwrap();
+        let session_permit = dest
+            .core
+            .try_acquire_session(Plane::Stream, crate::types::Role::Destination)
+            .unwrap();
+
+        let pair = MemoryStreamPair::pair(1024);
+        let (mut peer_r, _peer_w) = pair.a.into_halves();
+        let mtu_watch = pair.b.caps().mtu_watch();
+        let (dest_r, dest_w) = pair.b.into_halves();
+
+        let tx_key = [0x11u8; 32];
+        let rx_key = [0x22u8; 32];
+        let ctrl_key = [0x33u8; 32];
+
+        let mut e2e = spawn_stream_session(StreamSessionParams {
+            scope: Arc::clone(&dest.core),
+            peer: peer_kp.public_key(),
+            negotiated_mtu: 1024,
+            floor: 20,
+            reader: Box::new(dest_r),
+            frame_reader: StreamFrameReader::new(),
+            writer: Box::new(dest_w),
+            mtu_watch,
+            tx_cipher: StreamCipher::new(&tx_key),
+            rx_cipher: StreamCipher::new(&rx_key),
+            lease,
+            session_permit,
+            pad_state: StreamPadState::new(None, None),
+            role: StreamSessionRole::Destination(DestStreamMeta {
+                endpoint: "echo".to_owned(),
+                terminal_ctrl: ControlCipher::new(&ctrl_key, &ctrl_key),
+                first_data: None,
+            }),
+        });
+
+        // Issue a padded write on the Destination E2eStream (10 B payload + 200 B E2E pad).
+        let wrote = tr
+            .spawner
+            .try_block_on(e2e.write_padded(b"hello-dest", 200))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wrote, 10);
+        tr.drive_until_idle();
+
+        // Gate must have charged strictly 10 plaintext bytes and deferred emission by 20 ms!
+        assert_eq!(gate.egress_bytes.load(Ordering::SeqCst), 10);
+        assert_eq!(dest.stats().stream.bytes_sent, 0);
+
+        // Advance past the 20 ms delay -> delayed_egress wakes and emits ONE atomic ST_DATA chunk
+        // carrying coalesced `[e2e::ST_DATA("hello-dest") || e2e::ST_PAD(181 B all 0x00)]`!
+        tr.advance_and_drive(Duration::from_millis(25));
+        assert_eq!(gate.egress_bytes.load(Ordering::SeqCst), 10);
+        assert_eq!(dest.stats().stream.bytes_sent, 10);
+
+        let mut peer_rx = StreamCipher::new(&tx_key);
+        let decoded = tr
+            .spawner
+            .try_block_on(async {
+                let mut hdr_raw = [0u8; ST_HOP_HEADER];
+                peer_r.read_exact(&mut hdr_raw).await.unwrap();
+                let hdr = StHopHeader::parse(&hdr_raw).unwrap();
+                assert_eq!(hdr.kind, outer::ST_DATA);
+                assert_eq!(usize::from(hdr.len), (10 + ST_OVERHEAD) + 200);
+                let mut body = vec![0u8; usize::from(hdr.len)];
+                peer_r.read_exact(&mut body).await.unwrap();
+
+                // Record 1: e2e::ST_DATA("hello-dest")
+                let rec1_len = usize::from(u16::from_be_bytes([body[0], body[1]])) + ST_OVERHEAD;
+                let (op1, blen1) = peer_rx.open_in_place(&mut body[..rec1_len]).unwrap();
+                assert_eq!(op1, e2e_st::ST_DATA);
+                assert_eq!(&body[3..3 + blen1], b"hello-dest");
+
+                // Record 2: e2e::ST_PAD(181 B all 0x00)
+                let rem = &mut body[rec1_len..];
+                let rec2_len = usize::from(u16::from_be_bytes([rem[0], rem[1]])) + ST_OVERHEAD;
+                assert_eq!(rec2_len, rem.len());
+                let (op2, blen2) = peer_rx.open_in_place(rem).unwrap();
+                assert_eq!(op2, e2e_st::ST_PAD);
+                assert_eq!(blen2, 200 - ST_OVERHEAD);
+                assert!(rem[3..3 + blen2].iter().all(|&b| b == 0));
+                true
+            })
+            .unwrap();
+        assert!(decoded);
+
+        drop(e2e);
+        tr.drive_until_idle();
     }
 }

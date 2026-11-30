@@ -141,8 +141,8 @@ pub mod channel {
     pub use crate::seam::channel::{
         BoxedStream, ChannelCaps, DatagramAdmission, DatagramCarrier, DatagramIngress,
         DatagramLink, DatagramLinkExt, DatagramListener, IntoStreamHalves, MtuSender, MtuWatch,
-        StreamCarrier, StreamListener, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
-        TrySendError,
+        NoPadding, PadFrameKind, PadPolicy, StreamCarrier, StreamListener, StreamRead,
+        StreamReadExt, StreamWrite, StreamWriteExt, TrySendError,
     };
     pub use crate::types::LinkId;
 }
@@ -185,6 +185,7 @@ pub use crate::error::{CoreError, FailureClass};
 pub use crate::host::{Node, NodeBuilder, NodeLimits, ScopeBuilder, ScopeInstance, WeakNode, WeakScope};
 pub use crate::packet::PacketBuf;
 pub use crate::seam::auth::{DenyAllAuthorizer, EmptyCredentials};
+pub use crate::seam::channel::NoPadding;
 pub use crate::seam::handler::{DynamicTransit, StaticTransit};
 pub use crate::seam::path::NoRoutes;
 pub use crate::trust::{AuthLimits, IntersectAuthorizer, PublishGuard, TransitRevoker};
@@ -243,7 +244,9 @@ pub mod __conformance {
     pub use crate::wire::datagram::{
         DgHopControlHeader, decode_mtu_ack_payload, decode_mtu_payload, decode_renew_ok_payload,
         decode_renew_payload, encode_mtu_ack_payload, encode_mtu_payload, encode_renew_ok_payload,
-        encode_renew_payload, prepend_dg_data_header, rewrite_dg_data_cid, strip_dg_data_header,
+        encode_renew_payload, prepare_dg_data_padded, prepend_dg_data_header, rewrite_dg_data_cid,
+        strip_dg_data_header, try_wrap_dg_padded, unwrap_dg_data_padded_in_place,
+        unwrap_dg_padded_in_place, unwrap_dg_padded_slice, wrap_dg_padded,
     };
     pub use crate::wire::opcodes::{
         StreamOpenStatus, decode_wire_error, decode_wire_error_bytes, e2e_dg, e2e_st,

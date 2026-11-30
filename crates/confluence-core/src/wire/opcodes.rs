@@ -27,6 +27,15 @@ pub mod outer {
     pub const SETUP_FRAG_ACK: u8 = 0x16;
 
     pub const DG_DATA: u8 = 0x20;
+
+    /// Hop-local padded Datagram outer wrapper (`0x21`, Datagram plane only; Spec §5.1).
+    ///
+    /// May wrap an opening [`SETUP_FWD`] or [`SETUP_FRAG`] packet eligible for
+    /// [`crate::ScopeInstance::precheck_datagram_setup`] /
+    /// [`crate::Node::precheck_datagram_setup`] as well as bound-CID Datagram frames.
+    /// Nested `DG_PADDED` is forbidden and silently dropped.
+    pub const DG_PADDED: u8 = 0x21;
+
     pub const DG_CLOSE: u8 = 0x23;
     pub const DG_MTU: u8 = 0x24;
     pub const DG_RENEW: u8 = 0x25;
@@ -34,21 +43,24 @@ pub mod outer {
     pub const DG_MTU_ACK: u8 = 0x27;
 
     pub const ST_DATA: u8 = 0x30;
+    // Crate-private hop-local Stream padding opcode (NOT publicly re-exported because
+    // byte 0 of a new inbound Stream connection MUST remain `SETUP_FWD = 0x11`):
+    pub const ST_PAD: u8 = 0x31;
     pub const ST_CLOSE: u8 = 0x33;
     pub const ST_RENEW: u8 = 0x34;
     pub const ST_RENEW_OK: u8 = 0x35;
 
-    /// Returns `true` for normatively reserved v1 outer opcodes (`0x21`, `0x22`, `0x31`, `0x32`)
+    /// Returns `true` for remaining normatively reserved v1 outer opcodes (`0x22`, `0x32`)
     /// that Core rejects/ignores and outer protocols MUST NOT claim (Spec §5.1).
     #[inline]
     #[must_use]
     pub const fn is_reserved(op: u8) -> bool {
-        matches!(op, 0x21 | 0x22 | 0x31 | 0x32)
+        matches!(op, 0x22 | 0x32)
     }
 
     /// Returns `true` iff `op` is an active v1 Datagram Plane outer frame opcode
-    /// (`0x11..=0x16`, `0x20`, `0x23..=0x27` — the exact opcode domain accepted by Core's
-    /// datagram router, Spec §5.1 & §5.7.1).
+    /// (`0x11..=0x16`, `0x20`, `0x21`, `0x23..=0x27` — the exact opcode domain accepted by
+    /// Core's datagram router, Spec §5.1 & §5.7.1).
     #[inline]
     #[must_use]
     pub const fn is_datagram(op: u8) -> bool {
@@ -61,6 +73,7 @@ pub mod outer {
                 | SETUP_FRAG
                 | SETUP_FRAG_ACK
                 | DG_DATA
+                | DG_PADDED
                 | DG_CLOSE
                 | DG_MTU
                 | DG_RENEW
@@ -70,7 +83,7 @@ pub mod outer {
     }
 
     /// Returns `true` iff `op` is an active v1 Stream Plane outer frame opcode
-    /// (`0x11..=0x14`, `0x30`, `0x33..=0x35`, Spec §5.1 & §5.7.2).
+    /// (`0x11..=0x14`, `0x30`, `0x31`, `0x33..=0x35`, Spec §5.1 & §5.7.2).
     #[inline]
     #[must_use]
     pub const fn is_stream(op: u8) -> bool {
@@ -81,6 +94,7 @@ pub mod outer {
                 | SETUP_ERR
                 | SETUP_COOKIE
                 | ST_DATA
+                | ST_PAD
                 | ST_CLOSE
                 | ST_RENEW
                 | ST_RENEW_OK
@@ -123,6 +137,7 @@ pub mod outer {
 #[allow(dead_code)]
 pub mod e2e_dg {
     pub const DG_DATA: u8 = 0x01;
+    pub const DG_DATA_PADDED: u8 = 0x02;
     pub const DG_CLOSE: u8 = 0x04;
     pub const DG_MTU: u8 = 0x05;
     pub const DG_MTU_ACK: u8 = 0x06;
@@ -132,7 +147,7 @@ pub mod e2e_dg {
     #[inline]
     #[must_use]
     pub const fn is_reserved(op: u8) -> bool {
-        matches!(op, 0x02 | 0x03)
+        op == 0x03
     }
 }
 
@@ -146,13 +161,14 @@ pub mod e2e_st {
     pub const TARGET_DENIED: u8 = 0x04;
     pub const ST_DATA: u8 = 0x10;
     pub const ST_FIN: u8 = 0x11;
+    pub const ST_PAD: u8 = 0x12;
     pub const ST_RENEW: u8 = crate::constants::E2E_ST_RENEW_OPCODE;
     pub const ST_RENEW_OK: u8 = 0x15;
 
     #[inline]
     #[must_use]
     pub const fn is_reserved(op: u8) -> bool {
-        matches!(op, 0x12 | 0x13)
+        op == 0x13
     }
 }
 
@@ -338,25 +354,31 @@ mod tests {
         const _: () = {
             assert!(pub_outer::SETUP_FWD == 0x11);
             assert!(pub_outer::SETUP_FRAG == 0x15);
+            assert!(pub_outer::DG_PADDED == 0x21);
             assert!(pub_outer::is_datagram(pub_outer::SETUP_FWD));
             assert!(pub_outer::is_datagram(pub_outer::SETUP_FRAG));
+            assert!(pub_outer::is_datagram(pub_outer::DG_PADDED));
             assert!(pub_outer::is_datagram(0x16));
             assert!(pub_outer::is_stream(pub_outer::SETUP_FWD));
+            assert!(pub_outer::is_stream(0x31));
             assert!(!pub_outer::is_stream(pub_outer::SETUP_FRAG));
+            assert!(!pub_outer::is_stream(pub_outer::DG_PADDED));
             assert!(!pub_outer::is_stream(0x16));
-            assert!(pub_outer::is_reserved(0x21));
+            assert!(!pub_outer::is_reserved(0x21));
             assert!(pub_outer::is_reserved(0x22));
-            assert!(pub_outer::is_reserved(0x31));
+            assert!(!pub_outer::is_reserved(0x31));
             assert!(pub_outer::is_reserved(0x32));
             assert!(pub_outer::is_core(0x16));
+            assert!(pub_outer::is_core(0x21));
+            assert!(pub_outer::is_core(0x31));
             assert!(!pub_outer::is_core(0x00));
             assert!(!pub_outer::is_core(0x40));
         };
 
         for op in 0u8..=255u8 {
-            let expected_dg = matches!(op, 0x11..=0x16 | 0x20 | 0x23..=0x27);
-            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x33..=0x35);
-            let expected_res = matches!(op, 0x21 | 0x22 | 0x31 | 0x32);
+            let expected_dg = matches!(op, 0x11..=0x16 | 0x20 | 0x21 | 0x23..=0x27);
+            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x31 | 0x33..=0x35);
+            let expected_res = matches!(op, 0x22 | 0x32);
             let expected_core = expected_dg || expected_st || expected_res;
 
             assert_eq!(pub_outer::is_datagram(op), expected_dg, "is_datagram({op:#04x})");
@@ -371,13 +393,34 @@ mod tests {
             }
 
             // `is_datagram(op)` MUST match `route_cid` on an 8-byte probe slice.
-            let probe = [op, 0, 0, 0, 0, 0, 0, 0];
+            // For `DG_PADDED` (`0x21`), byte 4 must hold a valid non-`0x21` inner Datagram opcode.
+            let probe = if op == outer::DG_PADDED {
+                [op, 0, 0, 0, outer::SETUP_FWD, 0, 0, 0]
+            } else {
+                [op, 0, 0, 0, 0, 0, 0, 0]
+            };
             assert_eq!(
                 pub_outer::is_datagram(op),
                 route_cid(&probe).is_some(),
                 "route_cid equivalence failed for {op:#04x}"
             );
         }
+
+        // Verify `DG_PADDED` (`0x21`) routes inner CIDs and rejects invalid/nested inner opcodes.
+        let cid = crate::types::Cid::from_parts(2, 0x00AB_CDEF).unwrap();
+        let cb = cid.raw().to_be_bytes();
+        assert_eq!(
+            route_cid(&[outer::DG_PADDED, 0, 0, 0, outer::DG_DATA, cb[0], cb[1], cb[2], cb[3]]),
+            Some(cid)
+        );
+        assert_eq!(
+            route_cid(&[outer::DG_PADDED, 0, 0, 0, 0x00, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            route_cid(&[outer::DG_PADDED, 0, 0, 0, outer::DG_PADDED, 0, 0, 0, outer::SETUP_FWD]),
+            None
+        );
 
         // Explicit TLS 0x16 & STUN / outer-space assertions.
         assert!(!pub_outer::is_stream(0x15));

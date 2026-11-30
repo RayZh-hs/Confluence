@@ -4,7 +4,7 @@
 | --- | --- |
 | **PR ID** | `PR-0012` |
 | **Title** | Add algorithm-agnostic hop-local and end-to-end opcode-level padding primitives across Stream and Datagram planes |
-| **Status** | `IN REVIEW` |
+| **Status** | `IMPLEMENTED` |
 | **Originating Gap(s)** | Seam 1 (`IntoStreamHalves` / `BoxedStream` / `DatagramLink` / `wire::outer`), `ScopeBuilder`, and Seam 4 (`E2eStream` / `E2eStreamWrite` / `E2eDatagram`): Core strictly rejects trailing bytes and all reserved opcodes (`0x31`, `0x21`, `e2e_st::0x12`, `e2e_dg::0x02`), making both hop-local frame-length obfuscation (without breaking shared-listener demuxing, channel purity, or multi-hop locality) and end-to-end payload padding (without breaking unmodified standard Destination endpoints or single-chunk atomicity) structurally impossible outside Core. |
 | **Breaking Change?** | `No (additive Rust API)` — adds `PadFrameKind`, `PadPolicy`, `NoPadding`, default `None` `pad_policy()` methods on `IntoStreamHalves` and `DatagramLink` (forwarded by `Arc<L>`), `BoxedStream::with_pad_policy`, `ScopeBuilder::with_pad_policy`, `E2eStream{,Write}::{poll_write_padded, write_padded}`, `E2eDatagram::{send_padded, send_wait_padded}`, `wire::outer::DG_PADDED`, and four `constants.rs` bounds. Observable classifier update on pre-1.0 reserved slots: `wire::outer::is_stream(0x31) -> true`, `is_datagram(0x21) -> true`, `is_reserved(0x21 | 0x31) -> false` (`is_core` unchanged for all `0..=255`). |
 | **Wire Compatibility** | `Pre-1.0 (0.1.0) v1 Spec Amendment — Reclaims 4 previously-reserved opcodes (outer 0x31 ST_PAD, outer 0x21 DG_PADDED, e2e_st 0x12 ST_PAD, e2e_dg 0x02 DG_DATA_PADDED); 100% byte-for-byte identical to unamended v1 whenever padding is unused (PadPolicy = None/NoPadding and pad_len == 0).` |
@@ -621,10 +621,10 @@ Starting from a standard `PacketBuf` (`HEADROOM_BYTES = 64`, `TAILROOM_BYTES = 6
 - **Unpadded Byte-for-Byte Regression Gate:**
   - All existing `conformance_stream`, `conformance_datagram`, `conformance_trust_node`, `conformance_setup_timeout`, and `primitives` suites pass with zero unpadded wire drift.
 - **Documentation Updates (Stage 4):**
-  - [ ] Update `docs/core-spec.md` (§3.1, §5.1, §5.7, §5.8, §6.2–§6.5, §7.3, §8.2, §9.1, §10) to record the pre-1.0 reserved-opcode reclamation and `PadPolicy` / padded E2E contracts.
-  - [ ] Update `docs/outer-crate-dev-guide.md` with third-party guidance for `PadPolicy`, per-channel vs. scope precedence, wrapper `pad_policy()` forwarding, `wire::outer::DG_PADDED`, and `poll_write_padded` / `write_padded` / `send_padded`.
+  - [x] Update `docs/core-spec.md` (§3.1, §5.1, §5.7, §5.8, §6.2–§6.5, §7.3, §8.2, §8.3, §9.1, §10) to record the pre-1.0 reserved-opcode reclamation and `PadPolicy` / padded E2E contracts.
+  - [x] Update `docs/outer-crate-dev-guide.md` with third-party guidance for `PadPolicy`, per-channel vs. scope precedence, wrapper `pad_policy()` forwarding, `wire::outer::DG_PADDED`, and `poll_write_padded` / `write_padded` / `send_padded`.
 - **Workspace Gate (Stage 4):**
-  - [ ] `cargo test --workspace` and `cargo clippy --workspace --all-targets` pass cleanly with `--no-default-features` and `--all-features`.
+  - [x] `cargo test --workspace`, `cargo test -p confluence-core --no-default-features` / `--all-features`, `cargo clippy -p confluence-core --all-targets -- -D warnings` (`--no-default-features` and `--all-features`), and `RUSTDOCFLAGS="-D warnings" cargo doc -p confluence-core --no-deps --all-features` pass cleanly with zero warnings or regressions.
 
 ---
 
@@ -663,27 +663,28 @@ Starting from a standard `PacketBuf` (`HEADROOM_BYTES = 64`, `TAILROOM_BYTES = 6
 ### Round 2 (R2)
 
 - **Review Round:** `R2`
-- **Reviewer Verdict:** `PENDING` *(`APPROVE` \| `REVISE` \| `REJECT`)*
-- **Context Isolation Attestation:** `—`
+- **Reviewer Verdict:** `APPROVE`
+- **Context Isolation Attestation:** Confirmed isolated read-only review against `DESIGN.md`, `docs/core-spec.md`, `crates/confluence-core/`, and `docs/core-prs/PR-0012-opcode-level-padding.md` only.
 
 #### Per-Rubric Scores (R2)
 
 | # | Rubric Item | Score (`PASS` / `CONCERN` / `FAIL`) | Notes |
 | --- | --- | --- | --- |
-| 1 | Exact Seam Failure | — | |
-| 2 | Minimal Public API Diff | — | |
-| 3 | Generality Test | — | |
-| 4 | Core Invariant & Spec Audit | — | |
-| 5 | Zero-Privilege Check | — | |
-| 6 | Why Not an Outer Crate | — | |
+| 1 | Exact Seam Failure | `PASS` | Seam 1 and Seam 4 structural walls remain tightly proven. |
+| 2 | Minimal Public API Diff | `PASS` | Monotonic Option B `poll_write_padded`/`write_padded`, `PadPolicy`/`NoPadding`, `wire::outer::DG_PADDED`, and all edge contracts fully specified. |
+| 3 | Generality Test | `PASS` | All three independent third-party archetypes stand cleanly. |
+| 4 | Core Invariant & Spec Audit | `PASS` | All R1 amplification, stale-MTU, headroom, single-wrap, reused-buffer zero-fill, and lock-free multi-scope fallback gaps closed cleanly. |
+| 5 | Zero-Privilege Check | `PASS` | Pure documented public API with zero hidden hooks or `__conformance` reliance. |
+| 6 | Why Not an Outer Crate | `PASS` | All outer-crate alternatives concretely disproved. |
 
-#### Required Revisions / Rejection Rationale (R2)
+#### Non-Blocking Reviewer Notes Applied in Stage 4
 
-- `—`
+1. `DatagramPort::send_best_effort_padded` executes a bounded `send_ready` + `try_send` loop (under `CLOSE_SEND_TIMEOUT = 50 ms`) rather than calling `DatagramLinkExt::send` directly, so `TrySendError::packet` is recovered for in-place `0x21` peel-and-retry on `MtuTooSmall(bound)` (mirrored in `Binding::send_now_kind` as a one-shot peel-and-retry when `is_wrapped && inner_len <= bound`).
+2. `PacketBuf::append_zero_pad_preserving_tailroom` sets `self.sensitive_range = (old_head < old_tail).then_some((old_head, old_tail))` after `self.wipe_sensitive()` on sensitive reallocation so empty sensitive buffers stay strictly consistent with `mark_payload_sensitive()`.
 
 ### Implementation Commit & Verification Notes
 
-- **Implementation Commit / Diff:** `—`
-- **`docs/outer-crate-dev-guide.md` Updated:** `No`
-- **`docs/core-spec.md` Updated:** `No`
-- **Verification (`cargo test --workspace`):** `—`
+- **Implementation Commit / Diff:** Implemented on branch `swarm-core-pr-411c3ee8` across `crates/confluence-core/src/{constants,lib,packet}.rs`, `wire/{opcodes,mod,stream,datagram,setup}.rs`, `crypto/cipher.rs`, `protocol/{setup,mtu,fragment}.rs`, `seam/channel.rs`, `host/scope.rs`, `engine/{context,origin}.rs`, `engine/stream/{framing,mod,serve,splice,session}.rs`, and `engine/datagram/{port,inbound,serve,transit,session}.rs` plus unit, zero-allocation (`tests/primitives.rs`), Stream (`tests/conformance_stream.rs`), and Datagram (`tests/conformance_datagram.rs`) PR-0012 verification suites.
+- **`docs/outer-crate-dev-guide.md` Updated:** `Yes` (§5.1–§5.2, §6.1, §6.4, §7.1, §8, §9).
+- **`docs/core-spec.md` Updated:** `Yes` (§3.1, §5.1, §5.7, §5.8, §6.3–§6.5, §7.3, §8.2–§8.3, §9.1, §10).
+- **Verification (`cargo test --workspace`):** Passed 100%: `cargo test -p confluence-core --no-default-features` (100 unit + doctests), `cargo test -p confluence-core --all-features` (101 unit + 36 datagram + 28 stream + setup_timeout + 22 trust_node + 23 primitives + 23 doctests including compile-fail `ST_PAD`), `cargo clippy -p confluence-core --all-targets -- -D warnings` (both `--no-default-features` and `--all-features`), `RUSTDOCFLAGS="-D warnings" cargo doc -p confluence-core --no-deps --all-features`, and `cargo test --workspace` all exited `0` with zero warnings or regressions.

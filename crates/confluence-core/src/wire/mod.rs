@@ -21,32 +21,44 @@ pub(crate) mod stream;
 /// parsers, and CID routers remain crate-private to preserve channel opacity (Invariant 3).
 pub mod outer {
     pub use crate::wire::opcodes::outer::{
-        SETUP_FRAG, SETUP_FWD, is_core, is_datagram, is_reserved, is_stream,
+        DG_PADDED, SETUP_FRAG, SETUP_FWD, is_core, is_datagram, is_reserved, is_stream,
     };
 }
 
-/// Compile-fail visibility proofs ensuring [`outer`] exports strictly the 6 approved items
-/// and that internal wire submodules remain crate-private.
+/// Compile-fail visibility proofs ensuring [`outer`] exports strictly the 7 approved items
+/// and that internal wire submodules and crate-private opcodes (including `ST_PAD`) remain
+/// crate-private.
 ///
 /// ```
 /// use confluence_core::wire::outer::{
-///     SETUP_FRAG, SETUP_FWD, is_core, is_datagram, is_reserved, is_stream,
+///     DG_PADDED, SETUP_FRAG, SETUP_FWD, is_core, is_datagram, is_reserved, is_stream,
 /// };
 ///
 /// const _: () = {
 ///     assert!(SETUP_FWD == 0x11);
 ///     assert!(SETUP_FRAG == 0x15);
+///     assert!(DG_PADDED == 0x21);
 ///     assert!(is_datagram(SETUP_FWD));
 ///     assert!(is_datagram(SETUP_FRAG));
+///     assert!(is_datagram(DG_PADDED));
 ///     assert!(is_stream(SETUP_FWD));
+///     assert!(is_stream(0x31));
 ///     assert!(!is_stream(SETUP_FRAG));
+///     assert!(!is_stream(DG_PADDED));
 ///     assert!(!is_stream(0x16));
 ///     assert!(is_datagram(0x16));
 ///     assert!(is_core(0x16));
-///     assert!(is_reserved(0x21));
+///     assert!(!is_reserved(0x21));
+///     assert!(!is_reserved(0x31));
+///     assert!(is_reserved(0x22));
+///     assert!(is_reserved(0x32));
 ///     assert!(!is_core(0x00));
 ///     assert!(!is_core(0x40));
 /// };
+/// ```
+///
+/// ```compile_fail,E0425
+/// let _ = confluence_core::wire::outer::ST_PAD;
 /// ```
 ///
 /// ```compile_fail,E0425

@@ -25,8 +25,8 @@ use crate::engine::datagram::session::{
     abort_datagram_staged, build_e2e_packet, spawn_datagram_session,
 };
 use crate::engine::stream::framing::{
-    InboundStreamFrame, StreamFrameReader, StreamSetupReply, read_setup_reply, write_e2e_record,
-    write_frame,
+    InboundStreamFrame, StreamFrameReader, StreamPadState, StreamSetupReply, read_setup_reply,
+    write_e2e_record_padded, write_frame_padded,
 };
 use crate::engine::stream::session::{
     E2eStream, OriginStreamMeta, StreamSessionParams, StreamSessionRole, abort_stream_hops,
@@ -40,7 +40,7 @@ use crate::protocol::setup::{
 };
 use crate::runtime::sync::WatchReceiver;
 use crate::seam::auth::CredentialRequest;
-use crate::seam::channel::{IntoStreamHalves, MtuWatch, StreamRead, StreamWrite};
+use crate::seam::channel::{IntoStreamHalves, MtuWatch, PadFrameKind, StreamRead, StreamWrite};
 use crate::seam::path::{ExplicitPath, PathOutcome};
 use crate::trust::lease::LeaseHandle;
 use crate::types::{Cid, Credential, Plane, PublicKey, Role, TargetRef, ValidatedName};
@@ -68,6 +68,7 @@ struct StagedStreamInner {
     renewals: RenewalDriver,
     lease: Arc<LeaseHandle>,
     session_permit: SessionPermit,
+    pad_state: StreamPadState,
 }
 
 /// Completed 1-RTT Stream handshake paused prior to 1.0 RTT confirmation (Spec §6.1).
@@ -123,6 +124,7 @@ impl StagedStream {
             renewals,
             lease,
             session_permit,
+            mut pad_state,
         } = inner;
 
         let clock = Arc::clone(&scope.runtime.clock);
@@ -150,7 +152,7 @@ impl StagedStream {
                 &*clock,
                 confirm_deadline,
                 race_confirm_guards(
-                    write_e2e_record(
+                    write_e2e_record_padded(
                         &mut *writer,
                         &mut tx_cipher,
                         e2e_st::ST_DATA,
@@ -160,6 +162,8 @@ impl StagedStream {
                         &*clock,
                         &mut e2e_scratch,
                         &mut chunk_scratch,
+                        &mut pad_state,
+                        PadFrameKind::E2eControl,
                     ),
                     &scope,
                     &mut shutdown_rx,
@@ -204,7 +208,9 @@ impl StagedStream {
                         Err(CoreError::Authentication)
                     }
                 }
-                InboundStreamFrame::E2eRenew(_) => Err(CoreError::Malformed),
+                InboundStreamFrame::E2eRenew(_) | InboundStreamFrame::E2ePad { .. } => {
+                    Err(CoreError::Malformed)
+                }
                 InboundStreamFrame::E2eRecord { opcode, body } => {
                     if !body.is_empty() {
                         return Err(CoreError::Malformed);
@@ -225,10 +231,10 @@ impl StagedStream {
                 .metrics
                 .record_setup_failure(Plane::Stream, Role::Origin, err.failure_class());
             let hop_ctrls = hops.into_iter().map(|(_, _, c)| c).collect();
-            scope
-                .runtime
-                .spawner
-                .spawn(Box::pin(abort_stream_hops(writer, hop_ctrls, clock)));
+            let cur_mtu = mtu_watch.current();
+            scope.runtime.spawner.spawn(Box::pin(abort_stream_hops(
+                writer, hop_ctrls, clock, pad_state, cur_mtu,
+            )));
             return Err(err);
         }
 
@@ -252,6 +258,7 @@ impl StagedStream {
             rx_cipher,
             lease,
             session_permit,
+            pad_state,
             role: StreamSessionRole::Origin(OriginStreamMeta {
                 path_id,
                 endpoint,
@@ -272,11 +279,18 @@ impl Drop for StagedStream {
                 .report_outcome(inner.path_id, PathOutcome::Closed);
             let hop_ctrls = inner.hops.into_iter().map(|(_, _, c)| c).collect();
             let clock = Arc::clone(&inner.scope.runtime.clock);
+            let cur_mtu = inner.mtu_watch.current();
             inner
                 .scope
                 .runtime
                 .spawner
-                .spawn(Box::pin(abort_stream_hops(inner.writer, hop_ctrls, clock)));
+                .spawn(Box::pin(abort_stream_hops(
+                    inner.writer,
+                    hop_ctrls,
+                    clock,
+                    inner.pad_state,
+                    cur_mtu,
+                )));
         }
     }
 }
@@ -386,7 +400,12 @@ impl StagedDatagram {
             }
             let confirm_pkt = build_e2e_packet(&mut tx, e2e_dg::DG_DATA, &[], remote_cid)?;
             race_confirm_guards(
-                binding.send_reliable_until(confirm_pkt, &*clock, confirm_deadline),
+                binding.send_reliable_until_kind(
+                    confirm_pkt,
+                    PadFrameKind::E2eControl,
+                    &*clock,
+                    confirm_deadline,
+                ),
                 &scope,
                 &mut shutdown_rx,
                 &lease,
@@ -727,6 +746,7 @@ async fn stage_stream_inner(
         Box<dyn StreamRead>,
         Box<dyn StreamWrite>,
         MtuWatch,
+        StreamPadState,
     );
     let mut established_parts: Option<EstablishedStreamParts> = None;
 
@@ -756,6 +776,8 @@ async fn stage_stream_inner(
             return Err(CoreError::MtuTooSmall(origin_local_mtu));
         }
         let mtu_watch = caps.mtu_watch();
+        let channel_pad = stream.pad_policy();
+        let mut pad_state = StreamPadState::new(channel_pad, scope.pad_policy.as_ref());
         let (mut reader, mut writer) = stream.into_halves();
 
         let hop_inputs: Vec<HopFlightInput<'_>> = path
@@ -785,7 +807,18 @@ async fn stage_stream_inner(
 
         match race2(
             wait_shutdown(&mut shutdown_rx),
-            with_deadline(&*clock, deadline, write_frame(&mut *writer, &flight, &*clock)),
+            with_deadline(
+                &*clock,
+                deadline,
+                write_frame_padded(
+                    &mut *writer,
+                    &flight,
+                    &mut pad_state,
+                    PadFrameKind::Setup,
+                    origin_local_mtu,
+                    &*clock,
+                ),
+            ),
         )
         .await
         {
@@ -815,7 +848,7 @@ async fn stage_stream_inner(
             }
             StreamSetupReply::Ok(wire) => {
                 let est = origin_state.finish_setup_ok(&wire)?;
-                established_parts = Some((est, reader, writer, mtu_watch));
+                established_parts = Some((est, reader, writer, mtu_watch, pad_state));
                 break;
             }
         }
@@ -825,7 +858,7 @@ async fn stage_stream_inner(
         return Err(CoreError::Closed);
     }
 
-    let Some((est, reader, writer, mtu_watch)) = established_parts else {
+    let Some((est, reader, writer, mtu_watch, pad_state)) = established_parts else {
         return Err(CoreError::CookieRequired);
     };
 
@@ -871,6 +904,7 @@ async fn stage_stream_inner(
             renewals,
             lease,
             session_permit,
+            pad_state,
         }),
     })
 }
@@ -984,13 +1018,16 @@ async fn stage_datagram_inner(
         return Err(CoreError::Closed);
     }
     let (port, _port_hold) = ports.attach_outbound(link)?;
-    let binding = port.bind(Some(Arc::clone(&scope.metrics)))?;
+    let binding =
+        port.bind_with_pad_policy(Some(Arc::clone(&scope.metrics)), scope.pad_policy.clone())?;
 
     let max_attempts = path.hops.len().saturating_add(2);
     let mut cookies: HashMap<usize, Zeroizing<[u8; COOKIE_LEN]>> = HashMap::new();
     let mut established: Option<OriginEstablished> = None;
 
     for _attempt in 0..max_attempts {
+        // Reset per-attempt `PadPolicy` `frame_index` to 0 so cookie retries start deterministically.
+        binding.reset_tx_frame_index();
         if scope.is_shutting_down() {
             return Err(CoreError::Closed);
         }

@@ -455,6 +455,72 @@ pub trait StreamWriteExt: StreamWrite {
 
 impl<W: StreamWrite + ?Sized> StreamWriteExt for W {}
 
+/// Classification of an outer wire frame passed to [`PadPolicy::pad_len`].
+///
+/// Enables algorithm-agnostic out-of-core policies to differentiate latency-sensitive,
+/// fixed-size setup and control frames from steady-state application data without
+/// inspecting or parsing Core wire bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PadFrameKind {
+    /// Setup handshake frame (`SETUP_FWD`, `SETUP_OK`, `SETUP_ERR`, `SETUP_COOKIE`,
+    /// `SETUP_FRAG`, or `SETUP_FRAG_ACK`).
+    Setup,
+    /// Hop-scoped control frame (`ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`, `DG_CLOSE`,
+    /// `DG_MTU`, `DG_RENEW`, `DG_RENEW_OK`, or `DG_MTU_ACK`).
+    HopControl,
+    /// End-to-end control frame carried inside `ST_DATA` or `DG_DATA`
+    /// (1.0 RTT empty confirmation, `OPEN_OK`, `TARGET_*`, `ST_FIN`, `e2e::ST_RENEW*`,
+    /// `e2e::DG_CLOSE`, `e2e::DG_MTU*`, `e2e::DG_RENEW*`).
+    E2eControl,
+    /// Application data frame (`ST_DATA` carrying application `e2e::ST_DATA` or
+    /// transit-forwarded `ST_DATA`; `DG_DATA` carrying application `e2e::DG_DATA` /
+    /// `e2e::DG_DATA_PADDED` or transit-forwarded `DG_DATA`).
+    Data,
+}
+
+/// Algorithm-agnostic synchronous hop-local padding policy hook (Seam 1 / Scope fallback).
+///
+/// Analogous to [`crate::auth::TrafficGate`], Core contains zero RNG distributions,
+/// shaping algorithms, or application-protocol heuristics. Implementations return the
+/// desired number of **additional outer wire bytes** for the frame described by
+/// `(kind, frame_index, wire_len)`, or `0` to emit the frame unmodified.
+///
+/// # Hot-Path Contract
+/// Implementations MUST be fast, non-blocking, and panic-free. Core invokes `pad_len`
+/// synchronously on the transmit path while holding zero internal locks.
+pub trait PadPolicy: Send + Sync + 'static {
+    /// Returns desired additional outer wire bytes for the frame about to be emitted,
+    /// or `0` for no padding (100% unmodified unpadded wire bytes).
+    ///
+    /// `wire_len` is the exact unpadded outer wire byte length of the frame about to be
+    /// transmitted, including its outer header (e.g., `4 + chunk_len` for `ST_DATA`,
+    /// `4 + body_len` for Stream hop control, `5 + e2e_len` for `DG_DATA`, `6 + body_len`
+    /// for Datagram hop control, or the full outer setup frame length).
+    fn pad_len(&self, kind: PadFrameKind, frame_index: u64, wire_len: usize) -> usize;
+}
+
+impl<P: PadPolicy + ?Sized> PadPolicy for Arc<P> {
+    #[inline]
+    fn pad_len(&self, kind: PadFrameKind, frame_index: u64, wire_len: usize) -> usize {
+        (**self).pad_len(kind, frame_index, wire_len)
+    }
+}
+
+/// Default zero-overhead [`PadPolicy`] that never emits padding (`pad_len` always returns `0`).
+///
+/// Also used by per-channel overrides (`Some(Arc::new(NoPadding))`) to explicitly opt a
+/// clean channel out of a scope-wide fallback configured via [`crate::ScopeBuilder::with_pad_policy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoPadding;
+
+impl PadPolicy for NoPadding {
+    #[inline]
+    fn pad_len(&self, _kind: PadFrameKind, _frame_index: u64, _wire_len: usize) -> usize {
+        0
+    }
+}
+
 /// Pure bidirectional byte stream that splits into independent read and write halves.
 pub trait IntoStreamHalves: Send + 'static {
     /// Read half type.
@@ -470,6 +536,15 @@ pub trait IntoStreamHalves: Send + 'static {
         [0u8; 16]
     }
 
+    /// Optional hop-local outer [`PadPolicy`] for this stream (`None` by default).
+    ///
+    /// Takes precedence over [`crate::ScopeBuilder::with_pad_policy`]. Vertical Seam 1
+    /// stream wrappers delegating to an inner stream MUST forward `pad_policy(&self)`
+    /// (just like `source_tag()` and `caps()`) unless intentionally overriding it.
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        None
+    }
+
     /// Splits this stream into independent read and write halves.
     fn into_halves(self) -> (Self::Read, Self::Write);
 }
@@ -478,6 +553,7 @@ pub trait IntoStreamHalves: Send + 'static {
 pub struct BoxedStream {
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     read: Box<dyn StreamRead>,
     write: Box<dyn StreamWrite>,
 }
@@ -488,10 +564,12 @@ impl BoxedStream {
     pub fn from_stream<S: IntoStreamHalves>(stream: S) -> Self {
         let caps = stream.caps();
         let source_tag = stream.source_tag();
+        let pad_policy = stream.pad_policy();
         let (read, write) = stream.into_halves();
         Self {
             caps,
             source_tag,
+            pad_policy,
             read: Box::new(read),
             write: Box::new(write),
         }
@@ -508,9 +586,17 @@ impl BoxedStream {
         Self {
             caps,
             source_tag,
+            pad_policy: None,
             read,
             write,
         }
+    }
+
+    /// Attaches or clears an optional hop-local [`PadPolicy`] on this stream.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 }
 
@@ -526,6 +612,10 @@ impl IntoStreamHalves for BoxedStream {
         self.source_tag
     }
 
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
+    }
+
     fn into_halves(self) -> (Self::Read, Self::Write) {
         (self.read, self.write)
     }
@@ -535,6 +625,7 @@ impl fmt::Debug for BoxedStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoxedStream")
             .field("caps", &self.caps)
+            .field("has_pad_policy", &self.pad_policy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -728,6 +819,15 @@ pub trait DatagramLink: Send + Sync + 'static {
         [0u8; 16]
     }
 
+    /// Optional hop-local outer [`PadPolicy`] for this datagram link (`None` by default).
+    ///
+    /// Takes precedence over [`crate::ScopeBuilder::with_pad_policy`]. Vertical Seam 1
+    /// datagram wrappers delegating to an inner link MUST forward `pad_policy(&self)`
+    /// (just like `source_tag()` and `caps()`) unless intentionally overriding it.
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        None
+    }
+
     /// Stable logical identifier deduplicating concurrent attachments of the same link.
     fn link_id(&self) -> LinkId;
 }
@@ -755,6 +855,10 @@ impl<L: DatagramLink + ?Sized> DatagramLink for Arc<L> {
 
     fn source_tag(&self) -> [u8; 16] {
         (**self).source_tag()
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        (**self).pad_policy()
     }
 
     fn link_id(&self) -> LinkId {

@@ -5,13 +5,142 @@ use core::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::constants::{
-    CREDENTIAL_MAX, DG_HOP_CTRL_HEADER, DG_HOP_DATA_HEADER, MAX_CONTROL, MAX_WIRE_LEASE_TTL_MS,
-    MIN_CONTROL, MIN_WIRE_LEASE_TTL_MS,
+    CREDENTIAL_MAX, DG_E2E_PAD_HEADER, DG_HOP_CTRL_HEADER, DG_HOP_DATA_HEADER, DG_PADDED_HEADER,
+    MAC_LEN, MAX_CONTROL, MAX_WIRE_LEASE_TTL_MS, MIN_CONTROL, MIN_WIRE_LEASE_TTL_MS,
+    TAILROOM_BYTES,
 };
 use crate::error::CoreError;
 use crate::packet::PacketBuf;
 use crate::types::Cid;
 use crate::wire::opcodes::outer;
+
+/// Minimum tailroom preserved after wrapping `DG_PADDED (0x21)` (`48 B`, matching unpadded
+/// `DG_DATA` after the 16 B E2E tag — space for 3 stacked 16 B outer Seam 1 AEAD tags).
+const DG_PADDED_MIN_TAILROOM: usize = TAILROOM_BYTES - MAC_LEN;
+
+/// Minimum headroom required before preparing `e2e::DG_DATA_PADDED (0x02)`
+/// (`2 B` pad_len + `9 B` E2E seq/opcode + `5 B` `DG_DATA` hop header = `16 B`).
+pub const DG_E2E_PAD_MIN_HEADROOM: usize = DG_E2E_PAD_HEADER + 9 + DG_HOP_DATA_HEADER;
+
+/// Zero-allocation, strictly non-recursive slice unwrap of a hop-local `DG_PADDED` (`0x21`) packet.
+///
+/// Layout: `[0x21 | 0x00 | pad_len: u16 BE | inner_frame (>= 1 B, inner[0] != 0x21) | pad[pad_len]]`.
+/// Returns `Some(inner_frame)` if valid, or `None` if malformed, truncated, or nested `0x21`.
+#[inline]
+#[must_use]
+pub fn unwrap_dg_padded_slice(wire: &[u8]) -> Option<&[u8]> {
+    if wire.len() <= DG_PADDED_HEADER || wire[0] != outer::DG_PADDED || wire[1] != 0x00 {
+        return None;
+    }
+    let pad_len = usize::from(u16::from_be_bytes([wire[2], wire[3]]));
+    let inner_end = wire.len().checked_sub(pad_len)?;
+    if inner_end <= DG_PADDED_HEADER {
+        return None;
+    }
+    // Strictly non-recursive: nested `DG_PADDED` is forbidden (O(1) single-peel guarantee).
+    if wire[DG_PADDED_HEADER] == outer::DG_PADDED {
+        return None;
+    }
+    Some(&wire[DG_PADDED_HEADER..inner_end])
+}
+
+/// Peels a hop-local `DG_PADDED` (`0x21`) wrapper in place with **zero heap allocations**.
+///
+/// Returns `Ok(false)` when `pkt` does not start with `0x21` (leaving `pkt` untouched),
+/// `Ok(true)` after stripping the 4 B header and `pad_len` trailing bytes, or
+/// `Err(CoreError::Malformed)` if byte 0 is `0x21` and the wrapper is malformed or nested.
+#[inline]
+pub fn unwrap_dg_padded_in_place(pkt: &mut PacketBuf) -> Result<bool, CoreError> {
+    let payload = pkt.payload();
+    if payload.first().copied() != Some(outer::DG_PADDED) {
+        return Ok(false);
+    }
+    if unwrap_dg_padded_slice(payload).is_none() {
+        return Err(CoreError::Malformed);
+    }
+    let pad_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    pkt.strip_header(DG_PADDED_HEADER)?;
+    pkt.strip_tail(pad_len)?;
+    Ok(true)
+}
+
+/// Wraps a non-empty, non-`0x21` Datagram outer packet in hop-local `DG_PADDED` (`0x21`)
+/// with `pad_len` explicit zero bytes while preserving at least `48 B` of tailroom.
+pub fn wrap_dg_padded(pkt: &mut PacketBuf, pad_len: usize) -> Result<(), CoreError> {
+    let payload = pkt.payload();
+    if payload.is_empty()
+        || payload[0] == outer::DG_PADDED
+        || pad_len > usize::from(u16::MAX)
+        || pkt.headroom() < DG_PADDED_HEADER
+    {
+        return Err(CoreError::InvalidParameter);
+    }
+    pkt.append_zero_pad_preserving_tailroom(pad_len, DG_PADDED_MIN_TAILROOM);
+    let pad_be = (pad_len as u16).to_be_bytes();
+    pkt.prepend_header(&[outer::DG_PADDED, 0x00, pad_be[0], pad_be[1]])
+}
+
+/// Attempts to wrap `pkt` in hop-local `DG_PADDED` (`0x21`) for `requested_extra` additional
+/// wire bytes, clamped strictly to `effective_mtu`.
+///
+/// Returns `true` if `pkt` was wrapped, or `false` (leaving `pkt` completely unmodified) when
+/// `requested_extra == 0`, `pkt` is empty/already wrapped, `pkt.headroom() < 4` (low-headroom
+/// graceful fallback), or `pkt.len() + 4 > effective_mtu`.
+#[inline]
+pub fn try_wrap_dg_padded(
+    pkt: &mut PacketBuf,
+    requested_extra: usize,
+    effective_mtu: u16,
+) -> bool {
+    if requested_extra == 0 {
+        return false;
+    }
+    let inner_len = pkt.len();
+    if inner_len == 0
+        || pkt.payload()[0] == outer::DG_PADDED
+        || pkt.headroom() < DG_PADDED_HEADER
+    {
+        return false;
+    }
+    let max_wire = usize::from(effective_mtu);
+    if inner_len.saturating_add(DG_PADDED_HEADER) > max_wire {
+        return false;
+    }
+    let max_pad = max_wire - DG_PADDED_HEADER - inner_len;
+    let pad_len = requested_extra
+        .saturating_sub(DG_PADDED_HEADER)
+        .min(max_pad)
+        .min(usize::from(u16::MAX));
+    wrap_dg_padded(pkt, pad_len).is_ok()
+}
+
+/// Prepares `pkt` in place for encrypted `e2e::DG_DATA_PADDED` (`0x02`) sealing:
+/// prepends `pad_bytes: u16 BE` and appends `pad_bytes` explicit zero bytes while preserving
+/// full `TAILROOM_BYTES` (`64 B`).
+pub fn prepare_dg_data_padded(pkt: &mut PacketBuf, pad_bytes: usize) -> Result<(), CoreError> {
+    if pad_bytes > usize::from(u16::MAX) || pkt.headroom() < DG_E2E_PAD_MIN_HEADROOM {
+        return Err(CoreError::InvalidParameter);
+    }
+    pkt.append_zero_pad_preserving_tailroom(pad_bytes, TAILROOM_BYTES);
+    let pad_be = (pad_bytes as u16).to_be_bytes();
+    pkt.prepend_header(&pad_be)
+}
+
+/// Strips `e2e::DG_DATA_PADDED` (`0x02`) framing (`[pad_len: u16 BE | payload | pad[pad_len]]`)
+/// in place with **zero heap allocations** and **zero copies**.
+#[inline]
+pub fn unwrap_dg_data_padded_in_place(pkt: &mut PacketBuf) -> Result<(), CoreError> {
+    if pkt.len() < DG_E2E_PAD_HEADER {
+        return Err(CoreError::Malformed);
+    }
+    let pad_len = usize::from(u16::from_be_bytes([pkt.payload()[0], pkt.payload()[1]]));
+    if pkt.len() < DG_E2E_PAD_HEADER.saturating_add(pad_len) {
+        return Err(CoreError::Malformed);
+    }
+    pkt.strip_header(DG_E2E_PAD_HEADER)?;
+    pkt.strip_tail(pad_len)?;
+    Ok(())
+}
 
 /// Prepends the 5-byte `DG_DATA` hop header (`[0x20 | cid: u32 BE]`) in place with zero allocations.
 #[allow(dead_code)]
@@ -238,6 +367,111 @@ mod tests {
         assert_eq!(
             decode_renew_ok_payload(&encode_renew_ok_payload(1, MAX_WIRE_LEASE_TTL_MS + 1)),
             Err(CoreError::Denied)
+        );
+    }
+
+    #[test]
+    fn dg_padded_and_e2e_padded_roundtrip_non_recursion_and_margins() {
+        use crate::constants::{HEADROOM_BYTES, TAILROOM_BYTES};
+        use crate::crypto::cipher::{DatagramRx, DatagramTx};
+        use crate::wire::opcodes::e2e_dg;
+
+        // 1. All 12 active non-0x21 Datagram outer opcodes round-trip through 0x21 DG_PADDED.
+        let inner_ops = [
+            outer::SETUP_FWD,
+            outer::SETUP_OK,
+            outer::SETUP_ERR,
+            outer::SETUP_COOKIE,
+            outer::SETUP_FRAG,
+            outer::SETUP_FRAG_ACK,
+            outer::DG_DATA,
+            outer::DG_CLOSE,
+            outer::DG_MTU,
+            outer::DG_RENEW,
+            outer::DG_RENEW_OK,
+            outer::DG_MTU_ACK,
+        ];
+        for op in inner_ops {
+            let raw_inner = [op, 1, 2, 3, 4, 5, 6, 7];
+            let mut pkt = PacketBuf::from_payload(&raw_inner);
+            wrap_dg_padded(&mut pkt, 19).unwrap();
+            assert_eq!(pkt.payload()[0], outer::DG_PADDED);
+            assert_eq!(pkt.payload()[1], 0x00);
+            assert_eq!(u16::from_be_bytes([pkt.payload()[2], pkt.payload()[3]]), 19);
+            assert!(pkt.payload()[4 + raw_inner.len()..].iter().all(|&b| b == 0));
+            assert_eq!(unwrap_dg_padded_slice(pkt.payload()), Some(&raw_inner[..]));
+            assert_eq!(unwrap_dg_padded_in_place(&mut pkt), Ok(true));
+            assert_eq!(pkt.payload(), &raw_inner);
+            // Non-0x21 returns Ok(false) untouched.
+            assert_eq!(unwrap_dg_padded_in_place(&mut pkt), Ok(false));
+        }
+
+        // 2. Reject non-zero byte 1, truncated pad_len, empty inner, and nested 0x21.
+        assert_eq!(unwrap_dg_padded_slice(&[0x21, 0x01, 0, 0, 0x11]), None);
+        assert_eq!(unwrap_dg_padded_slice(&[0x21, 0x00, 0, 1, 0x11]), None);
+        assert_eq!(unwrap_dg_padded_slice(&[0x21, 0x00, 0, 0]), None);
+        assert_eq!(
+            unwrap_dg_padded_slice(&[0x21, 0x00, 0, 0, 0x21, 0x00, 0, 0, 0x11]),
+            None
+        );
+        let mut nested = PacketBuf::from_payload(&[0x21, 0x00, 0, 0, 0x21, 0x00, 0, 0, 0x11]);
+        assert_eq!(unwrap_dg_padded_in_place(&mut nested), Err(CoreError::Malformed));
+
+        // 3. `try_wrap_dg_padded`: req == 0 -> false, req in 1..=3 -> 4 B header-only,
+        //    MTU clamping, and low-headroom (< 4 B) graceful fallback.
+        let mut pkt = PacketBuf::from_payload(&[outer::DG_DATA, 0, 0, 0, 1]);
+        assert!(!try_wrap_dg_padded(&mut pkt, 0, 1200));
+        assert!(try_wrap_dg_padded(&mut pkt, 2, 1200));
+        assert_eq!(pkt.len(), 5 + 4);
+        assert_eq!(u16::from_be_bytes([pkt.payload()[2], pkt.payload()[3]]), 0);
+
+        let mut tight_mtu = PacketBuf::from_payload(&[outer::DG_DATA; 100]);
+        assert!(!try_wrap_dg_padded(&mut tight_mtu, 10, 103));
+        assert!(try_wrap_dg_padded(&mut tight_mtu, 500, 120));
+        assert_eq!(tight_mtu.len(), 120);
+
+        let mut low_hr = PacketBuf::from_payload(&[outer::DG_DATA, 1, 2, 3, 4]);
+        low_hr.prepend_header(&[0xAA; HEADROOM_BYTES - 3]).unwrap();
+        assert_eq!(low_hr.headroom(), 3);
+        let orig_len = low_hr.len();
+        assert!(!try_wrap_dg_padded(&mut low_hr, 64, 1400));
+        assert_eq!(low_hr.len(), orig_len);
+
+        // 4. Stacked `0x02 e2e::DG_DATA_PADDED` + `0x21 DG_PADDED` preserves >= 44 B headroom
+        //    and >= 48 B tailroom and round-trips cleanly.
+        let key = [0x99u8; 32];
+        let mut tx = DatagramTx::new(&key);
+        let mut rx = DatagramRx::new(&key);
+        let cid = Cid::from_parts(1, 7).unwrap();
+        let mut stacked = PacketBuf::with_capacity(1400);
+        stacked.spare_payload()[..11].copy_from_slice(b"hello world");
+        stacked.advance_payload(11).unwrap();
+        assert_eq!(stacked.headroom(), HEADROOM_BYTES);
+        assert!(stacked.tailroom() >= TAILROOM_BYTES);
+
+        prepare_dg_data_padded(&mut stacked, 40).unwrap();
+        assert_eq!(stacked.headroom(), 62);
+        assert!(stacked.tailroom() >= TAILROOM_BYTES);
+        tx.seal(e2e_dg::DG_DATA_PADDED, &mut stacked).unwrap();
+        assert_eq!(stacked.headroom(), 53);
+        prepend_dg_data_header(&mut stacked, cid).unwrap();
+        assert_eq!(stacked.headroom(), 48);
+        assert!(try_wrap_dg_padded(&mut stacked, 50, 1400));
+        assert_eq!(stacked.headroom(), 44);
+        assert!(stacked.tailroom() >= 48);
+
+        assert_eq!(unwrap_dg_padded_in_place(&mut stacked), Ok(true));
+        assert_eq!(strip_dg_data_header(&mut stacked), Ok(cid));
+        let (seq, op) = rx.open(&mut stacked).unwrap();
+        assert_eq!((seq, op), (0, e2e_dg::DG_DATA_PADDED));
+        unwrap_dg_data_padded_in_place(&mut stacked).unwrap();
+        assert_eq!(stacked.payload(), b"hello world");
+
+        // Malformed 0x02 truncation -> Malformed.
+        let mut bad_e2e = PacketBuf::from_payload(&[0x00, 0x05, 1, 2]);
+        assert_eq!(
+            unwrap_dg_data_padded_in_place(&mut bad_e2e),
+            Err(CoreError::Malformed)
         );
     }
 }

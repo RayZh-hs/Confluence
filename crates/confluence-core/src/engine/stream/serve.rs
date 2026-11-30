@@ -13,8 +13,8 @@ use crate::engine::context::{
     with_deadline, with_deadline_val,
 };
 use crate::engine::stream::framing::{
-    InboundStreamFrame, StreamFrameReader, sleep_paced, write_e2e_record, write_frame,
-    write_hop_control,
+    InboundStreamFrame, StreamFrameReader, StreamPadState, sleep_paced, write_e2e_record_padded,
+    write_frame_padded, write_hop_control_padded,
 };
 use crate::engine::stream::session::{
     DestStreamMeta, E2eStream, StreamSessionParams, StreamSessionRole, race_session_guards,
@@ -24,7 +24,7 @@ use crate::error::CoreError;
 use crate::runtime::sync::WatchReceiver;
 use crate::seam::auth::StreamAction;
 use crate::seam::channel::{
-    BoxedStream, IntoStreamHalves, MtuWatch, StreamRead, StreamReadExt, StreamWrite,
+    BoxedStream, IntoStreamHalves, MtuWatch, PadFrameKind, StreamRead, StreamReadExt, StreamWrite,
     StreamWriteExt,
 };
 use crate::seam::handler::StreamEndpointHandler;
@@ -46,6 +46,7 @@ pub(crate) async fn serve_stream_destination(
     mut writer: Box<dyn StreamWrite>,
     mut mtu_watch: MtuWatch,
     inbound_mtu: u16,
+    mut pad_state: StreamPadState,
     pending_permit: PendingPermit,
     node_pending_permit: Option<NodePendingPermit>,
 ) -> Result<(), CoreError> {
@@ -87,7 +88,14 @@ pub(crate) async fn serve_stream_destination(
         confirm_deadline,
         race2(
             wait_shutdown(&mut shutdown_rx),
-            write_frame(&mut *writer, &ok_wire, &*clock),
+            write_frame_padded(
+                &mut *writer,
+                &ok_wire,
+                &mut pad_state,
+                PadFrameKind::Setup,
+                inbound_mtu,
+                &*clock,
+            ),
         ),
     )
     .await?
@@ -142,7 +150,7 @@ pub(crate) async fn serve_stream_destination(
                 }
                 Err(CoreError::Authentication)
             }
-            InboundStreamFrame::E2eRenew(_) => {
+            InboundStreamFrame::E2eRenew(_) | InboundStreamFrame::E2ePad { .. } => {
                 // Spec §6.3 Step 1: First E2E record MUST be ST_DATA (Zeroizing body wipes on drop).
                 Err(CoreError::Authentication)
             }
@@ -217,6 +225,9 @@ pub(crate) async fn serve_stream_destination(
                                     &*clock,
                                     &scope,
                                     &mut shutdown_rx,
+                                    &mut pad_state,
+                                    mtu_watch.current(),
+                                    &mut chunk_scratch,
                                 )
                                 .await;
                             }
@@ -232,6 +243,9 @@ pub(crate) async fn serve_stream_destination(
                         &*clock,
                         &scope,
                         &mut shutdown_rx,
+                        &mut pad_state,
+                        mtu_watch.current(),
+                        &mut chunk_scratch,
                     )
                     .await;
                     return Err(err);
@@ -281,6 +295,7 @@ pub(crate) async fn serve_stream_destination(
                 &mut shutdown_rx,
                 &mut e2e_scratch,
                 &mut chunk_scratch,
+                &mut pad_state,
             )
             .await;
             return Err(err);
@@ -298,6 +313,7 @@ pub(crate) async fn serve_stream_destination(
                 &mut shutdown_rx,
                 &mut e2e_scratch,
                 &mut chunk_scratch,
+                &mut pad_state,
             )
             .await;
             return Err(err);
@@ -316,7 +332,7 @@ pub(crate) async fn serve_stream_destination(
         race2(
             wait_shutdown(&mut shutdown_rx),
             race_session_guards(
-                write_e2e_record(
+                write_e2e_record_padded(
                     &mut *writer,
                     &mut tx_cipher,
                     e2e_st::OPEN_OK,
@@ -326,6 +342,8 @@ pub(crate) async fn serve_stream_destination(
                     &*clock,
                     &mut e2e_scratch,
                     &mut chunk_scratch,
+                    &mut pad_state,
+                    PadFrameKind::E2eControl,
                 ),
                 &lease,
                 &mut mtu_watch,
@@ -363,6 +381,7 @@ pub(crate) async fn serve_stream_destination(
         rx_cipher,
         lease,
         session_permit,
+        pad_state,
         role: StreamSessionRole::Destination(DestStreamMeta {
             endpoint,
             terminal_ctrl,
@@ -388,6 +407,7 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
     shutdown_rx: &mut WatchReceiver<bool>,
     e2e_scratch: &mut Vec<u8>,
     chunk_scratch: &mut Vec<u8>,
+    pad_state: &mut StreamPadState,
 ) {
     if scope.is_shutting_down() {
         return;
@@ -405,7 +425,7 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
             with_deadline(
                 clock,
                 dl,
-                write_e2e_record(
+                write_e2e_record_padded(
                     writer,
                     tx_cipher,
                     status.opcode(),
@@ -415,6 +435,8 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
                     clock,
                     e2e_scratch,
                     chunk_scratch,
+                    pad_state,
+                    PadFrameKind::E2eControl,
                 ),
             ),
         )
@@ -437,6 +459,7 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_best_effort_terminal_close<W: StreamWrite + ?Sized>(
     writer: &mut W,
     terminal_ctrl: &mut crate::crypto::cipher::ControlCipher,
@@ -444,6 +467,9 @@ async fn send_best_effort_terminal_close<W: StreamWrite + ?Sized>(
     clock: &dyn crate::runtime::Clock,
     scope: &ScopeCore,
     shutdown_rx: &mut WatchReceiver<bool>,
+    pad_state: &mut StreamPadState,
+    current_mtu: u16,
+    scratch: &mut Vec<u8>,
 ) {
     if scope.is_shutting_down() {
         return;
@@ -458,7 +484,16 @@ async fn send_best_effort_terminal_close<W: StreamWrite + ?Sized>(
                     with_deadline(
                         clock,
                         dl,
-                        write_hop_control(writer, outer::ST_CLOSE, 0, &sealed, clock),
+                        write_hop_control_padded(
+                            writer,
+                            outer::ST_CLOSE,
+                            0,
+                            &sealed,
+                            clock,
+                            pad_state,
+                            current_mtu,
+                            scratch,
+                        ),
                     ),
                 )
                 .await,

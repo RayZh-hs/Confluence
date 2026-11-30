@@ -25,8 +25,9 @@ impl StHopHeader {
 
     /// Parses and validates a 4-byte Stream outer hop header.
     ///
-    /// Rejects reserved opcodes (`0x31`, `0x32`), unknown opcodes, non-zero `ttl` on `ST_DATA`,
-    /// `ST_DATA` lengths outside `1..=16384`, and hop control lengths outside `24..=160`.
+    /// Rejects reserved opcodes (`0x32`), unknown opcodes, non-zero `ttl` on `ST_DATA`/`ST_PAD`,
+    /// `ST_DATA` lengths outside `1..=16384`, `ST_PAD` lengths `> 16384`, and hop control lengths
+    /// outside `24..=160`.
     pub fn parse(raw: &[u8; ST_HOP_HEADER]) -> Result<Self, CoreError> {
         let kind = raw[0];
         let ttl_or_dist = raw[1];
@@ -40,6 +41,11 @@ impl StHopHeader {
         match kind {
             outer::ST_DATA => {
                 if ttl_or_dist != 0 || !(1..=STREAM_CHUNK).contains(&len_usize) {
+                    return Err(CoreError::Malformed);
+                }
+            }
+            outer::ST_PAD => {
+                if ttl_or_dist != 0 || len_usize > STREAM_CHUNK {
                     return Err(CoreError::Malformed);
                 }
             }
@@ -84,6 +90,7 @@ pub const fn validate_st_e2e_opcode(op: u8) -> Result<u8, CoreError> {
         | e2e_st::TARGET_DENIED
         | e2e_st::ST_DATA
         | e2e_st::ST_FIN
+        | e2e_st::ST_PAD
         | e2e_st::ST_RENEW
         | e2e_st::ST_RENEW_OK => Ok(op),
         _ => Err(CoreError::Malformed),
@@ -117,8 +124,29 @@ mod tests {
             Err(CoreError::Malformed)
         );
 
-        // Reserved opcodes 0x31, 0x32 -> Malformed.
-        assert_eq!(StHopHeader::parse(&[0x31, 0, 0, 24]), Err(CoreError::Malformed));
+        // ST_PAD (0x31): accepts ttl == 0 and 0..=16384; rejects ttl != 0 or len > 16384.
+        let pad_zero = StHopHeader {
+            kind: outer::ST_PAD,
+            ttl_or_dist: 0,
+            len: 0,
+        };
+        assert_eq!(StHopHeader::parse(&pad_zero.encode()), Ok(pad_zero));
+        let pad_max = StHopHeader {
+            kind: outer::ST_PAD,
+            ttl_or_dist: 0,
+            len: 16_384,
+        };
+        assert_eq!(StHopHeader::parse(&pad_max.encode()), Ok(pad_max));
+        assert_eq!(
+            StHopHeader::parse(&[outer::ST_PAD, 1, 0, 0]),
+            Err(CoreError::Malformed)
+        );
+        assert_eq!(
+            StHopHeader::parse(&[outer::ST_PAD, 0, 0x40, 0x01]),
+            Err(CoreError::Malformed)
+        );
+
+        // Reserved opcode 0x32 -> Malformed.
         assert_eq!(StHopHeader::parse(&[0x32, 0, 0, 24]), Err(CoreError::Malformed));
 
         // Control bounds 24..=160.
@@ -133,8 +161,8 @@ mod tests {
             Err(CoreError::Malformed)
         );
 
-        // E2E reserved opcodes 0x12, 0x13 rejected.
-        assert_eq!(validate_st_e2e_opcode(0x12), Err(CoreError::Malformed));
+        // E2E ST_PAD (0x12) accepted; reserved 0x13 rejected.
+        assert_eq!(validate_st_e2e_opcode(e2e_st::ST_PAD), Ok(e2e_st::ST_PAD));
         assert_eq!(validate_st_e2e_opcode(0x13), Err(CoreError::Malformed));
         assert_eq!(validate_st_e2e_opcode(e2e_st::ST_FIN), Ok(e2e_st::ST_FIN));
     }

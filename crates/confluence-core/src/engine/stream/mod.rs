@@ -16,10 +16,12 @@ use crate::engine::admission::{admit_endpoint, admit_transit};
 use crate::engine::context::{
     NodePendingPermit, PendingPermit, ScopeCore, ScopeResolver, race2, wait_shutdown,
 };
-use crate::engine::stream::framing::{read_setup_fwd, write_frame_best_effort};
+use crate::engine::stream::framing::{
+    StreamPadState, read_setup_fwd, write_frame_best_effort_padded,
+};
 use crate::error::CoreError;
 use crate::protocol::setup::compute_tail_aad;
-use crate::seam::channel::{BoxedStream, IntoStreamHalves, StreamWrite};
+use crate::seam::channel::{BoxedStream, IntoStreamHalves, PadFrameKind, StreamWrite};
 use crate::trust::registry::{EndpointHandlerKind, ResolvedTransitHandler};
 use crate::types::{Cid, Plane, Role};
 use crate::wire::opcodes::encode_wire_error;
@@ -40,6 +42,7 @@ pub(crate) fn spawn_inbound_stream(
         let inbound_mtu = caps.mtu();
         let mtu_watch = caps.mtu_watch();
         let source_tag = stream.source_tag();
+        let channel_pad = stream.pad_policy();
         let (mut reader, mut writer) = stream.into_halves();
 
         let deadline = clock.now().saturating_add(SETUP_TIMEOUT);
@@ -51,6 +54,7 @@ pub(crate) fn spawn_inbound_stream(
         };
 
         let scope = parsed.scope;
+        let mut pad_state = StreamPadState::new(channel_pad, scope.pad_policy.as_ref());
 
         // Acquire scope pending permit (unless already acquired on single-scope accept).
         let pending_permit = match preacquired_scope_permit {
@@ -93,7 +97,14 @@ pub(crate) fn spawn_inbound_stream(
                 .encode();
                 let _ = race2(
                     wait_shutdown(&mut shutdown_rx),
-                    write_frame_best_effort(&mut *writer, &frame, &*clock),
+                    write_frame_best_effort_padded(
+                        &mut *writer,
+                        &frame,
+                        &mut pad_state,
+                        PadFrameKind::Setup,
+                        inbound_mtu,
+                        &*clock,
+                    ),
                 )
                 .await;
                 return;
@@ -156,6 +167,8 @@ pub(crate) fn spawn_inbound_stream(
                         &hop_key,
                         &err,
                         &mut *writer,
+                        &mut pad_state,
+                        inbound_mtu,
                     )
                     .await;
                     return;
@@ -169,6 +182,8 @@ pub(crate) fn spawn_inbound_stream(
                     &hop_key,
                     &CoreError::WrongPlane,
                     &mut *writer,
+                    &mut pad_state,
+                    inbound_mtu,
                 )
                 .await;
                 return;
@@ -188,6 +203,7 @@ pub(crate) fn spawn_inbound_stream(
                 writer,
                 mtu_watch,
                 inbound_mtu,
+                pad_state,
                 pending_permit,
                 node_pending_permit,
             )
@@ -222,6 +238,8 @@ pub(crate) fn spawn_inbound_stream(
                         &hop_key,
                         &err,
                         &mut *writer,
+                        &mut pad_state,
+                        inbound_mtu,
                     )
                     .await;
                     return;
@@ -235,6 +253,8 @@ pub(crate) fn spawn_inbound_stream(
                     &hop_key,
                     &CoreError::WrongPlane,
                     &mut *writer,
+                    &mut pad_state,
+                    inbound_mtu,
                 )
                 .await;
                 return;
@@ -248,6 +268,7 @@ pub(crate) fn spawn_inbound_stream(
                 writer,
                 mtu_watch,
                 inbound_mtu,
+                pad_state,
                 pending_permit,
                 node_pending_permit,
             )
@@ -269,6 +290,8 @@ async fn record_and_send_stream_setup_err<W: StreamWrite + ?Sized>(
     hop_key: &crate::crypto::noise::HopKey,
     err: &CoreError,
     writer: &mut W,
+    pad_state: &mut StreamPadState,
+    current_mtu: u16,
 ) {
     scope
         .metrics
@@ -289,7 +312,14 @@ async fn record_and_send_stream_setup_err<W: StreamWrite + ?Sized>(
     .encode();
     let _ = race2(
         wait_shutdown(&mut shutdown_rx),
-        write_frame_best_effort(writer, &frame, &*scope.runtime.clock),
+        write_frame_best_effort_padded(
+            writer,
+            &frame,
+            pad_state,
+            PadFrameKind::Setup,
+            current_mtu,
+            &*scope.runtime.clock,
+        ),
     )
     .await;
 }

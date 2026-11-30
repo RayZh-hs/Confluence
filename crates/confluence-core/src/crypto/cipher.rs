@@ -363,6 +363,14 @@ impl StreamCipher {
         }
     }
 
+    /// Returns `true` iff at least `count` consecutive records can be sealed without exhausting
+    /// the 64-bit nonce sequence space (`seq + count <= u64::MAX`).
+    #[inline]
+    #[must_use]
+    pub const fn has_capacity(&self, count: u64) -> bool {
+        (u64::MAX - self.seq) >= count
+    }
+
     /// Seals `(opcode, body)` into a reusable `out` buffer as
     /// `[be16(body_len) | Enc(opcode || body) | tag[16]]`.
     pub fn seal_into(
@@ -392,6 +400,42 @@ impl StreamCipher {
             Err(_) => {
                 out[pt_start..].zeroize();
                 out.clear();
+                return Err(CoreError::Authentication);
+            }
+        };
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Appends an encrypted `e2e::ST_PAD` (`0x12`) record containing `pad_body_len` explicit zero
+    /// bytes directly onto `out` (without clearing prior records in `out`), enabling single-chunk
+    /// atomic `[e2e::ST_DATA || e2e::ST_PAD]` coalescing with zero extra allocations.
+    pub fn seal_zero_pad_append(
+        &mut self,
+        pad_body_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CoreError> {
+        if pad_body_len > ST_MAX_BODY {
+            return Err(CoreError::Malformed);
+        }
+        let seq = take_seq(&mut self.seq)?;
+        let body_len = u16::try_from(pad_body_len).map_err(|_| CoreError::Malformed)?;
+        let aad = body_len.to_be_bytes();
+
+        let prev_len = out.len();
+        out.reserve(pad_body_len + ST_OVERHEAD);
+        out.extend_from_slice(&aad);
+        let pt_start = out.len();
+        out.push(crate::wire::opcodes::e2e_st::ST_PAD);
+        out.resize(pt_start + 1 + pad_body_len, 0u8);
+        let tag = match self
+            .cipher
+            .encrypt_in_place_detached(&nonce_from_seq(seq), &aad, &mut out[pt_start..])
+        {
+            Ok(tag) => tag,
+            Err(_) => {
+                out[pt_start..].zeroize();
+                out.truncate(prev_len);
                 return Err(CoreError::Authentication);
             }
         };

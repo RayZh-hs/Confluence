@@ -452,28 +452,29 @@ Byte 0 of every outer Confluence Core frame carries a 1-byte `ver_type` opcode.
 
 ### 5.1 Public Demux Helpers (`confluence_core::wire::outer`) & Complete v1 Opcode Table
 
-For Seam 1 shared-socket and shared-listener demuxers, Core exports a minimal, read-only byte-0 classification surface in `confluence_core::wire::outer` containing strictly **6 public items**:
+For Seam 1 shared-socket and shared-listener demuxers, Core exports a minimal, read-only byte-0 classification surface in `confluence_core::wire::outer` containing strictly **7 public items**:
 
 ```rust
 // Module: confluence_core::wire::outer
-pub const SETUP_FWD: u8 = 0x11;   // Opening Stream & Datagram setup flight
+pub const SETUP_FWD: u8 = 0x11;   // Opening Stream & Datagram setup flight (sole Stream byte-0)
 pub const SETUP_FRAG: u8 = 0x15;  // Opening link-local Datagram setup fragment
+pub const DG_PADDED: u8 = 0x21;   // Hop-local Datagram padding wrapper (may wrap SETUP_FWD / SETUP_FRAG)
 
-pub const fn is_datagram(op: u8) -> bool; // 0x11..=0x16, 0x20, 0x23..=0x27
-pub const fn is_stream(op: u8) -> bool;   // 0x11..=0x14, 0x30, 0x33..=0x35
-pub const fn is_reserved(op: u8) -> bool; // 0x21, 0x22, 0x31, 0x32
+pub const fn is_datagram(op: u8) -> bool; // 0x11..=0x16, 0x20, 0x21, 0x23..=0x27
+pub const fn is_stream(op: u8) -> bool;   // 0x11..=0x14, 0x30, 0x31, 0x33..=0x35
+pub const fn is_reserved(op: u8) -> bool; // 0x22, 0x32
 pub const fn is_core(op: u8) -> bool;     // is_datagram(op) || is_stream(op) || is_reserved(op)
 ```
 
 > [!NOTE]
-> **Intentional Seam 1 Opacity:** The **14** post-opening reply, steady-state data, and hop-control opcodes (`SETUP_OK`, `SETUP_ERR`, `SETUP_COOKIE`, `SETUP_FRAG_ACK`, `DG_DATA`, `DG_CLOSE`, `DG_MTU`, `DG_RENEW`, `DG_RENEW_OK`, `DG_MTU_ACK`, `ST_DATA`, `ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`), together with hop-control sub-classifiers, encrypted E2E opcodes, frame parsers, and CID routers, remain **crate-private**. Shared-socket demuxers only need byte-0 classification (`wire::outer::*`) plus `precheck_datagram_setup` — never deep inspection of steady-state Core packets (Core Invariant #3).
+> **Intentional Seam 1 Opacity:** The **15** non-opening reply, steady-state data, hop-local Stream pad, and hop-control opcodes (`SETUP_OK`, `SETUP_ERR`, `SETUP_COOKIE`, `SETUP_FRAG_ACK`, `DG_DATA`, `DG_CLOSE`, `DG_MTU`, `DG_RENEW`, `DG_RENEW_OK`, `DG_MTU_ACK`, `ST_DATA`, `ST_PAD`, `ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`), together with hop-control sub-classifiers, encrypted E2E opcodes, frame parsers, and CID routers, remain **crate-private**. In particular, `ST_PAD` (`0x31`) stays crate-private because byte 0 of a new Stream is **always** `SETUP_FWD` (`0x11`). Shared-socket demuxers only need byte-0 classification (`wire::outer::*`) plus `precheck_datagram_setup` — never deep inspection of steady-state Core packets (Core Invariant #3).
 
 #### Complete Verified Byte-0 Outer Opcode Table (v1)
 
 | Byte 0 | Name | Plane | Direction | `wire::outer` Classification & Header Summary |
 | --- | --- | --- | --- | --- |
 | `0x00..=0x10` | *(unassigned)* | — | — | `is_core == false`. Datagram: ignored; Stream: `Malformed`. |
-| `0x11` | `SETUP_FWD` *(public)* | Both | Forward | `is_datagram`, `is_stream`, `is_core`. `8 B` ForwardHeader + nested Segment chain. |
+| `0x11` | `SETUP_FWD` *(public)* | Both | Forward | `is_datagram`, `is_stream`, `is_core`. `8 B` ForwardHeader + nested Segment chain. Sole valid byte 0 on new Streams. |
 | `0x12` | `SETUP_OK` *(private)* | Both | Reverse | `is_datagram`, `is_stream`, `is_core`. `12 B` header + `58 B` Noise reply + `26 B * hop_acks`. |
 | `0x13` | `SETUP_ERR` *(private)* | Both | Reverse | `is_datagram`, `is_stream`, `is_core`. `36 B` exact (`8 B` header + `28 B` encrypted error). |
 | `0x14` | `SETUP_COOKIE` *(private)* | Both | Reverse | `is_datagram`, `is_stream`, `is_core`. `64 B` exact (`8 B` header + `56 B` cookie challenge). |
@@ -481,7 +482,8 @@ pub const fn is_core(op: u8) -> bool;     // is_datagram(op) || is_stream(op) ||
 | `0x16` | `SETUP_FRAG_ACK` *(private)* | Datagram | Reverse | `is_datagram`, `is_core` (`!is_stream`). Link-local `16 B` exact. *(See TLS `0x16` rule below!)* |
 | `0x17..=0x1F` | *(unassigned)* | — | — | `is_core == false`. Datagram: ignored; Stream: `Malformed`. |
 | `0x20` | `DG_DATA` *(private)* | Datagram | Both | `is_datagram`, `is_core`. `5 B` header (`0x20 \| cid:4B`), min `30 B` total. |
-| `0x21..=0x22` | **RESERVED** | Datagram | — | `is_reserved`, `is_core` (`!is_datagram`, `!is_stream`). MUST NOT be used by outer crates. |
+| `0x21` | `DG_PADDED` *(public)* | Datagram | Both | `is_datagram`, `is_core`. `4 B` hop-local wrapper (`0x21 \| 0x00 \| pad_len:2B`) + 1 inner Datagram frame + `pad_len` zero bytes (non-recursive). |
+| `0x22` | **RESERVED** | Datagram | — | `is_reserved`, `is_core` (`!is_datagram`, `!is_stream`). MUST NOT be used by outer crates. |
 | `0x23` | `DG_CLOSE` *(private)* | Datagram | Both | `is_datagram`, `is_core`. `6 B` header + `24..=160 B` `ControlCipher`. |
 | `0x24` | `DG_MTU` *(private)* | Datagram | Reverse | `is_datagram`, `is_core`. `6 B` header + `ControlCipher` `[epoch:4B \| mtu:2B]`. |
 | `0x25` | `DG_RENEW` *(private)* | Datagram | Forward | `is_datagram`, `is_core`. `6 B` header + `ControlCipher` `[id:8B \| cred:0..=128B]`. |
@@ -489,14 +491,15 @@ pub const fn is_core(op: u8) -> bool;     // is_datagram(op) || is_stream(op) ||
 | `0x27` | `DG_MTU_ACK` *(private)* | Datagram | Forward | `is_datagram`, `is_core`. `6 B` header + `ControlCipher` `[epoch:4B]`. |
 | `0x28..=0x2F` | *(unassigned)* | — | — | `is_core == false`. Datagram: ignored; Stream: `Malformed`. |
 | `0x30` | `ST_DATA` *(private)* | Stream | Both | `is_stream`, `is_core`. `4 B` header (`0x30 \| 0x00 \| len:2B`) + `1..=16384 B` E2E stream bytes. |
-| `0x31..=0x32` | **RESERVED** | Stream | — | `is_reserved`, `is_core` (`!is_datagram`, `!is_stream`). MUST NOT be used by outer crates. |
+| `0x31` | `ST_PAD` *(private)* | Stream | Both | `is_stream`, `is_core`. `4 B` hop-local pad (`0x31 \| 0x00 \| len:2B`) + `0..=16384 B` zero bytes (never at byte 0; stripped at ingress). |
+| `0x32` | **RESERVED** | Stream | — | `is_reserved`, `is_core` (`!is_datagram`, `!is_stream`). MUST NOT be used by outer crates. |
 | `0x33` | `ST_CLOSE` *(private)* | Stream | Both | `is_stream`, `is_core`. `4 B` header + `24..=160 B` `ControlCipher`. |
 | `0x34` | `ST_RENEW` *(private)* | Stream | Forward | `is_stream`, `is_core`. `4 B` header + `24..=160 B` `ControlCipher`. |
 | `0x35` | `ST_RENEW_OK` *(private)* | Stream | Reverse | `is_stream`, `is_core`. `4 B` header + `24..=160 B` `ControlCipher`. |
 | `0x36..=0x3F` | *(unassigned)* | — | — | `is_core == false`. Datagram: ignored; Stream: `Malformed`. |
 | `0x40..=0xFF` | *(open outer-crate demux space)* | — | — | `is_core == false`. Safe for outer shared-socket/listener demux discriminators. |
 
-*(Internal encrypted E2E records use separate opcode spaces strictly inside AEAD ciphertexts — Datagram E2E: `0x01`, `0x04..=0x08`, reserved `0x02..=0x03`; Stream E2E: `0x00..=0x04`, `0x10..=0x11`, `0x14..=0x15`, reserved `0x12..=0x13`. Outer crates never observe E2E opcodes in plaintext.)*
+*(Internal encrypted E2E records use separate opcode spaces strictly inside AEAD ciphertexts — Datagram E2E: `0x01`, `0x02` `DG_DATA_PADDED`, `0x04..=0x08`, reserved `0x03`; Stream E2E: `0x00..=0x04`, `0x10..=0x11`, `0x12` `ST_PAD`, `0x14..=0x15`, reserved `0x13`. Outer crates never observe E2E opcodes in plaintext.)*
 
 ### 5.2 Opaque Layering & Shared-Socket Demux Rules
 
@@ -509,15 +512,15 @@ An encapsulating wrapper sits strictly *below* Core on Seam 1 and presents `Stre
 1. **Treat Core payloads as 100% opaque:** Never inspect, parse, or rewrite Core opcodes, CIDs, or Noise segments.
 2. **Add and strip your own framing cleanly:** On TX, use `PacketBuf::prepend_header` / `prepend_mut` and `extend_tail` / `append_tag` (for datagrams) or your own stream record framing (for streams). On RX, strip every outer header/tag completely before yielding bytes or `PacketBuf` to Core.
 3. **Subtract exact overhead in `ChannelCaps` and adjust `MtuTooSmall`:** Export `inner.caps().with_overhead(outer_bytes)` (and `.with_cap(max)` if your wrapper has a fixed frame ceiling), and apply the matching adjustment to any inner `CoreError::MtuTooSmall` returned by `DatagramLink::try_send` (see Section 6.1).
-4. **Stay within `PacketBuf` margins:** Cumulative outer Datagram headers across all stacked wrappers must fit in `<= 50 B` headroom and `<= 48 B` tailroom (or the wrapper must explicitly document and re-buffer if exceeding those bounds).
+4. **Stay within `PacketBuf` margins:** Cumulative outer Datagram headers across all stacked wrappers must fit in `<= 44 B` headroom (when both E2E `0x02` and hop-local `0x21` padding are active; `<= 50 B` unpadded) and `<= 48 B` tailroom (or the wrapper must explicitly document and re-buffer if exceeding those bounds).
 
 #### Pattern B — Shared-Socket / Shared-Listener Demuxers
 
 When a single OS socket carries both raw Confluence Core traffic and an out-of-core protocol (e.g., STUN/ICE probes, TLS, passive-relay registration packets, or custom keepalives):
 
 1. **Pick non-colliding byte-0 discriminators using `wire::outer`:** Never assign an outer protocol a byte-0 value for which `wire::outer::is_core(b)` is `true` (`0x11..=0x16`, `0x20..=0x27`, `0x30..=0x35`). Conservatively reserve `0x10..=0x3F` for Confluence Core v1 and place custom outer demux opcodes in `0x40..=0xFF` (non-colliding wire protocols such as STUN `0x00..=0x03` already satisfy `!is_core(b)`).
-2. **Shared UDP socket precheck:** When routing incoming UDP packets, dispatch bytes satisfying `wire::outer::is_datagram(b)` to existing attached peer links or — for an unknown UDP source address — guard per-peer link creation with `(b == wire::outer::SETUP_FWD || b == wire::outer::SETUP_FRAG) && node.precheck_datagram_setup(&pkt)` (or `scope.precheck_datagram_setup(&pkt)`). This stack-only, zero-allocation filter validates both unfragmented `SETUP_FWD` (`0x11`) **and** fragment 0 of `SETUP_FRAG` (`0x15`) against mounted `ScopeKid` + `mac1` (returning `false` once admission closes). Always intercept and consume non-Core outer protocol packets *before* passing packets to Core's `DatagramLink::poll_recv`.
-3. **Shared TCP/stream listener demuxing & TLS `0x16` ordering:** Core's Stream parser accepts **only** `wire::outer::SETUP_FWD` (`0x11`) as byte 0 of a new stream and rejects any other byte 0 with `CoreError::Malformed`. A shared stream listener may peek byte 0 at `accept()` time, routing `b == wire::outer::SETUP_FWD` to `accept_stream`, **must** pass byte 0 unread into the stream handed to Core, and **must never** interleave out-of-band frames into a stream once Core owns it.
+2. **Shared UDP socket precheck:** When routing incoming UDP packets, dispatch bytes satisfying `wire::outer::is_datagram(b)` to existing attached peer links or — for an unknown UDP source address — guard per-peer link creation with `matches!(b, wire::outer::SETUP_FWD | wire::outer::SETUP_FRAG | wire::outer::DG_PADDED) && node.precheck_datagram_setup(&pkt)` (or `scope.precheck_datagram_setup(&pkt)`). This stack-only, zero-allocation filter validates unfragmented `SETUP_FWD` (`0x11`), fragment 0 of `SETUP_FRAG` (`0x15`), **and** single-level `DG_PADDED` (`0x21`) wrapping either one against mounted `ScopeKid` + `mac1` (rejecting nested `0x21` and returning `false` once admission closes). Always intercept and consume non-Core outer protocol packets *before* passing packets to Core's `DatagramLink::poll_recv`.
+3. **Shared TCP/stream listener demuxing & TLS `0x16` ordering:** Core's Stream parser accepts **only** `wire::outer::SETUP_FWD` (`0x11`) as byte 0 of a new stream — even when hop-local `PadPolicy` is active (`ST_PAD` is coalesced *after* `SETUP_FWD`, never before) — and rejects any other byte 0 (including `0x31`) with `CoreError::Malformed`. A shared stream listener may peek byte 0 at `accept()` time, routing `b == wire::outer::SETUP_FWD` to `accept_stream`, **must** pass byte 0 unread into the stream handed to Core, and **must never** interleave out-of-band frames into a stream once Core owns it.
    > [!WARNING]
    > **TLS ClientHello (`0x16`) Ordering Rule:** Byte `0x16` is a Datagram-only opcode (`SETUP_FRAG_ACK`), so `wire::outer::is_datagram(0x16) == true` and `wire::outer::is_core(0x16) == true`, whereas `wire::outer::is_stream(0x16) == false` and `wire::outer::is_reserved(0x16) == false`. Shared Stream listeners multiplexing TLS alongside Core on the same TCP port **MUST** match TLS `0x16` *before* checking `!is_core(b)` — or route strictly by matching `b == wire::outer::SETUP_FWD` (or guarding non-Core Stream traffic with `!is_stream(b) && !is_reserved(b)`).
 
@@ -576,26 +579,50 @@ pub trait StreamWrite: Send + Unpin + 'static {
 // Blanket impl provided: impl StreamWrite for Box<dyn StreamWrite>
 // Extension trait: StreamWriteExt { write, write_all, flush, shutdown }
 
+// --- Algorithm-Agnostic Hop-Local Padding (confluence_core::channel; NoPadding also at crate root) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PadFrameKind {
+    Setup,      // SETUP_FWD, SETUP_OK, SETUP_ERR, SETUP_COOKIE, SETUP_FRAG, SETUP_FRAG_ACK
+    HopControl, // ST_CLOSE/RENEW/RENEW_OK, DG_CLOSE/MTU/RENEW/RENEW_OK/MTU_ACK
+    E2eControl, // 1.0 RTT confirm, OPEN_OK, TARGET_*, ST_FIN, e2e::{ST,DG}_RENEW*, e2e::DG_{CLOSE,MTU*}
+    Data,       // app e2e::{ST,DG}_DATA*, transit-forwarded ST_DATA / DG_DATA
+}
+
+pub trait PadPolicy: Send + Sync + 'static {
+    /// Returns desired additional wire bytes (0 = no padding; Core accounts for 4 B wrapper/header
+    /// overhead and clamps strictly to live MTU / MAX_SETUP_PAD / STREAM_CHUNK).
+    /// Invoked strictly outside all Core locks; must never block.
+    fn pad_len(&self, kind: PadFrameKind, frame_index: u64, wire_len: usize) -> usize;
+}
+// Blanket impl provided: impl<P: PadPolicy + ?Sized> PadPolicy for Arc<P>
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoPadding; // Always returns 0; use Some(Arc::new(NoPadding)) to opt out of scope fallback
+
 pub trait IntoStreamHalves: Send + 'static {
     type Read: StreamRead;
     type Write: StreamWrite;
 
     fn caps(&self) -> ChannelCaps;
     fn source_tag(&self) -> [u8; 16] { [0u8; 16] }
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> { None }
     fn into_halves(self) -> (Self::Read, Self::Write);
 }
 
-pub struct BoxedStream { /* private */ }
+pub struct BoxedStream { /* private; Debug logs has_pad_policy: bool */ }
 impl BoxedStream {
-    pub fn from_stream<S: IntoStreamHalves>(stream: S) -> Self;
+    pub fn from_stream<S: IntoStreamHalves>(stream: S) -> Self; // captures stream.pad_policy()
     pub fn from_parts(
         caps: ChannelCaps,
         source_tag: [u8; 16],
         read: Box<dyn StreamRead>,
         write: Box<dyn StreamWrite>,
     ) -> Self;
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self;
 }
-// Implements: IntoStreamHalves
+// Implements: IntoStreamHalves (forwards captured pad_policy)
 
 pub trait StreamCarrier: Send + Sync + 'static {
     type Stream: IntoStreamHalves;
@@ -644,8 +671,9 @@ pub trait DatagramLink: Send + Sync + 'static {
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>>;
     fn source_tag(&self) -> [u8; 16] { [0u8; 16] }
     fn link_id(&self) -> LinkId;
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> { None }
 }
-// Blanket impl provided: impl<L: DatagramLink + ?Sized> DatagramLink for Arc<L>
+// Blanket impl provided: impl<L: DatagramLink + ?Sized> DatagramLink for Arc<L> (forwards pad_policy)
 // Extension trait: DatagramLinkExt { send_ready, send, recv }
 
 pub trait DatagramCarrier: Send + Sync + 'static {
@@ -702,6 +730,11 @@ Because `DatagramLink::try_send` returns `Err(TrySendError { error, packet })` o
   * **Generation-scoped idempotency:** Each `DatagramIngress` handle is bound to the attachment generation created when it was returned. Calling `ingress.detach()` multiple times — or calling `detach()` on a stale handle after the same owner detached and re-attached on a still-running shared port — is a strict no-op and never disturbs the newer attachment. (Duplicate active `attach_datagram` calls while the owner is already attached share the same attachment generation, preserving set semantics.)
   * **Idle retirement vs. shared-port `closed()`:** If no inbound owners remain and no active circuits or cookie-retry holds exist (`outbound_refs == 0`), the `DatagramPort` retires cleanly: its `max_datagram_ports` permit is released immediately for unrelated `LinkId`s, its 60-second CID wrap quarantine history is preserved under `LinkId`, its receive pump is woken to exit cleanly, and `DatagramIngress::closed()` resolves with `CoreError::Closed` once the pump has exited and dropped its `Arc<dyn DatagramLink>`. If other inbound owners or active circuits (`outbound_refs > 0`) remain, inbound setups for the detached owner stop immediately while active circuits continue uninterrupted, and `closed()` does **not** resolve until the underlying `DatagramPort` itself stops running.
   * **Same-tick `CoreError::Busy` re-attachment rule:** When detachment initiates port retirement, attempting to re-attach the **exact same** `LinkId` — either inbound via `attach_datagram` or outbound via `DatagramCarrier::open_link` / dialing — before the woken receive pump finishes exiting returns `CoreError::Busy` to uphold the single-pump invariant (never two concurrent `poll_recv` calls on one `LinkId`). Once `ingress.closed().await` resolves, the pump has exited and re-attaching the same `LinkId` succeeds immediately while inheriting its 60-second CID quarantine history.
+* **Hop-Local `PadPolicy` Precedence, Scope Fallback & Wrapper Forwarding:**
+  * Core selects the hop-local padding policy per leg with exact precedence: per-channel `IntoStreamHalves::pad_policy()` / `DatagramLink::pad_policy()` when `Some`, otherwise `ScopeBuilder::with_pad_policy(...)` (default `None`). Return `Some(Arc::new(NoPadding))` from a clean/loopback channel to opt out cleanly of a scope-wide fallback at `0 B` wire overhead.
+  * **Hop-locality across Transits:** Hop-local `ST_PAD` (`0x31`) and `DG_PADDED` (`0x21`) are stripped immediately at ingress and NEVER forwarded downstream; intermediate Transits apply only the outbound leg's `PadPolicy`, so an adversarial edge hop can pad aggressively while clean downstream hops pay `0 B`.
+  * **Mandatory vertical wrapper forwarding:** Any delegating Seam 1 vertical wrapper around `IntoStreamHalves` or `DatagramLink` **MUST** forward `fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> { self.inner.pad_policy() }` (unless intentionally overriding it), or wrapping a padded link will silently drop its `PadPolicy`!
+  * **`frame_index` & `wire_len` semantics:** `frame_index` starts at `0` per outbound Stream leg or Datagram `Binding` / setup attempt (resetting to `0` on cookie retries so every attempt is deterministic; stateless `SETUP_COOKIE` / `SETUP_FRAG_ACK` replies pass `frame_index = 0`). `wire_len` is the complete unpadded outer frame length (including the 4 B `ST_*` or 5 B/6 B `DG_*` header). Returning `0` omits padding completely (`0 B` overhead); returning `> 0` emits explicit `0x00`-filled padding clamped strictly to live MTU / `MAX_SETUP_PAD (2048)` / `STREAM_CHUNK (16384)`.
 * **Registration, Unregistration & Default-Deny Forwarding:** Registering an outbound carrier via `scope.register_stream_carrier(name, carrier)` or `scope.register_datagram_carrier(name, carrier)` **only** enables outbound first-hop dials; it never accepts inbound forwarding. Outbound carriers can be removed cleanly at runtime via `scope.unregister_stream_carrier(name) -> bool` and `scope.unregister_datagram_carrier(name) -> bool` (future dials fail with `CoreError::Unpublished` before credential fetch; already-established sessions, in-flight dials that already resolved the carrier, and published transits are unaffected; the name may be re-registered afterward).
 
 ```mermaid
@@ -721,6 +754,7 @@ stateDiagram-v2
 4. **Lost Wakers on `poll_send_ready` / `poll_recv`:** Returning `Poll::Pending` without registering `cx.waker()` stalls Core's receive pump or reliable send loops permanently.
 5. **Broken Rollback or Stranded Packets in `try_send`:** Failing to undo in-place header/tag/encryption mutations before returning `Err(TrySendError)` corrupts retried packets; absorbing `WouldBlock` and returning `Ok(())` without an autonomous flush mechanism strands packets permanently when no further `poll_send_ready` call occurs.
 6. **Immediate Same-Tick Re-Attach Without Awaiting `closed()`:** After detaching an idle `DatagramPort`, re-attaching the exact same `LinkId` before its woken receive pump exits returns `CoreError::Busy`; await `ingress.closed().await` first if reusing the same `LinkId`.
+7. **Dropping `pad_policy()` in Vertical Seam 1 Wrappers:** Failing to delegate `pad_policy(&self)` on a vertical `IntoStreamHalves` or `DatagramLink` wrapper silently inherits the trait's default `None`, disabling the inner channel's `PadPolicy` (or falling back to `ScopeBuilder::with_pad_policy`). Always forward `self.inner.pad_policy()` unless intentionally overriding it.
 
 ---
 
@@ -1306,6 +1340,13 @@ impl E2eStream {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, CoreError>;
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), CoreError>;
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError>;
+    pub fn poll_write_padded(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>>;
+    pub async fn write_padded(&mut self, buf: &[u8], pad_len: usize) -> Result<usize, CoreError>;
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError>;
     pub async fn flush(&mut self) -> Result<(), CoreError>;
     pub async fn shutdown(&mut self) -> Result<(), CoreError>;
@@ -1323,6 +1364,13 @@ impl E2eStreamWrite {
     pub const fn peer(&self) -> PublicKey;
     pub const fn max_write_size(&self) -> usize;
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, CoreError>;
+    pub fn poll_write_padded(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>>;
+    pub async fn write_padded(&mut self, buf: &[u8], pad_len: usize) -> Result<usize, CoreError>;
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), CoreError>;
     pub async fn flush(&mut self) -> Result<(), CoreError>;
     pub async fn shutdown(&mut self) -> Result<(), CoreError>;
@@ -1338,6 +1386,8 @@ impl E2eDatagram {
     pub fn into_link(self) -> E2eDatagramLink;
     pub fn send(&self, pkt: PacketBuf) -> Result<(), CoreError>;
     pub async fn send_wait(&self, pkt: PacketBuf) -> Result<(), CoreError>;
+    pub fn send_padded(&self, pkt: PacketBuf, pad_len: usize) -> Result<(), CoreError>;
+    pub async fn send_wait_padded(&self, pkt: PacketBuf, pad_len: usize) -> Result<(), CoreError>;
     pub async fn recv(&self) -> Result<PacketBuf, CoreError>;
     pub fn close(&self);
 }
@@ -1369,6 +1419,10 @@ impl E2eDatagramLink {
   * **Independent Directions:** Receiving `ST_FIN` closes only the inbound half; outbound writes remain open until local `shutdown()` sends `ST_FIN`. Once both directions complete `ST_FIN`, the session closes cleanly (`CoreError::Closed`).
   * **Destination Bridge:** Core bridges the `BoxedStream` returned by `StreamEndpointHandler::open` bidirectionally (`e2e EOF -> app.shutdown()`, `app EOF -> e2e.shutdown()`). A fatal error on either side aborts the bridge immediately so `ScopeInstance::is_drained()` releases promptly.
   * **Live RBAC Claims:** Keep a clone of `auth: SessionAuth` inside your local service task and observe `auth.changed().await` or read `auth.context::<MyRole>()` on each request to react to role changes or downgrades on in-band renewal without re-authenticating inside the application protocol.
+  * **End-to-End Padded Stream Writes (`poll_write_padded` / `write_padded`):** Both `E2eStream` and `E2eStreamWrite` expose `poll_write_padded` (poll-based, cancellation-safe across alternating `poll_write` and `poll_write_padded` calls via the shared write permit) and `async fn write_padded(buf, pad_len)` for Seam 4 payload-shape masking across untrusted intermediate Transits **without requiring any Destination endpoint wrapper**.
+    * `pad_len` specifies **desired additional encrypted wire bytes** (`0` emits an unpadded `e2e::ST_DATA`; `buf.is_empty()` returns `Ok(0)` immediately).
+    * When `pad_len > 0` and `max_write_size > ST_OVERHEAD (19)`, Core writes `n = buf.len().min(max_write_size - 19)` payload bytes alongside a companion `e2e::ST_PAD` (`0x12`) record of `pad_wire = pad_len.clamp(19, max_write_size - n)` bytes (`pad_body = pad_wire - 19` explicit `0x00` bytes), atomically coalescing `[e2e::ST_DATA || e2e::ST_PAD]` into **one** outer `ST_DATA` chunk (`total <= negotiated_mtu.min(16384)`). This slicing is strictly monotonic in `pad_len` (no discontinuities when `pad_len` increases). When `max_write_size <= 19` (tiny MTU), it falls back cleanly to an unpadded write of `buf.len().min(max_write_size)` bytes.
+    * Destination strips `e2e::ST_PAD` automatically after E2E decryption, delivering exact plaintext to unmodified standard `StreamEndpointHandler` services while excluding all pad bytes from Destination `TrafficGate` quotas and byte telemetry.
   * **Seam 1 Nesting & `source_tag()`:** Unlike `E2eDatagramLink::source_tag()`, `impl IntoStreamHalves for E2eStream` inherits the default `[0u8; 16]`. Embedders nesting an inner `ScopeInstance`/`Node` directly over an outer `E2eStream` should wrap `E2eStream` to supply a per-peer `source_tag()` derived from `e2e_stream.peer()` if inner Stream flood-cookie isolation is desired.
 * **Datagram Lifecycle (`E2eDatagram`, `E2eDatagramLink` & `DatagramEndpointHandler`):**
   * **Dial & 1.0 RTT Confirmation:** `StagedDatagram::confirm()` sends empty `e2e::DG_DATA (seq = 0)` once within `scope.setup_timeout()` without waiting for an extra RTT (Destination suppresses empty `seq = 0`, and any subsequent application datagram also confirms Destination if the marker is lost).
@@ -1378,7 +1432,7 @@ impl E2eDatagramLink {
     * **Immediate `None` on teardown:** Core's session worker owns the backing `MtuSender` exclusively and drops it immediately upon entering teardown (**strictly before** best-effort `50 ms` `DG_CLOSE` network sends), or immediately if `open()` returns `Err`, times out, or is aborted prior to steady state — guaranteeing `payload_mtu.changed().await` resolves to `None` promptly in every termination path.
   * **Originator `payload_mtu_watch()` & Send Sizing:**
     * `E2eDatagram::payload_mtu_watch()` returns a pre-synchronized (`sample()`d) live `MtuWatch` tracking maximum application payload bytes (`path_mtu.saturating_sub(DG_OVERHEAD)`, matching `max_payload()`), likewise resolving `changed().await` to `None` strictly before best-effort `DG_CLOSE` sends on teardown.
-    * `send()` is non-blocking (`Err(CoreError::WouldBlock)` when the 16-packet TX queue is full); `send_wait()` awaits TX capacity and re-checks live `max_payload()`. In both cases, `pkt.len() > max_payload()` returns `Err(CoreError::MessageTooLarge(max_payload))` synchronously **without** transmitting or closing the session.
+    * `send()` / `send_padded(pkt, pad_len)` are non-blocking (`Err(CoreError::WouldBlock)` when the 16-packet TX queue is full); `send_wait()` / `send_wait_padded(pkt, pad_len)` await TX capacity and re-check live `max_payload()`. In all cases, `pkt.len() > max_payload()` returns `Err(CoreError::MessageTooLarge(max_payload))` synchronously **without** transmitting or closing the session. When `pad_len > 0`, Core emits encrypted `e2e::DG_DATA_PADDED` (`0x02`) adding `pad_len.max(2).min(live_max_payload - pkt.len())` total extra wire bytes (re-clamped at dequeue time against live `MtuWatch`, falling back cleanly to unpadded `0x01` if `pkt.len() + 2 > live_max_payload` or `pkt.headroom() < 16`). Destination strips `0x02` in place (`0` allocs) before delivering exact plaintext to unmodified `DatagramEndpointHandler`s and excludes pad bytes from `TrafficGate` and byte metrics.
   * **Zero-Cost Seam 1 Nesting (`E2eDatagram::into_link(self) -> E2eDatagramLink`):**
     * Converts an `E2eDatagram` into a zero-cost Seam 1 `DatagramLink` adapter sharing the exact same underlying session state, 16-packet TX/RX queues, `MtuWatch`, `HandleGuard`, and `LinkId` with zero extra tasks and zero packet copies (callers needing both handles may use `e2e.clone().into_link()`, though an attached `DatagramPort` should have one receive consumer).
     * Separates Seam 1 `DatagramLink` / `DatagramLinkExt` semantics from Seam 4 `E2eDatagram` semantics cleanly (avoiding method-resolution collisions on `Arc<E2eDatagram>::send`):
@@ -1419,6 +1473,7 @@ ScopeInstance::builder(keypair: ScopeKeypair, runtime: Runtime)
     .with_auth_limits(AuthLimits)
     .with_cookie_rotation(Duration)                // default: 120 s, clamped >= 1 s
     .with_setup_timeout(Duration)                  // default: 3 s, clamped [MIN_SETUP_TIMEOUT (1 s), MAX_SETUP_TIMEOUT (15 s)]
+    .with_pad_policy(Arc<dyn PadPolicy>)           // optional scope-wide fallback (default: None; overridden by channel Some(...))
     .build() -> Arc<ScopeInstance>;
 
 // Selected ScopeInstance lifecycle & administration methods:
@@ -1519,8 +1574,8 @@ Inspect operational health at any time with lock-free snapshots `scope.stats() -
 The following inventory documents the genuine v1 public API boundaries verified directly in `crates/confluence-core/src/` that outer-crate authors should account for:
 
 ### Wire Opacity & `PacketBuf`
-1. **Steady-state/control wire opcodes, E2E opcodes, codecs, and `route_cid` are crate-private:** `confluence_core::wire::outer` intentionally exports only the 6 opening/demux items (`SETUP_FWD`, `SETUP_FRAG`, `is_datagram`, `is_stream`, `is_reserved`, `is_core`); the 14 post-opening reply/steady-state/hop-control opcodes, encrypted E2E opcodes, parsers, and `route_cid` remain private to preserve Seam 1 opacity (Invariant #3).
-2. **Fixed `64 B` headroom / `64 B` tailroom, no `capacity()` getter, and fail-closed sensitive `into_vec`:** `PacketBuf` returns `InvalidParameter` rather than reallocating if stacked outer wrappers exceed `50 B` remaining headroom or `48 B` remaining tailroom. Reusable post-`reset()` capacity is computed from `&self` as `(headroom + len + tailroom).saturating_sub(HEADROOM_BYTES + TAILROOM_BYTES)`. `into_vec()` / `TryFrom<PacketBuf> for Vec<u8>` fails closed with `InvalidParameter` (and wipes on drop) if `is_sensitive()` is still `true`.
+1. **Steady-state/control wire opcodes, E2E opcodes, codecs, and `route_cid` are crate-private:** `confluence_core::wire::outer` intentionally exports only the 7 opening/demux items (`SETUP_FWD`, `SETUP_FRAG`, `DG_PADDED`, `is_datagram`, `is_stream`, `is_reserved`, `is_core`); the 15 non-opening reply/steady-state/hop-control/Stream-pad opcodes (including `ST_PAD 0x31`), encrypted E2E opcodes, parsers, and `route_cid` remain private to preserve Seam 1 opacity (Invariant #3).
+2. **Fixed `64 B` headroom / `64 B` tailroom, no `capacity()` getter, and fail-closed sensitive `into_vec`:** `PacketBuf` returns `InvalidParameter` rather than reallocating if stacked outer wrappers exceed `44 B` remaining headroom (when both E2E `0x02` and hop-local `0x21` padding are active; `50 B` unpadded) or `48 B` remaining tailroom. Reusable post-`reset()` capacity is computed from `&self` as `(headroom + len + tailroom).saturating_sub(HEADROOM_BYTES + TAILROOM_BYTES)`. `into_vec()` / `TryFrom<PacketBuf> for Vec<u8>` fails closed with `InvalidParameter` (and wipes on drop) if `is_sensitive()` is still `true`.
 
 ### Seam 1 — Channels & Listeners
 3. **RPITIT carriers and listeners are not object-safe:** Although `StreamCarrier`, `DatagramCarrier`, `StreamListener`, and `DatagramListener` all provide blanket `Arc<T>` impls, their RPITIT methods and associated types preclude `dyn StreamCarrier` / `dyn DatagramCarrier` / `dyn StreamListener` / `dyn DatagramListener`. Compose wrappers statically and rely on Core's single boundary erasure at registration/serve time.
@@ -1560,8 +1615,8 @@ Verify every applicable item before shipping an outer crate built on `confluence
 
 ### Framing, Buffers & MTU
 - [ ] **Pure Seam 1 boundary:** Transport carriers and wrappers contain zero Core crypto, credentials, or access policy.
-- [ ] **Opaque layering, exact overhead accounting & `TrySendError` compliance:** Every encapsulating wrapper strips all outer framing before returning to Core, exports `inner.caps().with_overhead(extra)` (and `.with_cap(...)` if bounded), stays within `PacketBuf` margins (`<= 50 B` headroom / `<= 48 B` tailroom), rolls back `payload()`/`headroom()`/`tailroom()` on every `try_send` failure, adjusts `MtuTooSmall` consistently with its `caps()` order, and never strands packets behind `Ok(())` without an autonomous flush mechanism.
-- [ ] **Byte-0 demux hygiene & TLS `0x16` ordering:** Shared-socket outer protocols use `confluence_core::wire::outer::{SETUP_FWD, SETUP_FRAG, is_core, is_datagram, is_stream, is_reserved}`, avoid `is_core(b)` (conservatively outside `0x10..=0x3F`), match TLS `0x16` before `!is_core(b)` on shared Stream listeners, use `precheck_datagram_setup` before allocating per-peer UDP state, and never inject non-Core frames into streams owned by Core.
+- [ ] **Opaque layering, exact overhead accounting, `PadPolicy` forwarding & `TrySendError` compliance:** Every encapsulating wrapper strips all outer framing before returning to Core, forwards `pad_policy(&self)` on vertical `IntoStreamHalves` / `DatagramLink` decorators (using `Some(Arc::new(NoPadding))` when opting a channel out of scope-wide padding), exports `inner.caps().with_overhead(extra)` (and `.with_cap(...)` if bounded), stays within `PacketBuf` margins (`<= 44 B` headroom when stacking `0x02` + `0x21` / `<= 50 B` unpadded, `<= 48 B` tailroom), rolls back `payload()`/`headroom()`/`tailroom()` on every `try_send` failure, adjusts `MtuTooSmall` consistently with its `caps()` order, and never strands packets behind `Ok(())` without an autonomous flush mechanism.
+- [ ] **Byte-0 demux hygiene & TLS `0x16` ordering:** Shared-socket outer protocols use `confluence_core::wire::outer::{SETUP_FWD, SETUP_FRAG, DG_PADDED, is_core, is_datagram, is_stream, is_reserved}`, avoid `is_core(b)` (conservatively outside `0x10..=0x3F`), match TLS `0x16` before `!is_core(b)` on shared Stream listeners (where `SETUP_FWD` remains the sole byte-0 opcode), guard unknown UDP peer creation with `matches!(b, SETUP_FWD | SETUP_FRAG | DG_PADDED) && precheck_datagram_setup(&pkt)` before allocating per-peer state, and never inject non-Core frames into streams owned by Core.
 - [ ] **Stable `LinkId`, `source_tag()` & clean detachment:** Stream listeners derive `IntoStreamHalves::source_tag()` from a connection-invariant peer identity (e.g., canonical peer IP only, never ephemeral TCP source port, because cookie retries open a new stream via `StreamCarrier::dial_stream()`); Datagram links propagate unique `LinkId::allocate()` unchanged through wrappers, keep `DatagramLink::source_tag()` stable across flood-cookie retries (canonical `IP:port` or IP-only for NAT-rebind resilience), drive `listener.accept_link()` + `attach_datagram(link)` directly rather than `serve_datagram_listener` when janitoring via `DatagramIngress`, detach idle/rejected links explicitly via `DatagramIngress::detach()` or `detach_datagram(link_id)`, and await `closed().await` before re-attaching the exact same `LinkId` if avoiding same-tick `CoreError::Busy`.
 - [ ] **Sensitive buffer hygiene:** Any secrets placed into a `PacketBuf` by outer code are marked via `mark_payload_sensitive()` (pre-reserving `+ HEADROOM_BYTES + TAILROOM_BYTES` before `from_vec` for pre-existing secrets) or wiped explicitly via `zeroize_payload()` / `zeroize_range()`; unsealed sensitive links handle fail-closed `into_vec()` cleanly.
 

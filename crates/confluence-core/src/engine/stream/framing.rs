@@ -10,9 +10,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::constants::{
-    CLOSE_SEND_TIMEOUT, COOKIE_SIZE, ERR_SIZE, FWD_HEADER, HOP_ACK_SIZE, MAX_CONTROL,
-    MAX_SETUP_SEGMENT, OK_SIZE, ST_HOP_HEADER, ST_OVERHEAD, STREAM_CHUNK,
-    STREAM_WRITE_BACKOFF_CAP, STREAM_WRITE_BACKOFF_INITIAL, STREAM_WRITE_RETRY_BUDGET,
+    CLOSE_SEND_TIMEOUT, COOKIE_SIZE, ERR_SIZE, FWD_HEADER, HOP_ACK_SIZE, MAX_CONSECUTIVE_PAD,
+    MAX_CONTROL, MAX_SETUP_PAD, MAX_SETUP_SEGMENT, OK_SIZE, ST_HOP_HEADER, ST_OVERHEAD,
+    STREAM_CHUNK, STREAM_WRITE_BACKOFF_CAP, STREAM_WRITE_BACKOFF_INITIAL,
+    STREAM_WRITE_RETRY_BUDGET,
 };
 use crate::crypto::cipher::StreamCipher;
 use crate::engine::context::{
@@ -21,13 +22,151 @@ use crate::engine::context::{
 use crate::error::CoreError;
 use crate::runtime::sync::{Watch, WatchReceiver};
 use crate::runtime::{Clock, MonotonicTime, TaskSpawner};
-use crate::seam::channel::{MtuWatch, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt};
+use crate::seam::channel::{
+    MtuWatch, PadFrameKind, PadPolicy, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+};
 use crate::types::ScopeKid;
 use crate::wire::opcodes::{e2e_st, outer};
 use crate::wire::setup::{
     DispatchPrefix, ForwardHeader, MODE_DEST, MODE_HOP, SetupCookieFrame, SetupErrFrame,
 };
 use crate::wire::stream::{StHopHeader, validate_st_e2e_body_len};
+
+// ---------------------------------------------------------------------------
+// Hop-Local Stream Padding State & Receiver DoS Guards (PR-0012, `0x31 ST_PAD`)
+// ---------------------------------------------------------------------------
+
+/// Per-outbound-stream-leg hop-local padding state (tracks effective [`PadPolicy`] + monotonic `frame_index`).
+#[derive(Clone)]
+pub(crate) struct StreamPadState {
+    policy: Option<Arc<dyn PadPolicy>>,
+    frame_index: u64,
+}
+
+impl StreamPadState {
+    #[inline]
+    pub fn new(
+        channel_policy: Option<Arc<dyn PadPolicy>>,
+        scope_policy: Option<&Arc<dyn PadPolicy>>,
+    ) -> Self {
+        Self {
+            policy: channel_policy.or_else(|| scope_policy.cloned()),
+            frame_index: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            policy: None,
+            frame_index: 0,
+        }
+    }
+
+    /// Queries the active [`PadPolicy`] for `(kind, frame_index, wire_len)` and returns
+    /// `Some(st_pad_len)` if a hop-local `ST_PAD` (`0x31`) frame should be atomically coalesced
+    /// immediately after this frame, or `None` for unmodified unpadded output.
+    ///
+    /// Enforces exact PR-0012 sender clamping:
+    /// - `req == 0` -> `None`.
+    /// - `Setup` / `HopControl`: `max_pad_payload = usize::from(current_mtu).min(MAX_SETUP_PAD)` (`<= 2048 B`).
+    /// - `E2eControl` / `Data`: `max_pad_payload = usize::from(current_mtu).min(STREAM_CHUNK)` (`<= 16384 B`).
+    /// - `st_pad_len = req.saturating_sub(ST_HOP_HEADER).min(max_pad_payload)`
+    ///   (`req in 1..=3` -> `Some(0)` -> 4 B header-only `[0x31, 0x00, 0x00, 0x00]`).
+    #[inline]
+    pub fn next_st_pad_len(
+        &mut self,
+        kind: PadFrameKind,
+        wire_len: usize,
+        current_mtu: u16,
+    ) -> Option<usize> {
+        let policy = self.policy.as_ref()?;
+        let idx = self.frame_index;
+        self.frame_index = self.frame_index.saturating_add(1);
+        let req = policy.pad_len(kind, idx, wire_len);
+        if req == 0 {
+            return None;
+        }
+        let max_pad_payload = match kind {
+            PadFrameKind::Setup | PadFrameKind::HopControl => {
+                usize::from(current_mtu).min(MAX_SETUP_PAD)
+            }
+            PadFrameKind::E2eControl | PadFrameKind::Data => {
+                usize::from(current_mtu).min(STREAM_CHUNK)
+            }
+        };
+        Some(req.saturating_sub(ST_HOP_HEADER).min(max_pad_payload))
+    }
+}
+
+/// Appends an explicitly zero-filled hop-local `ST_PAD` (`0x31`) frame onto `buf`.
+#[inline]
+pub(crate) fn append_st_pad(buf: &mut Vec<u8>, pad_len: usize) {
+    let hdr = StHopHeader {
+        kind: outer::ST_PAD,
+        ttl_or_dist: 0,
+        len: pad_len as u16,
+    };
+    buf.reserve(ST_HOP_HEADER + pad_len);
+    buf.extend_from_slice(&hdr.encode());
+    buf.resize(buf.len() + pad_len, 0u8);
+}
+
+/// Enforces outer `ST_PAD` (`0x31`) DoS caps uniformly across Endpoints and Transits:
+/// - `MAX_SETUP_PAD (2048 B)` after setup (`last_outer_kind == None`) or hop controls
+///   (`ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`), and `STREAM_CHUNK (16384 B)` only after `ST_DATA`.
+/// - `MAX_CONSECUTIVE_PAD (1)` consecutive `ST_PAD` frames without an intervening real outer frame.
+pub(crate) struct OuterPadRxGuard {
+    last_outer_kind: Option<u8>,
+    consecutive_pad: usize,
+}
+
+impl OuterPadRxGuard {
+    pub const fn new() -> Self {
+        Self {
+            last_outer_kind: None,
+            consecutive_pad: 0,
+        }
+    }
+
+    #[inline]
+    pub fn on_real_frame(&mut self, kind: u8) {
+        self.last_outer_kind = Some(kind);
+        self.consecutive_pad = 0;
+    }
+
+    #[inline]
+    pub fn on_st_pad(&mut self, pad_len: usize) -> Result<(), CoreError> {
+        self.consecutive_pad = self.consecutive_pad.saturating_add(1);
+        if self.consecutive_pad > MAX_CONSECUTIVE_PAD {
+            return Err(CoreError::Malformed);
+        }
+        let cap = if self.last_outer_kind == Some(outer::ST_DATA) {
+            STREAM_CHUNK
+        } else {
+            MAX_SETUP_PAD
+        };
+        if pad_len > cap {
+            return Err(CoreError::Malformed);
+        }
+        Ok(())
+    }
+}
+
+/// Drains and discards `len` bytes of hop-local `ST_PAD` payload using a fixed `[u8; 1024]`
+/// stack buffer (zero heap allocations; returns `CoreError::UnexpectedEof` if truncated).
+pub(crate) async fn drain_st_pad<R: StreamRead + ?Sized>(
+    reader: &mut R,
+    mut len: usize,
+) -> Result<(), CoreError> {
+    let mut sink = [0u8; 1024];
+    while len > 0 {
+        let step = len.min(sink.len());
+        reader.read_exact(&mut sink[..step]).await?;
+        len -= step;
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Stack-Buffered SETUP_FWD Reader (Spec §5.2 & §6.2 Stream Step 2)
@@ -299,6 +438,7 @@ async fn write_frame_tracked<W: StreamWrite + ?Sized>(
 }
 
 /// Best-effort bounded write (default `50 ms`) for terminal error/cookie/close frames.
+#[allow(dead_code)]
 pub(crate) async fn write_frame_best_effort<W: StreamWrite + ?Sized>(
     writer: &mut W,
     data: &[u8],
@@ -308,18 +448,76 @@ pub(crate) async fn write_frame_best_effort<W: StreamWrite + ?Sized>(
     let _ = with_deadline(clock, deadline, write_frame(writer, data, clock)).await;
 }
 
-/// Writes one hop control frame (`4 B` header + `24..=160 B` body) using a stack buffer.
-pub(crate) async fn write_hop_control<W: StreamWrite + ?Sized>(
+/// Writes `data` atomically coalesced with an optional trailing hop-local `ST_PAD` (`0x31`)
+/// frame when `pad_state` requests non-zero padding (zero extra allocation when unpadded).
+pub(crate) async fn write_frame_padded<W: StreamWrite + ?Sized>(
+    writer: &mut W,
+    data: &[u8],
+    pad_state: &mut StreamPadState,
+    kind: PadFrameKind,
+    current_mtu: u16,
+    clock: &dyn Clock,
+) -> Result<(), CoreError> {
+    if let Some(pad_len) = pad_state.next_st_pad_len(kind, data.len(), current_mtu) {
+        let mut combined = Vec::with_capacity(data.len() + ST_HOP_HEADER + pad_len);
+        combined.extend_from_slice(data);
+        append_st_pad(&mut combined, pad_len);
+        write_frame(writer, &combined, clock).await
+    } else {
+        write_frame(writer, data, clock).await
+    }
+}
+
+/// Best-effort bounded (`50 ms`) variant of [`write_frame_padded`] for terminal setup replies.
+pub(crate) async fn write_frame_best_effort_padded<W: StreamWrite + ?Sized>(
+    writer: &mut W,
+    data: &[u8],
+    pad_state: &mut StreamPadState,
+    kind: PadFrameKind,
+    current_mtu: u16,
+    clock: &dyn Clock,
+) {
+    let deadline = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
+    let _ = with_deadline(
+        clock,
+        deadline,
+        write_frame_padded(writer, data, pad_state, kind, current_mtu, clock),
+    )
+    .await;
+}
+
+/// Writes one hop control frame (`4 B` header + `24..=160 B` body), atomically coalescing an
+/// optional hop-local `ST_PAD` (`0x31`) frame when `pad_state` requests padding.
+///
+/// Retains the zero-allocation `[0u8; ST_HOP_HEADER + MAX_CONTROL]` stack fast path whenever
+/// unpadded, and reuses `scratch` when padded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_hop_control_padded<W: StreamWrite + ?Sized>(
     writer: &mut W,
     kind: u8,
     ttl_or_dist: u8,
     body: &[u8],
     clock: &dyn Clock,
+    pad_state: &mut StreamPadState,
+    current_mtu: u16,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), CoreError> {
     let mut dirty = false;
-    write_hop_control_tracked(writer, kind, ttl_or_dist, body, clock, &mut dirty).await
+    write_hop_control_tracked(
+        writer,
+        kind,
+        ttl_or_dist,
+        body,
+        clock,
+        &mut dirty,
+        pad_state,
+        current_mtu,
+        scratch,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_hop_control_tracked<W: StreamWrite + ?Sized>(
     writer: &mut W,
     kind: u8,
@@ -327,6 +525,9 @@ async fn write_hop_control_tracked<W: StreamWrite + ?Sized>(
     body: &[u8],
     clock: &dyn Clock,
     frame_dirty: &mut bool,
+    pad_state: &mut StreamPadState,
+    current_mtu: u16,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), CoreError> {
     let len = u16::try_from(body.len()).map_err(|_| CoreError::Malformed)?;
     let hdr = StHopHeader {
@@ -334,20 +535,29 @@ async fn write_hop_control_tracked<W: StreamWrite + ?Sized>(
         ttl_or_dist,
         len,
     };
-    let mut stack = [0u8; ST_HOP_HEADER + MAX_CONTROL];
     let total = ST_HOP_HEADER + body.len();
-    if total > stack.len() {
+    if total > ST_HOP_HEADER + MAX_CONTROL {
         return Err(CoreError::Malformed);
     }
-    stack[..ST_HOP_HEADER].copy_from_slice(&hdr.encode());
-    stack[ST_HOP_HEADER..total].copy_from_slice(body);
-    write_frame_tracked(writer, &stack[..total], clock, frame_dirty).await
+    if let Some(pad_len) = pad_state.next_st_pad_len(PadFrameKind::HopControl, total, current_mtu) {
+        scratch.clear();
+        scratch.reserve(total + ST_HOP_HEADER + pad_len);
+        scratch.extend_from_slice(&hdr.encode());
+        scratch.extend_from_slice(body);
+        append_st_pad(scratch, pad_len);
+        write_frame_tracked(writer, scratch, clock, frame_dirty).await
+    } else {
+        let mut stack = [0u8; ST_HOP_HEADER + MAX_CONTROL];
+        stack[..ST_HOP_HEADER].copy_from_slice(&hdr.encode());
+        stack[ST_HOP_HEADER..total].copy_from_slice(body);
+        write_frame_tracked(writer, &stack[..total], clock, frame_dirty).await
+    }
 }
 
 /// Seals one E2E stream record into `e2e_scratch` and writes it sliced across `ST_DATA` chunks
-/// respecting `current_mtu` and `floor`, reusing `chunk_scratch` to avoid hot-path allocations.
+/// respecting `current_mtu`, `floor`, and optional hop-local `pad_state`, reusing `chunk_scratch`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_e2e_record<W: StreamWrite + ?Sized>(
+pub(crate) async fn write_e2e_record_padded<W: StreamWrite + ?Sized>(
     writer: &mut W,
     tx_cipher: &mut StreamCipher,
     opcode: u8,
@@ -357,16 +567,31 @@ pub(crate) async fn write_e2e_record<W: StreamWrite + ?Sized>(
     clock: &dyn Clock,
     e2e_scratch: &mut Vec<u8>,
     chunk_scratch: &mut Vec<u8>,
+    pad_state: &mut StreamPadState,
+    pad_kind: PadFrameKind,
 ) -> Result<(), CoreError> {
     let chunk_cap = usize::from(current_mtu).min(STREAM_CHUNK);
     if current_mtu < floor || chunk_cap == 0 {
         return Err(CoreError::MtuTooSmall(current_mtu));
     }
     tx_cipher.seal_into(opcode, body, e2e_scratch)?;
-    write_st_data_chunks(writer, e2e_scratch, chunk_cap, clock, chunk_scratch).await
+    let mut dirty = false;
+    write_st_data_chunks_tracked(
+        writer,
+        e2e_scratch,
+        chunk_cap,
+        current_mtu,
+        clock,
+        chunk_scratch,
+        &mut dirty,
+        pad_state,
+        pad_kind,
+    )
+    .await
 }
 
 /// Writes raw bytes sliced into `ST_DATA` hop chunks of at most `chunk_cap` bytes each.
+#[allow(dead_code)]
 pub(crate) async fn write_st_data_chunks<W: StreamWrite + ?Sized>(
     writer: &mut W,
     raw: &[u8],
@@ -375,16 +600,32 @@ pub(crate) async fn write_st_data_chunks<W: StreamWrite + ?Sized>(
     chunk_scratch: &mut Vec<u8>,
 ) -> Result<(), CoreError> {
     let mut dirty = false;
-    write_st_data_chunks_tracked(writer, raw, chunk_cap, clock, chunk_scratch, &mut dirty).await
+    let mut pad_state = StreamPadState::none();
+    write_st_data_chunks_tracked(
+        writer,
+        raw,
+        chunk_cap,
+        chunk_cap.min(usize::from(u16::MAX)) as u16,
+        clock,
+        chunk_scratch,
+        &mut dirty,
+        &mut pad_state,
+        PadFrameKind::Data,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_st_data_chunks_tracked<W: StreamWrite + ?Sized>(
     writer: &mut W,
     raw: &[u8],
     chunk_cap: usize,
+    current_mtu: u16,
     clock: &dyn Clock,
     chunk_scratch: &mut Vec<u8>,
     frame_dirty: &mut bool,
+    pad_state: &mut StreamPadState,
+    pad_kind: PadFrameKind,
 ) -> Result<(), CoreError> {
     let limit = chunk_cap.clamp(1, STREAM_CHUNK);
     for slice in raw.chunks(limit) {
@@ -394,10 +635,15 @@ async fn write_st_data_chunks_tracked<W: StreamWrite + ?Sized>(
             ttl_or_dist: 0,
             len,
         };
+        let wire_len = ST_HOP_HEADER + slice.len();
+        let pad_opt = pad_state.next_st_pad_len(pad_kind, wire_len, current_mtu);
         chunk_scratch.clear();
-        chunk_scratch.reserve(ST_HOP_HEADER + slice.len());
+        chunk_scratch.reserve(wire_len + pad_opt.map_or(0, |p| ST_HOP_HEADER + p));
         chunk_scratch.extend_from_slice(&hdr.encode());
         chunk_scratch.extend_from_slice(slice);
+        if let Some(pad_len) = pad_opt {
+            append_st_pad(chunk_scratch, pad_len);
+        }
         write_frame_tracked(writer, chunk_scratch, clock, frame_dirty).await?;
     }
     Ok(())
@@ -420,15 +666,19 @@ pub(crate) enum InboundStreamFrame {
     /// Authenticated, decrypted credential-bearing `e2e::ST_RENEW` body stored in zeroizing memory
     /// (the underlying receive buffer slice has already been wiped in place).
     E2eRenew(Zeroizing<Vec<u8>>),
+    /// Authenticated, decrypted `e2e::ST_PAD` (`0x12`) record discarded with zero allocations.
+    E2ePad { body_len: usize },
     /// Authenticated, decrypted Stream E2E record (non-credential-bearing).
     E2eRecord { opcode: u8, body: Vec<u8> },
 }
 
 /// Stateful Stream E2E record reassembler that immediately surfaces interleaved hop control
-/// frames (`ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`) even mid-E2E record.
+/// frames (`ST_CLOSE`, `ST_RENEW`, `ST_RENEW_OK`) even mid-E2E record and transparently
+/// consumes & validates hop-local `ST_PAD` (`0x31`) frames without allocating.
 pub(crate) struct StreamFrameReader {
     e2e_buf: Vec<u8>,
     e2e_pos: usize,
+    outer_pad_rx: OuterPadRxGuard,
 }
 
 impl StreamFrameReader {
@@ -436,6 +686,7 @@ impl StreamFrameReader {
         Self {
             e2e_buf: Vec::with_capacity(4096),
             e2e_pos: 0,
+            outer_pad_rx: OuterPadRxGuard::new(),
         }
     }
 
@@ -481,6 +732,10 @@ impl StreamFrameReader {
             // Extracts body into Zeroizing<Vec<u8>> and immediately drops `opened`,
             // zeroizing `self.e2e_buf[start + 2..start + 3 + body_len]` in place (Spec §1.4).
             InboundStreamFrame::E2eRenew(opened.into_zeroizing_body())
+        } else if opcode == e2e_st::ST_PAD {
+            // Discard E2E pad record without allocating a Vec.
+            drop(opened);
+            InboundStreamFrame::E2ePad { body_len }
         } else {
             let body = opened.body().to_vec();
             drop(opened);
@@ -519,6 +774,13 @@ impl StreamFrameReader {
             let hdr = StHopHeader::parse(&hdr_raw)?;
             let frame_len = usize::from(hdr.len);
 
+            if hdr.kind == outer::ST_PAD {
+                self.outer_pad_rx.on_st_pad(frame_len)?;
+                drain_st_pad(reader, frame_len).await?;
+                continue;
+            }
+
+            self.outer_pad_rx.on_real_frame(hdr.kind);
             if hdr.kind == outer::ST_DATA {
                 let old_len = self.e2e_buf.len();
                 self.e2e_buf.resize(old_len + frame_len, 0);
@@ -592,7 +854,7 @@ pub(crate) enum WriterCtrlCmd {
 /// FIFO-ordered reverse `ST_CLOSE` frames, and flush barriers pass through this single FIFO channel.
 pub(crate) enum WriterDataCmd {
     /// Pre-sealed E2E record bytes sliced across `ST_DATA` chunks using live MTU.
-    E2eBytes(Vec<u8>),
+    E2eBytes { raw: Vec<u8>, pad_kind: PadFrameKind },
     /// Pre-framed outer `ST_DATA` chunk (already carries 4-byte `StHopHeader`, used by transit splice).
     PreFramed(Vec<u8>),
     /// FIFO-ordered outer hop control frame emitted strictly after preceding `ST_DATA` chunks.
@@ -639,13 +901,14 @@ pub(crate) struct StreamWriterHandle {
 
 impl StreamWriterHandle {
     /// Spawns a dedicated single-owner task driving `writer` with priority control interleaving,
-    /// interruptible teardown, and reusable scratch buffers.
+    /// interruptible teardown, reusable scratch buffers, and optional hop-local `PadPolicy`.
     pub fn spawn(
         mut writer: Box<dyn StreamWrite>,
         mtu_watch: MtuWatch,
         floor: u16,
         clock: Arc<dyn Clock>,
         spawner: &dyn TaskSpawner,
+        mut pad_state: StreamPadState,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = async_channel::bounded::<WriterCtrlCmd>(32);
         let (data_tx, data_rx) = async_channel::bounded::<WriterDataCmd>(16);
@@ -686,6 +949,7 @@ impl StreamWriterHandle {
 
                 match cmd {
                     Either::Left(Ok(WriterCtrlCmd::HopControl(frame))) => {
+                        let cur_mtu = mtu_watch.current();
                         match race2(
                             write_hop_control_tracked(
                                 &mut *writer,
@@ -694,6 +958,9 @@ impl StreamWriterHandle {
                                 &frame.body[..frame.len],
                                 &*clock,
                                 &mut frame_dirty,
+                                &mut pad_state,
+                                cur_mtu,
+                                &mut chunk_scratch,
                             ),
                             wait_teardown(&mut teardown_rx),
                         )
@@ -711,7 +978,7 @@ impl StreamWriterHandle {
                             }
                         }
                     }
-                    Either::Right(Ok(WriterDataCmd::E2eBytes(raw))) => {
+                    Either::Right(Ok(WriterDataCmd::E2eBytes { raw, pad_kind })) => {
                         let mtu = mtu_watch.current();
                         if mtu < floor {
                             let err = CoreError::MtuTooSmall(mtu);
@@ -724,9 +991,12 @@ impl StreamWriterHandle {
                                 &mut *writer,
                                 &raw,
                                 usize::from(mtu).min(STREAM_CHUNK),
+                                mtu,
                                 &*clock,
                                 &mut chunk_scratch,
                                 &mut frame_dirty,
+                                &mut pad_state,
+                                pad_kind,
                             ),
                             wait_teardown(&mut teardown_rx),
                         )
@@ -745,12 +1015,30 @@ impl StreamWriterHandle {
                         }
                     }
                     Either::Right(Ok(WriterDataCmd::PreFramed(raw))) => {
-                        match race2(
-                            write_frame_tracked(&mut *writer, &raw, &*clock, &mut frame_dirty),
-                            wait_teardown(&mut teardown_rx),
-                        )
-                        .await
-                        {
+                        let cur_mtu = mtu_watch.current();
+                        let send_fut = async {
+                            if let Some(pad_len) = pad_state.next_st_pad_len(
+                                PadFrameKind::Data,
+                                raw.len(),
+                                cur_mtu,
+                            ) {
+                                chunk_scratch.clear();
+                                chunk_scratch.reserve(raw.len() + ST_HOP_HEADER + pad_len);
+                                chunk_scratch.extend_from_slice(&raw);
+                                append_st_pad(&mut chunk_scratch, pad_len);
+                                write_frame_tracked(
+                                    &mut *writer,
+                                    &chunk_scratch,
+                                    &*clock,
+                                    &mut frame_dirty,
+                                )
+                                .await
+                            } else {
+                                write_frame_tracked(&mut *writer, &raw, &*clock, &mut frame_dirty)
+                                    .await
+                            }
+                        };
+                        match race2(send_fut, wait_teardown(&mut teardown_rx)).await {
                             Either::Left(Ok(())) => {}
                             Either::Left(Err(err)) => {
                                 fatal_err = Some(err.clone());
@@ -764,6 +1052,7 @@ impl StreamWriterHandle {
                         }
                     }
                     Either::Right(Ok(WriterDataCmd::HopControl(frame))) => {
+                        let cur_mtu = mtu_watch.current();
                         match race2(
                             write_hop_control_tracked(
                                 &mut *writer,
@@ -772,6 +1061,9 @@ impl StreamWriterHandle {
                                 &frame.body[..frame.len],
                                 &*clock,
                                 &mut frame_dirty,
+                                &mut pad_state,
+                                cur_mtu,
+                                &mut chunk_scratch,
                             ),
                             wait_teardown(&mut teardown_rx),
                         )
@@ -804,15 +1096,20 @@ impl StreamWriterHandle {
                 if !frame_dirty && !req.close_frames.is_empty() {
                     let deadline = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
                     for frame in &req.close_frames {
+                        let cur_mtu = mtu_watch.current();
                         let res = with_deadline(
                             &*clock,
                             deadline,
-                            write_hop_control(
+                            write_hop_control_tracked(
                                 &mut *writer,
                                 frame.kind,
                                 frame.ttl_or_dist,
                                 &frame.body[..frame.len],
                                 &*clock,
+                                &mut frame_dirty,
+                                &mut pad_state,
+                                cur_mtu,
+                                &mut chunk_scratch,
                             ),
                         )
                         .await;

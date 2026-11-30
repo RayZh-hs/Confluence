@@ -23,11 +23,11 @@ use crate::packet::PacketBuf;
 use crate::protocol::mtu::DestPathMtu;
 use crate::runtime::sync::WatchReceiver;
 use crate::seam::auth::DatagramAction;
-use crate::seam::channel::{DatagramLink, DatagramLinkExt, MtuWatch};
+use crate::seam::channel::{DatagramLink, DatagramLinkExt, MtuWatch, PadFrameKind};
 use crate::seam::handler::DatagramEndpointHandler;
 use crate::trust::lease::TrafficGateCache;
 use crate::types::{Cid, Direction, Plane, Role};
-use crate::wire::datagram::strip_dg_data_header;
+use crate::wire::datagram::{strip_dg_data_header, unwrap_dg_data_padded_in_place};
 use crate::wire::opcodes::{e2e_dg, encode_wire_error_bytes, outer};
 use crate::wire::setup::SetupOkHeader;
 
@@ -81,7 +81,12 @@ pub(crate) async fn serve_datagram_destination(
     let confirm_deadline = clock.now().saturating_add(scope.setup_timeout);
     match race2(
         wait_shutdown(&mut shutdown_rx),
-        binding.send_reliable_until(PacketBuf::from_payload(&ok_wire), &*clock, confirm_deadline),
+        binding.send_reliable_until_kind(
+            PacketBuf::from_payload(&ok_wire),
+            PadFrameKind::Setup,
+            &*clock,
+            confirm_deadline,
+        ),
     )
     .await
     {
@@ -148,7 +153,12 @@ pub(crate) async fn serve_datagram_destination(
                     // Authenticated e2e::DG_CLOSE aborts AwaitingConfirm WITHOUT invoking handler!
                     return Err((CoreError::Closed, ConfirmAbortNotify::None));
                 }
-                e2e_dg::DG_DATA => {
+                e2e_dg::DG_DATA | e2e_dg::DG_DATA_PADDED => {
+                    if opcode == e2e_dg::DG_DATA_PADDED
+                        && unwrap_dg_data_padded_in_place(&mut pkt).is_err()
+                    {
+                        continue;
+                    }
                     // DG-01: Verify active lease AND non-shutdown even on empty seq == 0 marker!
                     if let Err(err) = lease.remaining() {
                         return Err((err, ConfirmAbortNotify::BestEffort));
@@ -389,7 +399,7 @@ fn send_dest_e2e_close_now(
 ) {
     let bytes = encode_wire_error_bytes(err);
     if let Ok(close_pkt) = build_e2e_packet(tx, e2e_dg::DG_CLOSE, &bytes, upstream_cid) {
-        let _ = binding.send_now(close_pkt);
+        let _ = binding.send_now_kind(close_pkt, PadFrameKind::E2eControl, binding.mtu());
     }
 }
 
@@ -407,7 +417,11 @@ async fn send_dest_e2e_close(
     }
     let bytes = encode_wire_error_bytes(err);
     if let Ok(close_pkt) = build_e2e_packet(tx, e2e_dg::DG_CLOSE, &bytes, upstream_cid) {
-        let _ = race2(wait_shutdown(shutdown_rx), binding.send_best_effort(close_pkt)).await;
+        let _ = race2(
+            wait_shutdown(shutdown_rx),
+            binding.send_best_effort_kind(close_pkt, PadFrameKind::E2eControl, binding.mtu()),
+        )
+        .await;
     }
 }
 

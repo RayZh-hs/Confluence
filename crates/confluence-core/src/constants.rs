@@ -129,6 +129,21 @@ pub const DG_HOP_CTRL_HEADER: usize = 6;
 /// Stream hop outer header size (`1` opcode + `1` ttl/dist + `2` len).
 pub const ST_HOP_HEADER: usize = 4;
 
+/// Maximum payload length (`len` field) of a setup, pre-confirmation, or
+/// post-hop-control hop-local `ST_PAD` (`0x31`) frame (`2048 B`, matching
+/// [`MAX_SETUP_SEGMENT`]).
+pub const MAX_SETUP_PAD: usize = 2048;
+
+/// Maximum consecutive `ST_PAD` (`0x31`) or `e2e::ST_PAD` (`0x12`) frames permitted
+/// without an intervening non-empty real frame before failing with [`crate::CoreError::Malformed`].
+pub const MAX_CONSECUTIVE_PAD: usize = 1;
+
+/// Hop-local `DG_PADDED` (`0x21`) outer wrapper header size (`1` opcode + `1` zero + `2` pad_len).
+pub const DG_PADDED_HEADER: usize = 4;
+
+/// Encrypted `e2e::DG_DATA_PADDED` (`0x02`) inner length-prefix size (`2` pad_len).
+pub const DG_E2E_PAD_HEADER: usize = 2;
+
 /// Minimum Datagram E2E record length after stripping the 5-byte hop header (`8` seq + `1` type + `16` tag).
 pub const DG_E2E_MIN_LEN: usize = 25;
 

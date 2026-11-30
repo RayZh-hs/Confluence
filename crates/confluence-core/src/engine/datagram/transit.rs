@@ -18,6 +18,7 @@ use crate::packet::PacketBuf;
 use crate::protocol::mtu::{MtuReporter, TransitMtuEvent, TransitPathMtu};
 use crate::protocol::renewal::{RenewalVerifierState, VerifierRenewalAction};
 use crate::seam::auth::{AuthRequest, DatagramAction, Lease};
+use crate::seam::channel::PadFrameKind;
 use crate::trust::lease::{LeaseHandle, TrafficGateCache};
 use crate::types::{Cid, Credential, Direction, Plane, PublicKey, Role, TargetRef};
 use crate::wire::datagram::{
@@ -79,7 +80,15 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
     {
         let now = clock.now();
         let ev = path_mtu.update_both(initial_left, initial_right, now);
-        handle_transit_mtu_event(ev, &mut mtu_reporter, &mut ctrl, &left, caller_cid, now);
+        handle_transit_mtu_event(
+            ev,
+            &mut mtu_reporter,
+            &mut ctrl,
+            &left,
+            caller_cid,
+            path_mtu.left_mtu(),
+            now,
+        );
     }
 
     let mut prefer_reverse = false;
@@ -161,12 +170,28 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
             Ev::LeftMtu(mtu) => {
                 let now = clock.now();
                 let change = path_mtu.update_left(mtu, now);
-                handle_transit_mtu_event(change, &mut mtu_reporter, &mut ctrl, &left, caller_cid, now);
+                handle_transit_mtu_event(
+                    change,
+                    &mut mtu_reporter,
+                    &mut ctrl,
+                    &left,
+                    caller_cid,
+                    path_mtu.left_mtu(),
+                    now,
+                );
             }
             Ev::RightMtu(mtu) => {
                 let now = clock.now();
                 let change = path_mtu.update_right(mtu, now);
-                handle_transit_mtu_event(change, &mut mtu_reporter, &mut ctrl, &left, caller_cid, now);
+                handle_transit_mtu_event(
+                    change,
+                    &mut mtu_reporter,
+                    &mut ctrl,
+                    &left,
+                    caller_cid,
+                    path_mtu.left_mtu(),
+                    now,
+                );
             }
             Ev::TimerFired => {
                 let now = clock.now();
@@ -177,7 +202,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     }
                 }
                 if let Some((epoch, mtu)) = mtu_reporter.poll_retry(now) {
-                    emit_hop_mtu(&mut ctrl, &left, caller_cid, epoch, mtu);
+                    emit_hop_mtu(
+                        &mut ctrl,
+                        &left,
+                        caller_cid,
+                        epoch,
+                        mtu,
+                        path_mtu.left_mtu(),
+                    );
                 }
             }
             Ev::LeftPkt(Err(err)) | Ev::RightPkt(Err(err)) => break Err(err),
@@ -194,11 +226,18 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     if wire_len > out_limit {
                         let now = clock.now();
                         if let Some((ep, m)) = mtu_reporter.reassert(path_mtu.effective(), now) {
-                            emit_hop_mtu(&mut ctrl, &left, caller_cid, ep, m);
+                            emit_hop_mtu(
+                                &mut ctrl,
+                                &left,
+                                caller_cid,
+                                ep,
+                                m,
+                                path_mtu.left_mtu(),
+                            );
                         }
                         continue;
                     }
-                    // Spec §7.3: TrafficGate strictly on DG_DATA (full wire packet length!).
+                    // Spec §7.3: TrafficGate strictly on DG_DATA (full unpadded wire packet length!).
                     if let Some(gate) = gate_cache.get(&lease) {
                         match gate.check_datagram(Direction::Ingress, wire_len) {
                             DatagramAction::Allow => {}
@@ -216,7 +255,8 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     if rewrite_dg_data_cid(&mut pkt, next_cid).is_err() {
                         continue;
                     }
-                    match right.send_now(pkt) {
+                    let right_eff_mtu = right.mtu().min(path_mtu.right_mtu());
+                    match right.send_now_kind(pkt, PadFrameKind::Data, right_eff_mtu) {
                         Ok(()) => {
                             scope
                                 .metrics
@@ -230,7 +270,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                 if let Some((ep, m)) =
                                     mtu_reporter.reassert(path_mtu.effective(), now)
                                 {
-                                    emit_hop_mtu(&mut ctrl, &left, caller_cid, ep, m);
+                                    emit_hop_mtu(
+                                        &mut ctrl,
+                                        &left,
+                                        caller_cid,
+                                        ep,
+                                        m,
+                                        path_mtu.left_mtu(),
+                                    );
                                 }
                             } else {
                                 handle_transit_mtu_event(
@@ -239,6 +286,7 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                     &mut ctrl,
                                     &left,
                                     caller_cid,
+                                    path_mtu.left_mtu(),
                                     now,
                                 );
                             }
@@ -295,7 +343,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                         let rem_ms = u64::try_from(rem.as_millis())
                                             .unwrap_or(u64::MAX)
                                             .max(1);
-                                        emit_hop_renew_ok(&mut ctrl, &left, caller_cid, ack_id, rem_ms);
+                                        emit_hop_renew_ok(
+                                            &mut ctrl,
+                                            &left,
+                                            caller_cid,
+                                            ack_id,
+                                            rem_ms,
+                                            path_mtu.left_mtu(),
+                                        );
                                     }
                                     VerifierRenewalAction::AuthorizeNew(new_id) => {
                                         let Some((session_id, publication_id)) =
@@ -337,7 +392,8 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                         let bytes = pkt.payload_mut();
                         bytes[1] = hdr.ttl_or_dist - 1;
                         bytes[2..6].copy_from_slice(&next_cid.raw().to_be_bytes());
-                        let _ = right.send_now(pkt);
+                        let right_eff_mtu = right.mtu().min(path_mtu.right_mtu());
+                        let _ = right.send_now_kind(pkt, PadFrameKind::HopControl, right_eff_mtu);
                     }
                 }
             }
@@ -354,7 +410,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     if wire_len > out_limit {
                         let now = clock.now();
                         if let Some((ep, m)) = mtu_reporter.reassert(path_mtu.effective(), now) {
-                            emit_hop_mtu(&mut ctrl, &left, caller_cid, ep, m);
+                            emit_hop_mtu(
+                                &mut ctrl,
+                                &left,
+                                caller_cid,
+                                ep,
+                                m,
+                                path_mtu.left_mtu(),
+                            );
                         }
                         continue;
                     }
@@ -374,7 +437,8 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     if rewrite_dg_data_cid(&mut pkt, caller_cid).is_err() {
                         continue;
                     }
-                    match left.send_now(pkt) {
+                    let left_eff_mtu = left.mtu().min(path_mtu.left_mtu());
+                    match left.send_now_kind(pkt, PadFrameKind::Data, left_eff_mtu) {
                         Ok(()) => {
                             scope
                                 .metrics
@@ -388,7 +452,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                 if let Some((ep, m)) =
                                     mtu_reporter.reassert(path_mtu.effective(), now)
                                 {
-                                    emit_hop_mtu(&mut ctrl, &left, caller_cid, ep, m);
+                                    emit_hop_mtu(
+                                        &mut ctrl,
+                                        &left,
+                                        caller_cid,
+                                        ep,
+                                        m,
+                                        path_mtu.left_mtu(),
+                                    );
                                 }
                             } else {
                                 handle_transit_mtu_event(
@@ -397,6 +468,7 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                                     &mut ctrl,
                                     &left,
                                     caller_cid,
+                                    path_mtu.left_mtu(),
                                     now,
                                 );
                             }
@@ -423,7 +495,8 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                     let bytes = pkt.payload_mut();
                     bytes[1] = distance;
                     bytes[2..6].copy_from_slice(&caller_cid.raw().to_be_bytes());
-                    let _ = left.send_now(pkt);
+                    let left_eff_mtu = left.mtu().min(path_mtu.left_mtu());
+                    let _ = left.send_now_kind(pkt, PadFrameKind::HopControl, left_eff_mtu);
                 }
             }
             Ev::AuthDone(id, res) => match res {
@@ -449,7 +522,14 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                         Err(err) => break Err(err),
                     };
                     let rem_ms = u64::try_from(rem.as_millis()).unwrap_or(u64::MAX).max(1);
-                    emit_hop_renew_ok(&mut ctrl, &left, caller_cid, id, rem_ms);
+                    emit_hop_renew_ok(
+                        &mut ctrl,
+                        &left,
+                        caller_cid,
+                        id,
+                        rem_ms,
+                        path_mtu.left_mtu(),
+                    );
                 }
                 Err(err) if err.is_retryable() => {
                     verifier.complete(id, false);
@@ -481,7 +561,9 @@ pub(crate) async fn run_datagram_transit(params: DatagramTransitParams) {
                 cid: caller_cid,
             }
             .encode_packet(&sealed);
-            left.send_best_effort(close_pkt).await;
+            let left_eff_mtu = left.mtu().min(path_mtu.left_mtu());
+            left.send_best_effort_kind(close_pkt, PadFrameKind::HopControl, left_eff_mtu)
+                .await;
         }
     }
 }
@@ -492,13 +574,14 @@ fn handle_transit_mtu_event(
     ctrl: &mut ControlCipher,
     left: &Binding,
     caller_cid: Cid,
+    left_clamped_mtu: u16,
     now: crate::runtime::MonotonicTime,
 ) {
     match event {
         TransitMtuEvent::Unchanged => {}
         TransitMtuEvent::Updated(mtu) | TransitMtuEvent::FloorViolation { mtu, .. } => {
             if let Some((epoch, adv)) = reporter.publish(mtu, now) {
-                emit_hop_mtu(ctrl, left, caller_cid, epoch, adv);
+                emit_hop_mtu(ctrl, left, caller_cid, epoch, adv, left_clamped_mtu);
             }
         }
     }
@@ -510,6 +593,7 @@ fn emit_hop_mtu(
     caller_cid: Cid,
     epoch: u32,
     mtu: u16,
+    left_clamped_mtu: u16,
 ) {
     if let Ok(sealed) = ctrl.seal(outer::DG_MTU, &encode_mtu_payload(epoch, mtu)) {
         let pkt = DgHopControlHeader {
@@ -518,7 +602,8 @@ fn emit_hop_mtu(
             cid: caller_cid,
         }
         .encode_packet(&sealed);
-        let _ = left.send_now(pkt);
+        let eff_mtu = left.mtu().min(left_clamped_mtu);
+        let _ = left.send_now_kind(pkt, PadFrameKind::HopControl, eff_mtu);
     }
 }
 
@@ -528,6 +613,7 @@ fn emit_hop_renew_ok(
     caller_cid: Cid,
     renewal_id: u64,
     rem_ms: u64,
+    left_clamped_mtu: u16,
 ) {
     if let Ok(sealed) = ctrl.seal(
         outer::DG_RENEW_OK,
@@ -539,6 +625,7 @@ fn emit_hop_renew_ok(
             cid: caller_cid,
         }
         .encode_packet(&sealed);
-        let _ = left.send_now(pkt);
+        let eff_mtu = left.mtu().min(left_clamped_mtu);
+        let _ = left.send_now_kind(pkt, PadFrameKind::HopControl, eff_mtu);
     }
 }

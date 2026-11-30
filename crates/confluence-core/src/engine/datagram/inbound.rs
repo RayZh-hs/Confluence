@@ -26,7 +26,7 @@ use crate::packet::PacketBuf;
 use crate::protocol::fragment::FragmentReceipt;
 use crate::protocol::setup::{HopOkRewriteParams, HopSetupRewrite, compute_tail_aad};
 use crate::runtime::sync::WatchReceiver;
-use crate::seam::channel::AdmissionAttempt;
+use crate::seam::channel::{AdmissionAttempt, PadFrameKind};
 use crate::trust::registry::{EndpointHandlerKind, ResolvedTransitHandler};
 use crate::types::{Cid, Plane, Role};
 use crate::wire::opcodes::{encode_wire_error, outer};
@@ -128,7 +128,11 @@ async fn handle_datagram_setup(
                 .encode();
                 let _ = race2(
                     wait_shutdown(&mut shutdown_rx),
-                    port.send_best_effort(PacketBuf::from_payload(&frame)),
+                    port.send_best_effort_padded(
+                        PacketBuf::from_payload(&frame),
+                        scope.pad_policy.as_ref(),
+                        PadFrameKind::Setup,
+                    ),
                 )
                 .await;
             }
@@ -178,7 +182,11 @@ async fn handle_datagram_setup(
         if let Some(ack) = rcpt.acknowledge(clock.now()) {
             let _ = race2(
                 wait_shutdown(&mut shutdown_rx),
-                port.send_best_effort(PacketBuf::from_payload(&ack.encode())),
+                port.send_best_effort_padded(
+                    PacketBuf::from_payload(&ack.encode()),
+                    scope.pad_policy.as_ref(),
+                    PadFrameKind::Setup,
+                ),
             )
             .await;
         }
@@ -439,7 +447,9 @@ async fn handle_datagram_setup(
                 }
             };
 
-            match out_port.bind(Some(Arc::clone(&scope.metrics))) {
+            match out_port
+                .bind_with_pad_policy(Some(Arc::clone(&scope.metrics)), scope.pad_policy.clone())
+            {
                 Ok(b) => b,
                 Err(err) => {
                     send_dg_setup_err(
@@ -457,7 +467,9 @@ async fn handle_datagram_setup(
             }
         };
 
-        let left = match port.bind(Some(Arc::clone(&scope.metrics))) {
+        let left = match port
+            .bind_with_pad_policy(Some(Arc::clone(&scope.metrics)), scope.pad_policy.clone())
+        {
             Ok(b) => b,
             Err(err) => {
                 send_dg_setup_err(
@@ -704,8 +716,9 @@ async fn handle_datagram_setup(
                     }
                     let send_ok = match race2(
                         wait_shutdown(&mut shutdown_rx),
-                        left.send_reliable_until(
+                        left.send_reliable_until_kind(
                             PacketBuf::from_payload(&ok_wire),
+                            PadFrameKind::Setup,
                             &*clock,
                             setup_deadline,
                         ),
@@ -765,7 +778,11 @@ async fn handle_datagram_setup(
                         {
                             let _ = race2(
                                 wait_shutdown(&mut shutdown_rx),
-                                left.send_best_effort(PacketBuf::from_payload(&rewritten)),
+                                left.send_best_effort_kind(
+                                    PacketBuf::from_payload(&rewritten),
+                                    PadFrameKind::Setup,
+                                    left.mtu(),
+                                ),
                             )
                             .await;
                         }
@@ -832,7 +849,11 @@ async fn handle_datagram_setup(
                         {
                             let _ = race2(
                                 wait_shutdown(&mut shutdown_rx),
-                                left.send_best_effort(PacketBuf::from_payload(&rewritten)),
+                                left.send_best_effort_kind(
+                                    PacketBuf::from_payload(&rewritten),
+                                    PadFrameKind::Setup,
+                                    left.mtu(),
+                                ),
                             )
                             .await;
                         }
@@ -888,7 +909,9 @@ async fn handle_datagram_setup(
             return;
         };
 
-        let binding = match port.bind(Some(Arc::clone(&scope.metrics))) {
+        let binding = match port
+            .bind_with_pad_policy(Some(Arc::clone(&scope.metrics)), scope.pad_policy.clone())
+        {
             Ok(b) => b,
             Err(err) => {
                 send_dg_setup_err(
@@ -957,7 +980,11 @@ async fn send_dg_setup_err(
     .encode();
     let _ = race2(
         wait_shutdown(shutdown_rx),
-        port.send_best_effort(PacketBuf::from_payload(&frame)),
+        port.send_best_effort_padded(
+            PacketBuf::from_payload(&frame),
+            scope.pad_policy.as_ref(),
+            PadFrameKind::Setup,
+        ),
     )
     .await;
 }

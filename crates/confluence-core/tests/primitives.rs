@@ -1291,16 +1291,20 @@ fn public_key_scope_kid_zero_alloc_and_wire_outer_public_surface() {
     const _: () = {
         assert!(pub_outer::SETUP_FWD == 0x11);
         assert!(pub_outer::SETUP_FRAG == 0x15);
+        assert!(pub_outer::DG_PADDED == 0x21);
         assert!(pub_outer::is_datagram(pub_outer::SETUP_FWD));
         assert!(pub_outer::is_datagram(pub_outer::SETUP_FRAG));
+        assert!(pub_outer::is_datagram(pub_outer::DG_PADDED));
         assert!(pub_outer::is_stream(pub_outer::SETUP_FWD));
+        assert!(pub_outer::is_stream(0x31));
         assert!(!pub_outer::is_stream(pub_outer::SETUP_FRAG));
+        assert!(!pub_outer::is_stream(pub_outer::DG_PADDED));
         assert!(!pub_outer::is_stream(0x16));
         assert!(pub_outer::is_datagram(0x16));
         assert!(pub_outer::is_core(0x16));
-        assert!(pub_outer::is_reserved(0x21));
+        assert!(!pub_outer::is_reserved(0x21));
         assert!(pub_outer::is_reserved(0x22));
-        assert!(pub_outer::is_reserved(0x31));
+        assert!(!pub_outer::is_reserved(0x31));
         assert!(pub_outer::is_reserved(0x32));
         assert!(!pub_outer::is_core(0x00));
         assert!(!pub_outer::is_core(0x40));
@@ -1320,11 +1324,15 @@ fn public_key_scope_kid_zero_alloc_and_wire_outer_public_surface() {
     // Exhaustive 256-byte check on public confluence_core::wire::outer classifiers (0 allocs).
     let (o_allocs, o_deallocs, ()) = measure_allocs(|| {
         for op in 0u8..=255u8 {
-            let probe = [op, 0, 0, 0, 0, 0, 0, 0];
+            let probe = if op == pub_outer::DG_PADDED {
+                [op, 0, 0, 0, pub_outer::SETUP_FWD, 0, 0, 0]
+            } else {
+                [op, 0, 0, 0, 0, 0, 0, 0]
+            };
             assert_eq!(pub_outer::is_datagram(op), route_cid(&probe).is_some());
 
-            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x33..=0x35);
-            let expected_res = matches!(op, 0x21 | 0x22 | 0x31 | 0x32);
+            let expected_st = matches!(op, 0x11..=0x14 | 0x30 | 0x31 | 0x33..=0x35);
+            let expected_res = matches!(op, 0x22 | 0x32);
             assert_eq!(pub_outer::is_stream(op), expected_st);
             assert_eq!(pub_outer::is_reserved(op), expected_res);
             assert_eq!(
@@ -2129,4 +2137,197 @@ fn pr0011_zero_alloc_setup_timeout_accessor_and_precheck() {
         (0, 0),
         "setup_timeout() and pre-DH precheck rejections must perform (0, 0) allocs"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PR-0012 — Zero-Allocation Padding Hot Paths, Reused Zero-Fill & Serde
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr0012_zero_alloc_dg_padded_precheck_route_cid_stacked_seal_open_and_pad_policy() {
+    use confluence_core::channel::{NoPadding, PadFrameKind, PadPolicy};
+    use confluence_core::constants::{
+        DG_E2E_PAD_HEADER, DG_PADDED_HEADER, MAX_CONSECUTIVE_PAD, MAX_SETUP_PAD,
+    };
+    use confluence_core::{ScopeInstance, __conformance};
+
+    assert_eq!(MAX_SETUP_PAD, 2048);
+    assert_eq!(MAX_CONSECUTIVE_PAD, 1);
+    assert_eq!(DG_PADDED_HEADER, 4);
+    assert_eq!(DG_E2E_PAD_HEADER, 2);
+
+    // 1. `NoPadding` + blanket `Arc<P>` impl perform (0, 0) allocs.
+    let arc_no_pad: Arc<dyn PadPolicy> = Arc::new(NoPadding);
+    let (np_a, np_d, np_val) = measure_allocs(|| {
+        arc_no_pad.pad_len(PadFrameKind::Setup, 0, 140)
+            + arc_no_pad.pad_len(PadFrameKind::HopControl, 1, 30)
+            + arc_no_pad.pad_len(PadFrameKind::E2eControl, 2, 30)
+            + arc_no_pad.pad_len(PadFrameKind::Data, 3, 500)
+    });
+    assert_eq!(np_val, 0);
+    assert_eq!((np_a, np_d), (0, 0));
+
+    // 2. `precheck_datagram_setup` and `route_cid` on `0x21`-wrapped `SETUP_FWD`, `SETUP_FRAG`
+    //    frag 0, nested `0x21`, and corrupted `mac1` perform (0, 0) heap allocations!
+    let tr = TestRuntime::new();
+    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin_kp = ScopeKeypair::generate();
+    let cookies = HashMap::new();
+    let cid = Cid::from_parts(1, 42).unwrap();
+
+    let (_st1, fwd_wire) = SetupFlightBuilder::build(&SetupFlightParams {
+        local: &origin_kp,
+        plane: Plane::Datagram,
+        origin_local_mtu: 1400,
+        min_mtu: 1152,
+        upstream_cid: cid,
+        destination: scope.public_key(),
+        endpoint: "ep",
+        dest_credential: b"",
+        hops: &[],
+        cookies: &cookies,
+        wall_time_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+
+    let mut wrapped_fwd = PacketBuf::with_capacity(1400);
+    wrapped_fwd.spare_payload()[..fwd_wire.len()].copy_from_slice(&fwd_wire);
+    wrapped_fwd.advance_payload(fwd_wire.len()).unwrap();
+    __conformance::wrap_dg_padded(&mut wrapped_fwd, 96).unwrap();
+
+    let mut bad_mac_fwd = fwd_wire.clone();
+    let last = bad_mac_fwd.len() - 1;
+    bad_mac_fwd[last] ^= 0xFF;
+    let mut wrapped_bad_mac = PacketBuf::from_payload(&bad_mac_fwd);
+    __conformance::wrap_dg_padded(&mut wrapped_bad_mac, 32).unwrap();
+
+    // Multi-hop oversized flight fragmented into `SETUP_FRAG`, wrap fragment 0 in `0x21`.
+    let hop_kps: Vec<ScopeKeypair> = (0..5).map(|_| ScopeKeypair::generate()).collect();
+    let hop_inputs: Vec<HopFlightInput<'_>> = hop_kps
+        .iter()
+        .map(|kp| HopFlightInput {
+            peer: kp.public_key(),
+            target: "relay-hop-with-long-name-to-force-fragmentation-across-mtu",
+            credential: &[0x42u8; 100],
+        })
+        .collect();
+    let (_st_big, big_wire) = SetupFlightBuilder::build(&SetupFlightParams {
+        local: &origin_kp,
+        plane: Plane::Datagram,
+        origin_local_mtu: 1200,
+        min_mtu: 1152,
+        upstream_cid: cid,
+        destination: scope.public_key(),
+        endpoint: "ep",
+        dest_credential: &[0x11u8; 64],
+        hops: &hop_inputs,
+        cookies: &cookies,
+        wall_time_ms: 1_700_000_000_000,
+    })
+    .unwrap();
+    let PreparedFlight::Fragmented(burst) = FragmentBurst::prepare(&big_wire, 1200, cid).unwrap()
+    else {
+        panic!("expected fragmented setup burst");
+    };
+    let mut wrapped_frag0 = PacketBuf::with_capacity(1400);
+    let f0 = burst.frames()[0].payload();
+    wrapped_frag0.spare_payload()[..f0.len()].copy_from_slice(f0);
+    wrapped_frag0.advance_payload(f0.len()).unwrap();
+    __conformance::wrap_dg_padded(&mut wrapped_frag0, 24).unwrap();
+
+    let mut nested_wire = vec![outer::DG_PADDED, 0x00, 0x00, 0x00];
+    nested_wire.extend_from_slice(wrapped_fwd.payload());
+
+    let (pc_a, pc_d, (ok_fwd, ok_frag0, bad_ok, nested_ok, r_fwd, r_nested)) = measure_allocs(|| {
+        let ok_fwd = scope.precheck_datagram_setup(wrapped_fwd.payload());
+        let ok_frag0 = __conformance::precheck_datagram_setup_frame(
+            wrapped_frag0.payload(),
+            |kid, _seg, _m2| kid == hop_kps[0].scope_kid(),
+        );
+        let bad_ok = scope.precheck_datagram_setup(wrapped_bad_mac.payload());
+        let nested_ok = scope.precheck_datagram_setup(&nested_wire);
+        let r_fwd = route_cid(wrapped_fwd.payload());
+        let r_nested = route_cid(&nested_wire);
+        (ok_fwd, ok_frag0, bad_ok, nested_ok, r_fwd, r_nested)
+    });
+    assert!(ok_fwd);
+    assert!(ok_frag0);
+    assert!(!bad_ok);
+    assert!(!nested_ok);
+    assert_eq!(r_fwd, Some(Cid::UNBOUND));
+    assert_eq!(r_nested, None);
+    assert_eq!(
+        (pc_a, pc_d),
+        (0, 0),
+        "0x21 precheck and route_cid must perform (0, 0) allocs"
+    );
+
+    // 3. Stacked `0x02 e2e::DG_DATA_PADDED` + `0x21 DG_PADDED` TX + RX on pre-sized
+    //    `PacketBuf::with_capacity(1400)` performs (0, 0) heap allocations and keeps
+    //    the interior payload pointer identical!
+    let key = [0x5Au8; 32];
+    let mut tx = DatagramTx::new(&key);
+    let mut rx = DatagramRx::new(&key);
+    let mut pkt = PacketBuf::with_capacity(1400);
+    // Dirty tail residue after reset() to verify explicit zero-fill on the 0-alloc fast path.
+    pkt.spare_payload()[..400].fill(0xCC);
+    pkt.advance_payload(400).unwrap();
+    pkt.reset();
+    let msg = b"zero-alloc-stacked-padding-payload";
+    pkt.spare_payload()[..msg.len()].copy_from_slice(msg);
+    pkt.advance_payload(msg.len()).unwrap();
+    let orig_ptr = pkt.payload().as_ptr();
+
+    let (st_a, st_d, (hr_after, tr_after, pad_zeros_ok)) = measure_allocs(|| {
+        __conformance::prepare_dg_data_padded(&mut pkt, 80).unwrap();
+        let e2e_pad_zeros = pkt.payload()[2 + msg.len()..].iter().all(|&b| b == 0);
+        tx.seal(e2e_dg::DG_DATA_PADDED, &mut pkt).unwrap();
+        prepend_dg_data_header(&mut pkt, cid).unwrap();
+        let wrapped = __conformance::try_wrap_dg_padded(&mut pkt, 64, 1400);
+        assert!(wrapped);
+        let hr = pkt.headroom();
+        let tr = pkt.tailroom();
+        let outer_pad_len = usize::from(u16::from_be_bytes([pkt.payload()[2], pkt.payload()[3]]));
+        let outer_pad_zeros = pkt.payload()[pkt.len() - outer_pad_len..]
+            .iter()
+            .all(|&b| b == 0);
+
+        assert_eq!(__conformance::unwrap_dg_padded_in_place(&mut pkt), Ok(true));
+        assert_eq!(strip_dg_data_header(&mut pkt), Ok(cid));
+        let (seq, op) = rx.open(&mut pkt).unwrap();
+        assert_eq!((seq, op), (0, e2e_dg::DG_DATA_PADDED));
+        __conformance::unwrap_dg_data_padded_in_place(&mut pkt).unwrap();
+        (hr, tr, e2e_pad_zeros && outer_pad_zeros)
+    });
+    assert_eq!(
+        (st_a, st_d),
+        (0, 0),
+        "stacked 0x02 + 0x21 seal/wrap/unwrap/open must perform (0, 0) allocs"
+    );
+    assert!(hr_after >= 44, "headroom must stay >= 44 B (got {hr_after})");
+    assert!(tr_after >= 48, "tailroom must stay >= 48 B (got {tr_after})");
+    assert!(pad_zeros_ok, "both E2E and outer pad tails must be all 0x00");
+    assert_eq!(pkt.payload(), msg);
+    assert_eq!(pkt.payload().as_ptr(), orig_ptr);
+
+    // 4. `ForwardHeader::parse` rejects `ST_PAD (0x31)` at byte 0 with 0 allocs.
+    let st_pad_opening = [outer::ST_PAD, 0x00, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
+    let (fh_a, fh_d, fh_res) = measure_allocs(|| ForwardHeader::parse(&st_pad_opening));
+    assert_eq!(fh_res, Err(CoreError::Malformed));
+    assert_eq!((fh_a, fh_d), (0, 0));
+
+    // 5. Opt-in `serde` round-trip for `PadFrameKind`.
+    #[cfg(feature = "serde")]
+    {
+        for kind in [
+            PadFrameKind::Setup,
+            PadFrameKind::HopControl,
+            PadFrameKind::E2eControl,
+            PadFrameKind::Data,
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            let decoded: PadFrameKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, kind);
+        }
+    }
 }

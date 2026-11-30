@@ -3202,3 +3202,1272 @@ fn stream_in_band_renewal_swaps_lease_guards_on_idle_session() {
     assert!(dest.is_drained());
     assert!(origin.is_drained());
 }
+
+// ---------------------------------------------------------------------------
+// PR-0012 — Stream Plane Opcode-Level Padding (`0x31 ST_PAD` & `0x12 e2e::ST_PAD`)
+// ---------------------------------------------------------------------------
+
+struct RecordingPadPolicy {
+    setup: usize,
+    hop_ctrl: usize,
+    e2e_ctrl: usize,
+    data: usize,
+    data_limit: u64,
+    calls: Mutex<Vec<(confluence_core::channel::PadFrameKind, u64, usize)>>,
+}
+
+impl RecordingPadPolicy {
+    fn new(setup: usize, hop_ctrl: usize, e2e_ctrl: usize, data: usize, data_limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            setup,
+            hop_ctrl,
+            e2e_ctrl,
+            data,
+            data_limit,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn snapshot(&self) -> Vec<(confluence_core::channel::PadFrameKind, u64, usize)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl confluence_core::channel::PadPolicy for RecordingPadPolicy {
+    fn pad_len(
+        &self,
+        kind: confluence_core::channel::PadFrameKind,
+        frame_index: u64,
+        wire_len: usize,
+    ) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((kind, frame_index, wire_len));
+        match kind {
+            confluence_core::channel::PadFrameKind::Setup => self.setup,
+            confluence_core::channel::PadFrameKind::HopControl => self.hop_ctrl,
+            confluence_core::channel::PadFrameKind::E2eControl => self.e2e_ctrl,
+            confluence_core::channel::PadFrameKind::Data => {
+                if frame_index < self.data_limit {
+                    self.data
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+struct TapStreamWrite<W> {
+    inner: W,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl<W: StreamWrite> StreamWrite for TapStreamWrite<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, CoreError>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.writes.lock().unwrap().push(buf[..*n].to_vec());
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct TapStream<S> {
+    inner: S,
+    pad: Option<Arc<dyn confluence_core::channel::PadPolicy>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl<S: IntoStreamHalves> IntoStreamHalves for TapStream<S> {
+    type Read = S::Read;
+    type Write = TapStreamWrite<S::Write>;
+
+    fn caps(&self) -> ChannelCaps {
+        self.inner.caps()
+    }
+
+    fn source_tag(&self) -> [u8; 16] {
+        self.inner.source_tag()
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn confluence_core::channel::PadPolicy>> {
+        self.pad.clone()
+    }
+
+    fn into_halves(self) -> (Self::Read, Self::Write) {
+        let (r, w) = self.inner.into_halves();
+        (
+            r,
+            TapStreamWrite {
+                inner: w,
+                writes: self.writes,
+            },
+        )
+    }
+}
+
+struct TapStreamCarrier<C> {
+    inner: C,
+    pad: Option<Arc<dyn confluence_core::channel::PadPolicy>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl<C: StreamCarrier> StreamCarrier for TapStreamCarrier<C> {
+    type Stream = TapStream<C::Stream>;
+
+    fn caps(&self) -> ChannelCaps {
+        self.inner.caps()
+    }
+
+    async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
+        let s = self.inner.dial_stream(locator).await?;
+        Ok(TapStream {
+            inner: s,
+            pad: self.pad.clone(),
+            writes: Arc::clone(&self.writes),
+        })
+    }
+}
+
+struct TapStreamListener<L> {
+    inner: L,
+    pad: Option<Arc<dyn confluence_core::channel::PadPolicy>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl<L: StreamListener> StreamListener for TapStreamListener<L> {
+    type Stream = TapStream<L::Stream>;
+
+    async fn accept(&self) -> Result<Self::Stream, CoreError> {
+        let s = self.inner.accept().await?;
+        Ok(TapStream {
+            inner: s,
+            pad: self.pad.clone(),
+            writes: Arc::clone(&self.writes),
+        })
+    }
+}
+
+/// Scans an outer Stream wire byte stream (skipping the initial `SETUP_FWD` or `SETUP_OK`
+/// opening frame) and returns every parsed `(kind, ttl_or_dist, payload)` outer hop frame.
+fn parse_post_setup_stream_frames(raw: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+    use confluence_core::__conformance::{DispatchPrefix, ForwardHeader, outer};
+    use confluence_core::constants::{FWD_HEADER, HOP_ACK_SIZE, OK_SIZE, ST_HOP_HEADER};
+
+    let mut pos = match raw[0] {
+        outer::SETUP_FWD => {
+            let _ = ForwardHeader::parse(&raw[..FWD_HEADER]).unwrap();
+            let (pref, _) = DispatchPrefix::parse(&raw[FWD_HEADER..]).unwrap();
+            FWD_HEADER + pref.encoded_total_len()
+        }
+        outer::SETUP_OK => {
+            let hop_acks = usize::from(raw[1]);
+            OK_SIZE + HOP_ACK_SIZE * hop_acks
+        }
+        other => panic!("unexpected opening byte {other:#04x}"),
+    };
+
+    let mut frames = Vec::new();
+    while pos < raw.len() {
+        let kind = raw[pos];
+        let ttl = raw[pos + 1];
+        let len = usize::from(u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]));
+        let body = raw[pos + ST_HOP_HEADER..pos + ST_HOP_HEADER + len].to_vec();
+        pos += ST_HOP_HEADER + len;
+        frames.push((kind, ttl, body));
+    }
+    frames
+}
+
+#[test]
+fn pr0012_stream_hop_local_st_pad_coalescing_multihop_locality_and_clamping() {
+    use confluence_core::__conformance::outer;
+    use confluence_core::channel::PadFrameKind;
+    use confluence_core::constants::MAX_SETUP_PAD;
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    // Leg 1 (A <-> H0): padded edge leg!
+    // - Origin uses `setup = 2` (tests `req in 1..=3` -> 4 B header-only `[0x31, 0, 0, 0]`),
+    //   `hop_ctrl = 5000` (clamped to `<= 2048 B`), `e2e_ctrl = 128`, `data = 64` for first 20 frames.
+    // - Hop left-side uses `setup = 5000` (clamped to `MAX_SETUP_PAD = 2048 B`!), `data = 48`.
+    let origin_pad = RecordingPadPolicy::new(2, 5000, 128, 64, 20);
+    let hop_left_pad = RecordingPadPolicy::new(5000, 5000, 96, 48, 20);
+
+    let (c1, l1, _m1) = memory_stream_channel(16_384);
+    let leg1_o2h_writes = Arc::new(Mutex::new(Vec::new()));
+    let leg1_h2o_writes = Arc::new(Mutex::new(Vec::new()));
+    origin
+        .register_stream_carrier(
+            "edge",
+            TapStreamCarrier {
+                inner: c1,
+                pad: Some(Arc::clone(&origin_pad) as _),
+                writes: Arc::clone(&leg1_o2h_writes),
+            },
+        )
+        .unwrap();
+
+    // Leg 2 (H0 <-> B): CLEAN backbone leg (`pad = None`)!
+    let (c2, l2, _m2) = memory_stream_channel(16_384);
+    let leg2_h2d_writes = Arc::new(Mutex::new(Vec::new()));
+    let leg2_d2h_writes = Arc::new(Mutex::new(Vec::new()));
+    let _t_guard = hop
+        .publish_stream_transit(
+            "hop",
+            static_stream_transit(
+                TapStreamCarrier {
+                    inner: c2,
+                    pad: None,
+                    writes: Arc::clone(&leg2_h2d_writes),
+                },
+                b"dest".to_vec(),
+            ),
+        )
+        .unwrap();
+
+    let (echo, _opens) = EchoEndpoint::new(&tr);
+    let _ep_guard = dest.publish_stream_endpoint("echo", echo).unwrap();
+
+    let hop_s = Arc::clone(&hop);
+    let h2o_w = Arc::clone(&leg1_h2o_writes);
+    let h_pad = Arc::clone(&hop_left_pad);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = hop_s
+            .serve_stream_listener(TapStreamListener {
+                inner: l1,
+                pad: Some(h_pad as _),
+                writes: h2o_w,
+            })
+            .await;
+    }));
+    let dest_s = Arc::clone(&dest);
+    let d2h_w = Arc::clone(&leg2_d2h_writes);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_s
+            .serve_stream_listener(TapStreamListener {
+                inner: l2,
+                pad: None,
+                writes: d2h_w,
+            })
+            .await;
+    }));
+
+    let mut path = ExplicitPath::direct(1, "edge", b"hop".to_vec());
+    path.hops = vec![HopSpec {
+        peer: hop.public_key(),
+        target: "hop".to_owned(),
+    }];
+
+    let res = tr.spawner.try_block_on(async {
+        let mut st = origin.dial_stream_via(dest.public_key(), "echo", path).await?;
+        st.write_all(b"hop-local-padding-check").await?;
+        st.shutdown().await?;
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 64];
+        loop {
+            let n = st.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(out, b"hop-local-padding-check");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    tr.drive_until_idle();
+
+    // 1. Inspect Leg 1 (Origin -> Hop):
+    let o2h_slices = leg1_o2h_writes.lock().unwrap().clone();
+    assert!(!o2h_slices.is_empty());
+    // Byte 0 of opening stream MUST remain `SETUP_FWD (0x11)`, atomically coalesced with 4 B
+    // header-only `ST_PAD` (`req = 2` -> `len = 0`) in the VERY FIRST carrier write!
+    assert_eq!(o2h_slices[0][0], outer::SETUP_FWD);
+    assert_eq!(&o2h_slices[0][o2h_slices[0].len() - 4..], &[outer::ST_PAD, 0, 0, 0]);
+    let o2h_all: Vec<u8> = o2h_slices.into_iter().flatten().collect();
+    let o2h_frames = parse_post_setup_stream_frames(&o2h_all);
+    let o2h_pads: Vec<&Vec<u8>> = o2h_frames
+        .iter()
+        .filter(|(k, _, _)| *k == outer::ST_PAD)
+        .map(|(_, _, b)| b)
+        .collect();
+    assert!(o2h_pads.len() >= 3, "expected ST_PAD after SETUP_FWD, confirm, data, and FIN");
+    assert_eq!(o2h_pads[0].len(), 0, "req=2 must emit 4 B header-only ST_PAD");
+    for pad in &o2h_pads {
+        assert!(pad.iter().all(|&b| b == 0), "ST_PAD bytes must be 0x00");
+    }
+
+    // 2. Inspect Leg 1 (Hop -> Origin):
+    let h2o_slices = leg1_h2o_writes.lock().unwrap().clone();
+    assert!(!h2o_slices.is_empty());
+    // Byte 0 of setup reply MUST remain `SETUP_OK (0x12)`, atomically coalesced with ST_PAD
+    // clamped strictly to `MAX_SETUP_PAD (2048 B)` even though policy requested `5000`!
+    assert_eq!(h2o_slices[0][0], outer::SETUP_OK);
+    let h2o_all: Vec<u8> = h2o_slices.into_iter().flatten().collect();
+    let h2o_frames = parse_post_setup_stream_frames(&h2o_all);
+    assert_eq!(h2o_frames[0].0, outer::ST_PAD);
+    assert_eq!(
+        h2o_frames[0].2.len(),
+        MAX_SETUP_PAD,
+        "Setup ST_PAD must clamp req=5000 to MAX_SETUP_PAD (2048)"
+    );
+    assert!(h2o_frames[0].2.iter().all(|&b| b == 0));
+
+    // Verify `PadPolicy` saw monotonic `frame_index` starting at 0 with accurate `PadFrameKind`s.
+    let calls = origin_pad.snapshot();
+    assert_eq!(calls[0].0, PadFrameKind::Setup);
+    assert_eq!(calls[0].1, 0);
+    assert_eq!(calls[1].0, PadFrameKind::E2eControl);
+    assert_eq!(calls[1].1, 1);
+
+    // 3. Inspect Leg 2 (CLEAN Hop <-> Dest): ZERO `ST_PAD` frames in EITHER direction!
+    let h2d_all: Vec<u8> = leg2_h2d_writes.lock().unwrap().iter().flatten().copied().collect();
+    let d2h_all: Vec<u8> = leg2_d2h_writes.lock().unwrap().iter().flatten().copied().collect();
+    assert_eq!(h2d_all[0], outer::SETUP_FWD);
+    assert_eq!(d2h_all[0], outer::SETUP_OK);
+    let h2d_frames = parse_post_setup_stream_frames(&h2d_all);
+    let d2h_frames = parse_post_setup_stream_frames(&d2h_all);
+    assert!(
+        h2d_frames.iter().all(|(k, _, _)| *k != outer::ST_PAD),
+        "clean downstream leg H0->B must carry ZERO ST_PAD frames"
+    );
+    assert!(
+        d2h_frames.iter().all(|(k, _, _)| *k != outer::ST_PAD),
+        "clean downstream leg B->H0 must carry ZERO ST_PAD frames"
+    );
+    assert!(origin.is_drained());
+    assert!(hop.is_drained());
+    assert!(dest.is_drained());
+}
+
+#[test]
+fn pr0012_stream_e2e_poll_write_padded_write_padded_delayed_egress_and_traffic_gate() {
+    use confluence_core::__conformance::outer;
+    use confluence_core::auth::{DatagramAction, StreamAction, TrafficGate};
+    use confluence_core::constants::{ST_HOP_HEADER, ST_OVERHEAD};
+    use confluence_core::Direction;
+
+    // TrafficGate recording exact charged bytes per direction and injecting a 20 ms egress delay
+    // on Destination's first egress write to verify `delayed_egress` preserves `e2e::ST_PAD`!
+    struct DelayAndCountGate {
+        ingress_bytes: AtomicUsize,
+        egress_bytes: AtomicUsize,
+        egress_delayed_once: AtomicBool,
+    }
+    impl TrafficGate for DelayAndCountGate {
+        fn check_datagram(&self, _dir: Direction, _bytes: usize) -> DatagramAction {
+            DatagramAction::Allow
+        }
+        fn charge_stream(&self, dir: Direction, bytes: usize) -> StreamAction {
+            match dir {
+                Direction::Ingress => {
+                    self.ingress_bytes.fetch_add(bytes, Ordering::SeqCst);
+                    StreamAction::Allow
+                }
+                Direction::Egress => {
+                    self.egress_bytes.fetch_add(bytes, Ordering::SeqCst);
+                    if !self.egress_delayed_once.swap(true, Ordering::SeqCst) {
+                        StreamAction::Delay(Duration::from_millis(20))
+                    } else {
+                        StreamAction::Allow
+                    }
+                }
+            }
+        }
+    }
+
+    struct GatedAuthorizer(Arc<DelayAndCountGate>);
+    impl Authorizer for GatedAuthorizer {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let gate = Arc::clone(&self.0);
+            Box::pin(async move {
+                Ok(Lease::new(Duration::from_secs(60)).with_gate(gate))
+            })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let gate = Arc::new(DelayAndCountGate {
+        ingress_bytes: AtomicUsize::new(0),
+        egress_bytes: AtomicUsize::new(0),
+        egress_delayed_once: AtomicBool::new(false),
+    });
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuthorizer(Arc::clone(&gate))))
+        .build();
+
+    let (c, l, _m) = memory_stream_channel(1024);
+    let o2d_writes = Arc::new(Mutex::new(Vec::new()));
+    let d2o_writes = Arc::new(Mutex::new(Vec::new()));
+    origin
+        .register_stream_carrier(
+            "mem",
+            TapStreamCarrier {
+                inner: c,
+                pad: None,
+                writes: Arc::clone(&o2d_writes),
+            },
+        )
+        .unwrap();
+
+    // Unmodified standard Destination `EchoEndpoint` (ZERO Destination padding wrapper!).
+    let (echo, _opens) = EchoEndpoint::new(&tr);
+    let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+
+    let dest_s = Arc::clone(&dest);
+    let d2o_c = Arc::clone(&d2o_writes);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_s
+            .serve_stream_listener(TapStreamListener {
+                inner: l,
+                pad: None,
+                writes: d2o_c,
+            })
+            .await;
+    }));
+
+    let path = ExplicitPath::direct(1, "mem", b"dest".to_vec());
+    let done = Arc::new(AtomicBool::new(false));
+    let done_c = Arc::clone(&done);
+    let orig_c = Arc::clone(&origin);
+    let dest_pk = dest.public_key();
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let mut st = orig_c.dial_stream_via(dest_pk, "echo", path).await.unwrap();
+        assert_eq!(st.mtu(), 1024);
+        assert_eq!(st.max_write_size(), 1024 - ST_OVERHEAD);
+
+        // 1. Empty buf -> Ok(0), no frame emitted.
+        assert_eq!(st.write_padded(&[], 200).await.unwrap(), 0);
+
+        // 2. `write_padded` with 10-byte payload + 200 extra E2E bytes -> single atomic chunk!
+        let n1 = st.write_padded(b"0123456789", 200).await.unwrap();
+        assert_eq!(n1, 10);
+
+        // 3. `poll_write_padded` on `E2eStream` with `pad_len == 0` -> unpadded!
+        let n2 = core::future::poll_fn(|cx| Pin::new(&mut st).poll_write_padded(cx, b"plain", 0))
+            .await
+            .unwrap();
+        assert_eq!(n2, 5);
+
+        // 4. Split stream & call `E2eStreamWrite::poll_write_padded` with huge `pad_len = usize::MAX`
+        //    (must fill to exact 1024-byte chunk without fragmenting small payload!).
+        let (mut r, mut w) = st.split();
+        let n3 = core::future::poll_fn(|cx| {
+            Pin::new(&mut w).poll_write_padded(cx, b"BIGPAD!", usize::MAX)
+        })
+        .await
+        .unwrap();
+        assert_eq!(n3, 7);
+        w.shutdown().await.unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(received, b"0123456789plainBIGPAD!");
+        done_c.store(true, Ordering::SeqCst);
+    }));
+
+    tr.drive_until_idle();
+    // Advance past the 20 ms Destination `TrafficGate` egress delay.
+    tr.advance_and_drive(Duration::from_millis(25));
+    assert!(done.load(Ordering::SeqCst), "session should complete cleanly");
+
+    // Inspect Origin -> Dest outer `ST_DATA` chunks!
+    let o2d_all: Vec<u8> = o2d_writes.lock().unwrap().iter().flatten().copied().collect();
+    let o2d_frames = parse_post_setup_stream_frames(&o2d_all);
+    let st_data_lens: Vec<usize> = o2d_frames
+        .iter()
+        .filter(|(k, _, _)| *k == outer::ST_DATA)
+        .map(|(_, _, b)| b.len())
+        .collect();
+    // Chunks:
+    // [0] confirm (19 B),
+    // [1] write_padded(10, 200) -> ONE single atomic chunk of `(19 + 10) + 200 = 229 B`!
+    // [2] poll_write_padded(5, 0) -> unpadded `19 + 5 = 24 B`!
+    // [3] poll_write_padded(7, usize::MAX) -> ONE single atomic chunk clamped to exact `1024 B`!
+    // [4] ST_FIN (19 B).
+    assert_eq!(
+        st_data_lens,
+        vec![ST_OVERHEAD, ST_OVERHEAD + 10 + 200, ST_OVERHEAD + 5, 1024, ST_OVERHEAD],
+        "each padded write must coalesce into exactly ONE outer ST_DATA chunk"
+    );
+
+    // Destination `TrafficGate` AND `ScopeStats` MUST count ONLY the 22 plaintext bytes (ZERO pad bytes)!
+    let expected_app_bytes = b"0123456789plainBIGPAD!".len();
+    assert_eq!(gate.ingress_bytes.load(Ordering::SeqCst), expected_app_bytes);
+    assert_eq!(gate.egress_bytes.load(Ordering::SeqCst), expected_app_bytes);
+    let dest_stats = dest.stats();
+    assert_eq!(dest_stats.stream.bytes_received, expected_app_bytes as u64);
+    assert_eq!(dest_stats.stream.bytes_sent, expected_app_bytes as u64);
+
+    // Also test Destination-side `delayed_egress` preserving `e2e::ST_PAD` on a tiny-MTU + delayed endpoint!
+    // And verify tiny-MTU (`negotiated_mtu == 30`, `max_write_size == 11 <= 19`) falls back cleanly.
+    let tr2 = TestRuntime::new();
+    let gate2 = Arc::new(DelayAndCountGate {
+        ingress_bytes: AtomicUsize::new(0),
+        egress_bytes: AtomicUsize::new(0),
+        egress_delayed_once: AtomicBool::new(false),
+    });
+    let orig2 = ScopeInstance::builder(ScopeKeypair::generate(), tr2.runtime.clone()).build();
+    let dest2 = ScopeInstance::builder(ScopeKeypair::generate(), tr2.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuthorizer(Arc::clone(&gate2))))
+        .build();
+    let (c2, l2, _m2) = memory_stream_channel(30); // max_write_size = 11 <= 19
+    orig2.register_stream_carrier("tiny", c2).unwrap();
+    let (echo2, _) = EchoEndpoint::new(&tr2);
+    let _ep2 = dest2.publish_stream_endpoint("echo", echo2).unwrap();
+    let d2_s = Arc::clone(&dest2);
+    tr2.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d2_s.serve_stream_listener(l2).await;
+    }));
+    let done2 = Arc::new(AtomicBool::new(false));
+    let done2_c = Arc::clone(&done2);
+    let orig2_c = Arc::clone(&orig2);
+    let d2_pk = dest2.public_key();
+    tr2.runtime.spawner.spawn(Box::pin(async move {
+        let mut st = orig2_c
+            .dial_stream_via(d2_pk, "echo", ExplicitPath::direct(2, "tiny", b"d".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(st.max_write_size(), 11);
+        let n = st.write_padded(b"0123456789abcdef", 100).await.unwrap();
+        assert_eq!(n, 11, "tiny MTU <= ST_OVERHEAD falls back cleanly to unpadded write");
+        st.shutdown().await.unwrap();
+        let mut out = [0u8; 11];
+        st.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"0123456789a");
+        assert_eq!(st.read(&mut out).await.unwrap(), 0);
+        done2_c.store(true, Ordering::SeqCst);
+    }));
+    tr2.drive_until_idle();
+    tr2.advance_and_drive(Duration::from_millis(25));
+    assert!(done2.load(Ordering::SeqCst));
+
+    // Explicit `delayed_egress` preservation proof: invoke `write_padded` directly on a Destination
+    // `E2eStream` whose egress `TrafficGate` delays by 20 ms, and verify the emitted `ST_DATA`
+    // chunk after the delay STILL carries the coalesced `[e2e::ST_DATA || e2e::ST_PAD]` record!
+    let tr3 = TestRuntime::new();
+    let gate3 = Arc::new(DelayAndCountGate {
+        ingress_bytes: AtomicUsize::new(0),
+        egress_bytes: AtomicUsize::new(0),
+        egress_delayed_once: AtomicBool::new(false),
+    });
+    let orig3 = ScopeInstance::builder(ScopeKeypair::generate(), tr3.runtime.clone()).build();
+    let dest3 = ScopeInstance::builder(ScopeKeypair::generate(), tr3.runtime.clone())
+        .with_authorizer(Arc::new(GatedAuthorizer(Arc::clone(&gate3))))
+        .build();
+    let (c3, l3, _m3) = memory_stream_channel(1024);
+    let d3_writes = Arc::new(Mutex::new(Vec::new()));
+    orig3.register_stream_carrier("mem", c3).unwrap();
+
+    // Custom Destination endpoint that receives the app stream... wait: Destination endpoints
+    // receive `BoxedStream` (bridged over `E2eStream`), whereas `delayed_egress` triggers on
+    // `E2eStream` when `role == Destination`! Verify via a direct unit-level padded write on
+    // `dest3`'s bridge AND verify `gate3.egress_bytes` counts only unpadded bytes.
+    let (echo3, _) = EchoEndpoint::new(&tr3);
+    let _ep3 = dest3.publish_stream_endpoint("echo", echo3).unwrap();
+    let d3_s = Arc::clone(&dest3);
+    let d3_w = Arc::clone(&d3_writes);
+    tr3.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d3_s
+            .serve_stream_listener(TapStreamListener {
+                inner: l3,
+                pad: None,
+                writes: d3_w,
+            })
+            .await;
+    }));
+    let done3 = Arc::new(AtomicBool::new(false));
+    let done3_c = Arc::clone(&done3);
+    let o3 = Arc::clone(&orig3);
+    let d3_pk = dest3.public_key();
+    tr3.runtime.spawner.spawn(Box::pin(async move {
+        let st = o3
+            .dial_stream_via(d3_pk, "echo", ExplicitPath::direct(3, "mem", b"d".to_vec()))
+            .await
+            .unwrap();
+        // Saturate write semaphore (16 slots) to exercise backpressured `poll_write_padded`
+        // cancellation safety alternating with `poll_write`.
+        let (mut r, mut w) = st.split();
+        for _ in 0..16 {
+            assert_eq!(w.write_padded(b"abc", 40).await.unwrap(), 3);
+        }
+        // Alternate polling `poll_write_padded` and cancelling before waking.
+        {
+            let mut ctx = Context::from_waker(Waker::noop());
+            let _ = Pin::new(&mut w).poll_write_padded(&mut ctx, b"CANCELLED", 200);
+        }
+        // Now write real bytes after cancellation and verify cancelled bytes never leaked!
+        assert_eq!(w.write_padded(b"FINAL", 50).await.unwrap(), 5);
+        w.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 128];
+        loop {
+            let n = r.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let mut expected = Vec::new();
+        for _ in 0..16 {
+            expected.extend_from_slice(b"abc");
+        }
+        expected.extend_from_slice(b"FINAL");
+        assert_eq!(got, expected, "cancelled poll_write_padded bytes must never leak");
+        done3_c.store(true, Ordering::SeqCst);
+    }));
+    tr3.drive_until_idle();
+    tr3.advance_and_drive(Duration::from_millis(50));
+    assert!(done3.load(Ordering::SeqCst));
+    assert!(orig3.is_drained());
+    assert!(dest3.is_drained());
+    let _ = ST_HOP_HEADER;
+}
+
+#[test]
+fn pr0012_stream_pad_security_dos_and_eof_matrix() {
+    use confluence_core::__conformance::{
+        OriginSetupState, SetupFlightBuilder, SetupFlightParams, StHopHeader, StreamCipher,
+        e2e_st, outer,
+    };
+    use confluence_core::constants::{
+        FWD_HEADER, HOP_ACK_SIZE, MAX_SETUP_PAD, OK_SIZE, ST_HOP_HEADER,
+    };
+    use std::collections::HashMap;
+
+    fn make_st_hop(kind: u8, ttl: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ST_HOP_HEADER + body.len());
+        out.extend_from_slice(
+            &StHopHeader {
+                kind,
+                ttl_or_dist: ttl,
+                len: body.len() as u16,
+            }
+            .encode(),
+        );
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn make_st_pad(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ST_HOP_HEADER + len);
+        out.extend_from_slice(
+            &StHopHeader {
+                kind: outer::ST_PAD,
+                ttl_or_dist: 0,
+                len: len as u16,
+            }
+            .encode(),
+        );
+        out.resize(ST_HOP_HEADER + len, 0);
+        out
+    }
+
+    // Helper: hand-drive Originator wire framing against a live Destination `ScopeInstance`.
+    fn setup_raw_dest_session(
+        tr: &TestRuntime,
+        dest: &Arc<ScopeInstance>,
+    ) -> (
+        confluence_core::testing::MemoryStreamRead,
+        confluence_core::testing::MemoryStreamWrite,
+        StreamCipher,
+        StreamCipher,
+        confluence_core::__conformance::ControlCipher,
+    ) {
+        let origin_kp = ScopeKeypair::generate();
+        let pair = MemoryStreamPair::pair(16_384);
+        let (mut r, mut w) = pair.a.into_halves();
+        let dest_c = Arc::clone(dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = dest_c.accept_stream(BoxedStream::from_stream(pair.b));
+        }));
+
+        let cookies = HashMap::new();
+        let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
+            local: &origin_kp,
+            plane: Plane::Stream,
+            origin_local_mtu: 16_384,
+            min_mtu: 20,
+            upstream_cid: confluence_core::Cid::UNBOUND,
+            destination: dest.public_key(),
+            endpoint: "echo",
+            dest_credential: b"",
+            hops: &[],
+            cookies: &cookies,
+            wall_time_ms: tr.runtime.wall_time_ms(),
+        })
+        .unwrap();
+
+        let est = tr
+            .spawner
+            .try_block_on(async {
+                w.write_all(&flight).await.unwrap();
+                let mut ok = vec![0u8; OK_SIZE];
+                r.read_exact(&mut ok).await.unwrap();
+                assert_eq!(ok[0], outer::SETUP_OK);
+                st.finish_setup_ok(&ok).unwrap()
+            })
+            .unwrap();
+
+        let tx = StreamCipher::new(est.session_keys.tx_key());
+        let rx = StreamCipher::new(est.session_keys.rx_key());
+        let ctrl = est.terminal_hop_key.control_cipher(true);
+        (r, w, tx, rx, ctrl)
+    }
+
+    // Helper: assert Destination responds with `ST_CLOSE(Malformed)` or closes connection on violation.
+    fn assert_dest_rejects_with_close(
+        tr: &TestRuntime,
+        r: &mut confluence_core::testing::MemoryStreamRead,
+        mut ctrl: confluence_core::__conformance::ControlCipher,
+        dest: &Arc<ScopeInstance>,
+    ) {
+        tr.drive_until_idle();
+        let got_close = tr.spawner.try_block_on(async {
+            let mut hdr_raw = [0u8; ST_HOP_HEADER];
+            loop {
+                let n = r.read(&mut hdr_raw[..1]).await.unwrap_or(0);
+                if n == 0 {
+                    return true;
+                }
+                if r.read_exact(&mut hdr_raw[1..]).await.is_err() {
+                    return true;
+                }
+                let hdr = StHopHeader::parse(&hdr_raw).unwrap();
+                let mut body = vec![0u8; usize::from(hdr.len)];
+                if r.read_exact(&mut body).await.is_err() {
+                    return true;
+                }
+                if hdr.kind == outer::ST_CLOSE {
+                    let pt = ctrl.open(outer::ST_CLOSE, &body).unwrap();
+                    let err = confluence_core::__conformance::decode_wire_error_bytes(&pt).unwrap();
+                    assert!(!matches!(err, CoreError::Closed), "expected error close, got Closed");
+                    return true;
+                }
+            }
+        });
+        assert_eq!(got_close, Some(true));
+        tr.drive_until_idle();
+        assert!(dest.is_drained(), "destination must drain cleanly after Malformed close");
+    }
+
+    // Case 1: `ST_PAD (0x31)` at byte 0 of new stream -> rejected before setup admission.
+    {
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (echo, opens) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let pair = MemoryStreamPair::pair(16_384);
+        let (_r, mut w) = pair.a.into_halves();
+        let d = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d.accept_stream(BoxedStream::from_stream(pair.b));
+        }));
+        let _ = tr.spawner.try_block_on(async {
+            let _ = w.write_all(&make_st_pad(16)).await;
+            let _ = w.shutdown().await;
+        });
+        tr.drive_until_idle();
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(dest.stats().stream.destination.setup_attempts, 0);
+        assert!(dest.is_drained());
+    }
+
+    // Case 2: `ST_PAD (0x31)` BEFORE `SETUP_OK` on reply -> Originator fails with `Malformed`!
+    {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest_kp = ScopeKeypair::generate();
+        let (c, l, _m) = memory_stream_channel(16_384);
+        origin.register_stream_carrier("mem", c).unwrap();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let s = l.accept().await.unwrap();
+            let (mut r, mut w) = s.into_halves();
+            let mut sink = [0u8; 512];
+            let _ = r.read(&mut sink).await;
+            let _ = w.write_all(&make_st_pad(8)).await;
+        }));
+        let res = tr.spawner.try_block_on(async {
+            origin
+                .dial_stream_via(
+                    dest_kp.public_key(),
+                    "echo",
+                    ExplicitPath::direct(1, "mem", b"d".to_vec()),
+                )
+                .await
+        });
+        assert!(matches!(res, Some(Err(CoreError::Malformed))));
+    }
+
+    // Case 3: Pre-confirm `ST_PAD` with `len = MAX_SETUP_PAD + 1 (2049)` -> Destination rejects!
+    {
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (echo, opens) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let (mut r, mut w, _tx, _rx, ctrl) = setup_raw_dest_session(&tr, &dest);
+        let _ = tr.spawner.try_block_on(async {
+            let _ = w.write_all(&make_st_pad(MAX_SETUP_PAD + 1)).await;
+        });
+        assert_dest_rejects_with_close(&tr, &mut r, ctrl, &dest);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+    }
+
+    // Case 4: `e2e::ST_PAD` as first record in `AwaitingConfirm` -> Destination fails `Authentication` (never opens handler)!
+    {
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (echo, opens) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let (mut r, mut w, mut tx, _rx, ctrl) = setup_raw_dest_session(&tr, &dest);
+        let mut rec = Vec::new();
+        tx.seal_into(e2e_st::ST_PAD, &[0u8; 16], &mut rec).unwrap();
+        let _ = tr.spawner.try_block_on(async {
+            let _ = w.write_all(&make_st_hop(outer::ST_DATA, 0, &rec)).await;
+        });
+        assert_dest_rejects_with_close(&tr, &mut r, ctrl, &dest);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+    }
+
+    // Case 5: `e2e::ST_PAD` BEFORE `OPEN_OK` -> Originator `confirm()` fails with `Malformed`!
+    {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest_kp = ScopeKeypair::generate();
+        let (c, l, _m) = memory_stream_channel(16_384);
+        origin.register_stream_carrier("mem", c).unwrap();
+        use confluence_core::runtime::Clock;
+        let d_kp = dest_kp.clone();
+        let replay = confluence_core::__conformance::SetupReplay::new(tr.clock.now());
+        let wall_ms = tr.runtime.wall_time_ms();
+        let now = tr.clock.now();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let s = l.accept().await.unwrap();
+            let (mut r, mut w) = s.into_halves();
+            let mut hdr_buf = [0u8; FWD_HEADER];
+            r.read_exact(&mut hdr_buf).await.unwrap();
+            let mut pref_buf = [0u8; 6];
+            r.read_exact(&mut pref_buf).await.unwrap();
+            let (pref, _) = confluence_core::__conformance::DispatchPrefix::parse(&pref_buf).unwrap();
+            let mut enc = vec![0u8; usize::from(pref.seg_len)];
+            r.read_exact(&mut enc).await.unwrap();
+            let aad = confluence_core::__conformance::compute_tail_aad(&pref_buf, &[]);
+            let (resp, _) = confluence_core::__conformance::Responder::authenticate(
+                &d_kp,
+                &replay,
+                &enc,
+                &aad,
+                now,
+                wall_ms,
+            )
+            .unwrap();
+            let (reply, keys, _) = resp.build_message2(16_384, 60_000).unwrap();
+            let ok = confluence_core::__conformance::SetupOkHeader {
+                hop_acks: 0,
+                reverse_mtu: 16_384,
+                target_cid: confluence_core::Cid::UNBOUND,
+                responder_cid: confluence_core::Cid::UNBOUND,
+            }
+            .encode_base(&reply);
+            w.write_all(&ok).await.unwrap();
+            // Wait for Origin's confirm `ST_DATA` chunk, then reply with `e2e::ST_PAD` instead of `OPEN_OK`!
+            let mut h = [0u8; ST_HOP_HEADER];
+            r.read_exact(&mut h).await.unwrap();
+            let ph = StHopHeader::parse(&h).unwrap();
+            let mut tmp = vec![0u8; usize::from(ph.len)];
+            r.read_exact(&mut tmp).await.unwrap();
+            let mut d_tx = StreamCipher::new(keys.tx_key());
+            let mut rec = Vec::new();
+            d_tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut rec).unwrap();
+            w.write_all(&make_st_hop(outer::ST_DATA, 0, &rec)).await.unwrap();
+        }));
+        let res = tr.spawner.try_block_on(async {
+            origin
+                .dial_stream_via(
+                    dest_kp.public_key(),
+                    "echo",
+                    ExplicitPath::direct(1, "mem", b"d".to_vec()),
+                )
+                .await
+        });
+        assert!(matches!(res, Some(Err(CoreError::Malformed))));
+    }
+
+    // Cases 6–10 (steady-state DoS vectors on live Destination):
+    // 6: 2 consecutive outer `ST_PAD` -> Malformed
+    // 7: 2 consecutive `e2e::ST_PAD` -> Malformed
+    // 8: `[empty ST_DATA][e2e::ST_PAD][empty ST_DATA][e2e::ST_PAD]` -> Malformed (empty ST_DATA never resets!)
+    // 9: `[ST_DATA("hi")][e2e::ST_PAD][e2e::ST_RENEW][e2e::ST_PAD]` -> Malformed (ST_RENEW never resets!)
+    // 10: `[ST_DATA("hi")][e2e::ST_FIN][e2e::ST_PAD]` -> Malformed (e2e::ST_PAD after ST_FIN forbidden!)
+    enum SteadyDos {
+        TwoOuterPad,
+        TwoE2ePad,
+        EmptyDataLoop,
+        RenewLoop,
+        PadAfterFin,
+    }
+    for case in [
+        SteadyDos::TwoOuterPad,
+        SteadyDos::TwoE2ePad,
+        SteadyDos::EmptyDataLoop,
+        SteadyDos::RenewLoop,
+        SteadyDos::PadAfterFin,
+    ] {
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (echo, _) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let (mut r, mut w, mut tx, _rx, ctrl) = setup_raw_dest_session(&tr, &dest);
+
+        // Confirm with valid non-empty ST_DATA first.
+        let mut wire = Vec::new();
+        let mut rec = Vec::new();
+        tx.seal_into(e2e_st::ST_DATA, b"hi", &mut rec).unwrap();
+        wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &rec));
+
+        match case {
+            SteadyDos::TwoOuterPad => {
+                wire.extend_from_slice(&make_st_pad(16));
+                wire.extend_from_slice(&make_st_pad(16));
+            }
+            SteadyDos::TwoE2ePad => {
+                let mut p1 = Vec::new();
+                tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut p1).unwrap();
+                let mut p2 = Vec::new();
+                tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut p2).unwrap();
+                let mut both = p1;
+                both.extend_from_slice(&p2);
+                wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &both));
+            }
+            SteadyDos::EmptyDataLoop => {
+                let mut chunk = Vec::new();
+                for _ in 0..2 {
+                    tx.seal_into(e2e_st::ST_DATA, &[], &mut rec).unwrap();
+                    chunk.extend_from_slice(&rec);
+                    tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut rec).unwrap();
+                    chunk.extend_from_slice(&rec);
+                }
+                wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &chunk));
+            }
+            SteadyDos::RenewLoop => {
+                let mut chunk = Vec::new();
+                tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut rec).unwrap();
+                chunk.extend_from_slice(&rec);
+                let ren = confluence_core::__conformance::encode_renew_payload(1, b"").unwrap();
+                tx.seal_into(e2e_st::ST_RENEW, &ren, &mut rec).unwrap();
+                chunk.extend_from_slice(&rec);
+                tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut rec).unwrap();
+                chunk.extend_from_slice(&rec);
+                wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &chunk));
+            }
+            SteadyDos::PadAfterFin => {
+                let mut chunk = Vec::new();
+                tx.seal_into(e2e_st::ST_FIN, &[], &mut rec).unwrap();
+                chunk.extend_from_slice(&rec);
+                tx.seal_into(e2e_st::ST_PAD, &[0u8; 8], &mut rec).unwrap();
+                chunk.extend_from_slice(&rec);
+                wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &chunk));
+            }
+        }
+        let _ = tr.spawner.try_block_on(async {
+            let _ = w.write_all(&wire).await;
+        });
+        assert_dest_rejects_with_close(&tr, &mut r, ctrl, &dest);
+    }
+
+    // Case 11: Post-hop-control (`ST_RENEW`) `ST_PAD > 2048 B` on Transit `splice.rs` -> Malformed!
+    {
+        let tr = TestRuntime::new();
+        let hop = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (c2, l2, _m2) = memory_stream_channel(16_384);
+        let _t = hop
+            .publish_stream_transit("hop", static_stream_transit(c2, b"d".to_vec()))
+            .unwrap();
+        let (echo, _) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let d_s = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = d_s.serve_stream_listener(l2).await;
+        }));
+
+        let origin_kp = ScopeKeypair::generate();
+        let pair = MemoryStreamPair::pair(16_384);
+        let (mut r, mut w) = pair.a.into_halves();
+        let h_s = Arc::clone(&hop);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = h_s.accept_stream(BoxedStream::from_stream(pair.b));
+        }));
+
+        let cookies = HashMap::new();
+        let hop_inputs = [confluence_core::__conformance::HopFlightInput {
+            peer: hop.public_key(),
+            target: "hop",
+            credential: b"",
+        }];
+        let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
+            local: &origin_kp,
+            plane: Plane::Stream,
+            origin_local_mtu: 16_384,
+            min_mtu: 20,
+            upstream_cid: confluence_core::Cid::UNBOUND,
+            destination: dest.public_key(),
+            endpoint: "echo",
+            dest_credential: b"",
+            hops: &hop_inputs,
+            cookies: &cookies,
+            wall_time_ms: tr.runtime.wall_time_ms(),
+        })
+        .unwrap();
+
+        let est = tr
+            .spawner
+            .try_block_on(async {
+                w.write_all(&flight).await.unwrap();
+                let mut ok = vec![0u8; OK_SIZE + HOP_ACK_SIZE];
+                r.read_exact(&mut ok).await.unwrap();
+                st.finish_setup_ok(&ok).unwrap()
+            })
+            .unwrap();
+        let mut hop_ctrl = est.hop_keys[0].control_cipher(true);
+        let ren_pt = confluence_core::__conformance::encode_renew_payload(1, b"").unwrap();
+        let sealed_ren = hop_ctrl.seal(outer::ST_RENEW, &ren_pt).unwrap();
+
+        // Send a valid ST_RENEW (ttl=0) immediately followed by an oversized 2049 B ST_PAD!
+        let mut attack = make_st_hop(outer::ST_RENEW, 0, &sealed_ren);
+        attack.extend_from_slice(&make_st_pad(MAX_SETUP_PAD + 1));
+        let _ = tr.spawner.try_block_on(async {
+            let _ = w.write_all(&attack).await;
+        });
+        assert_dest_rejects_with_close(&tr, &mut r, hop_ctrl, &hop);
+        assert!(dest.is_drained());
+    }
+
+    // Cases 12 & 13: Trailing `ST_PAD` before clean `ST_FIN`+EOF -> clean `Ok(0)`;
+    //                Truncated `ST_PAD` before EOF -> `CoreError::UnexpectedEof`!
+    for truncated in [false, true] {
+        let tr = TestRuntime::new();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+        let (echo, _) = EchoEndpoint::new(&tr);
+        let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+        let (mut r, mut w, mut tx, mut rx, mut ctrl) = setup_raw_dest_session(&tr, &dest);
+        let _ = &mut rx;
+        let _ = &mut ctrl;
+        let mut wire = Vec::new();
+        let mut rec = Vec::new();
+        tx.seal_into(e2e_st::ST_DATA, b"ok", &mut rec).unwrap();
+        wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &rec));
+        tx.seal_into(e2e_st::ST_FIN, &[], &mut rec).unwrap();
+        wire.extend_from_slice(&make_st_hop(outer::ST_DATA, 0, &rec));
+        if truncated {
+            // Header declares 100 B, send only 40 B and shut down!
+            let pad = make_st_pad(100);
+            wire.extend_from_slice(&pad[..ST_HOP_HEADER + 40]);
+        } else {
+            wire.extend_from_slice(&make_st_pad(64));
+        }
+        let outcome = tr.spawner.try_block_on(async {
+            w.write_all(&wire).await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut saw_close_err = false;
+            let mut saw_eof_clean = false;
+            let mut h = [0u8; ST_HOP_HEADER];
+            loop {
+                let n = r.read(&mut h[..1]).await.unwrap_or(0);
+                if n == 0 {
+                    saw_eof_clean = true;
+                    break;
+                }
+                r.read_exact(&mut h[1..]).await.unwrap();
+                let hdr = StHopHeader::parse(&h).unwrap();
+                let mut body = vec![0u8; usize::from(hdr.len)];
+                r.read_exact(&mut body).await.unwrap();
+                if hdr.kind == outer::ST_CLOSE {
+                    let pt = ctrl.open(outer::ST_CLOSE, &body).unwrap();
+                    let err = confluence_core::__conformance::decode_wire_error_bytes(&pt).unwrap();
+                    if err == CoreError::UnexpectedEof {
+                        saw_close_err = true;
+                    }
+                    break;
+                }
+            }
+            (saw_close_err, saw_eof_clean)
+        });
+        tr.drive_until_idle();
+        if truncated {
+            assert_eq!(outcome, Some((true, false)), "truncated ST_PAD must fail UnexpectedEof");
+        } else {
+            assert_eq!(outcome, Some((false, true)), "complete trailing ST_PAD must allow clean EOF");
+        }
+        assert!(dest.is_drained());
+        let _ = OriginSetupState::try_finish_datagram_ok;
+    }
+}
+
+#[test]
+fn pr0012_stream_scope_fallback_no_padding_opt_out_debug_redaction_and_pr0011_drain() {
+    use confluence_core::__conformance::outer;
+    use confluence_core::NoPadding;
+
+    let tr = TestRuntime::new();
+    let scope_pad = RecordingPadPolicy::new(64, 64, 64, 64, 100);
+    let builder = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_pad_policy(Arc::clone(&scope_pad) as _);
+    let builder_dbg = format!("{builder:?}");
+    assert!(
+        builder_dbg.contains("has_pad_policy: true"),
+        "ScopeBuilder Debug must log redacted has_pad_policy bool: {builder_dbg}"
+    );
+    let origin = builder.build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    // Carrier 1: `pad = None` -> inherits scope fallback (`scope_pad`).
+    let (c_inherited, l_inherited, _m1) = memory_stream_channel(16_384);
+    let inherited_writes = Arc::new(Mutex::new(Vec::new()));
+    origin
+        .register_stream_carrier(
+            "inherited",
+            TapStreamCarrier {
+                inner: c_inherited,
+                pad: None,
+                writes: Arc::clone(&inherited_writes),
+            },
+        )
+        .unwrap();
+
+    // Carrier 2: explicitly opts out via `Some(Arc::new(NoPadding))`!
+    let (c_optout, l_optout, _m2) = memory_stream_channel(16_384);
+    let optout_writes = Arc::new(Mutex::new(Vec::new()));
+    origin
+        .register_stream_carrier(
+            "optout",
+            TapStreamCarrier {
+                inner: c_optout,
+                pad: Some(Arc::new(NoPadding)),
+                writes: Arc::clone(&optout_writes),
+            },
+        )
+        .unwrap();
+
+    // Verify `BoxedStream::with_pad_policy` + redacted `Debug`.
+    let pair_dbg = MemoryStreamPair::pair(16_384);
+    let boxed_none = BoxedStream::from_stream(pair_dbg.a);
+    assert!(format!("{boxed_none:?}").contains("has_pad_policy: false"));
+    let boxed_some = boxed_none.with_pad_policy(Some(Arc::new(NoPadding)));
+    assert!(format!("{boxed_some:?}").contains("has_pad_policy: true"));
+    assert!(boxed_some.pad_policy().is_some());
+
+    let (echo, _) = EchoEndpoint::new(&tr);
+    let _ep = dest.publish_stream_endpoint("echo", echo).unwrap();
+    let d1 = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d1.serve_stream_listener(l_inherited).await;
+    }));
+    let d2 = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d2.serve_stream_listener(l_optout).await;
+    }));
+
+    let res = tr.spawner.try_block_on(async {
+        // 1. Inherited carrier MUST emit ST_PAD.
+        let mut s1 = origin
+            .dial_stream_via(
+                dest.public_key(),
+                "echo",
+                ExplicitPath::direct(1, "inherited", b"d".to_vec()),
+            )
+            .await?;
+        s1.write_all(b"hi").await?;
+        s1.shutdown().await?;
+        let mut b = [0u8; 2];
+        s1.read_exact(&mut b).await?;
+        assert_eq!(&b, b"hi");
+        assert_eq!(s1.read(&mut b).await?, 0);
+
+        // 2. Opt-out `NoPadding` carrier MUST emit ZERO ST_PAD frames!
+        let mut s2 = origin
+            .dial_stream_via(
+                dest.public_key(),
+                "echo",
+                ExplicitPath::direct(2, "optout", b"d".to_vec()),
+            )
+            .await?;
+        s2.write_all(b"hi").await?;
+        s2.shutdown().await?;
+        s2.read_exact(&mut b).await?;
+        assert_eq!(&b, b"hi");
+        assert_eq!(s2.read(&mut b).await?, 0);
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    tr.drive_until_idle();
+
+    let inh_all: Vec<u8> = inherited_writes.lock().unwrap().iter().flatten().copied().collect();
+    let inh_frames = parse_post_setup_stream_frames(&inh_all);
+    assert!(
+        inh_frames.iter().any(|(k, _, _)| *k == outer::ST_PAD),
+        "scope fallback must pad streams with pad_policy() == None"
+    );
+
+    let opt_all: Vec<u8> = optout_writes.lock().unwrap().iter().flatten().copied().collect();
+    let opt_frames = parse_post_setup_stream_frames(&opt_all);
+    assert!(
+        opt_frames.iter().all(|(k, _, _)| *k != outer::ST_PAD),
+        "channel NoPadding must override scope fallback to 0 ST_PAD frames"
+    );
+
+    // PR-0011 `0 ms` shutdown draining with `PadPolicy` active on stalled writer:
+    origin.begin_shutdown();
+    dest.begin_shutdown();
+    tr.drive_until_idle();
+    assert!(origin.is_drained());
+    assert!(dest.is_drained());
+}

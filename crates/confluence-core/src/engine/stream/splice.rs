@@ -22,8 +22,9 @@ use crate::engine::context::{
     with_deadline_val,
 };
 use crate::engine::stream::framing::{
-    PriorityCtrlFrame, StreamSetupReply, StreamWriterHandle, TryWriterSend, read_hop_header,
-    read_setup_reply, sleep_paced, write_frame, write_frame_best_effort,
+    OuterPadRxGuard, PriorityCtrlFrame, StreamPadState, StreamSetupReply, StreamWriterHandle,
+    TryWriterSend, append_st_pad, drain_st_pad, read_hop_header, read_setup_reply, sleep_paced,
+    write_frame, write_frame_best_effort_padded, write_frame_padded, write_hop_control_padded,
 };
 use crate::error::CoreError;
 use crate::protocol::renewal::{RenewalVerifierState, VerifierRenewalAction};
@@ -31,7 +32,8 @@ use crate::protocol::setup::{HopOkRewriteParams, HopSetupRewrite};
 use crate::runtime::sync::Watch;
 use crate::seam::auth::{AuthRequest, Lease, StreamAction};
 use crate::seam::channel::{
-    IntoStreamHalves, MtuWatch, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
+    IntoStreamHalves, MtuWatch, PadFrameKind, StreamRead, StreamReadExt, StreamWrite,
+    StreamWriteExt,
 };
 use crate::seam::handler::StreamTransitHandler;
 use crate::trust::lease::{LeaseHandle, TrafficGateCache};
@@ -58,6 +60,7 @@ pub(crate) async fn handle_stream_transit(
     mut left_w: Box<dyn StreamWrite>,
     mut left_mtu_watch: MtuWatch,
     inbound_mtu: u16,
+    mut left_pad_state: StreamPadState,
     pending_permit: PendingPermit,
     node_pending_permit: Option<NodePendingPermit>,
 ) -> Result<(), CoreError> {
@@ -85,6 +88,7 @@ pub(crate) async fn handle_stream_transit(
         Box<dyn StreamRead>,
         Box<dyn StreamWrite>,
         MtuWatch,
+        StreamPadState,
         SessionPermit,
     );
     let pre_ok: Result<Option<EstablishedDownstream>, CoreError> = async {
@@ -131,6 +135,9 @@ pub(crate) async fn handle_stream_transit(
         let right_caps = right_stream.caps();
         let outbound_mtu = right_caps.mtu();
         let right_mtu_watch = right_caps.mtu_watch();
+        let right_channel_pad = right_stream.pad_policy();
+        let mut right_pad_state =
+            StreamPadState::new(right_channel_pad, scope.pad_policy.as_ref());
         let cur_inbound_mtu = left_mtu_watch.current().min(inbound_mtu);
         let physical_mtu = cur_inbound_mtu.min(outbound_mtu);
         if physical_mtu < floor {
@@ -153,7 +160,15 @@ pub(crate) async fn handle_stream_transit(
             race2(
                 wait_shutdown(&mut shutdown_rx),
                 race2(lease.cancelled(), async {
-                    write_frame(&mut *right_w, &fwd, &*clock).await?;
+                    write_frame_padded(
+                        &mut *right_w,
+                        &fwd,
+                        &mut right_pad_state,
+                        PadFrameKind::Setup,
+                        outbound_mtu,
+                        &*clock,
+                    )
+                    .await?;
                     read_setup_reply(&mut *right_r, &*clock, setup_deadline).await
                 }),
             ),
@@ -178,7 +193,14 @@ pub(crate) async fn handle_stream_transit(
                     with_deadline(
                         &*clock,
                         setup_deadline,
-                        write_frame(&mut *left_w, &rewritten, &*clock),
+                        write_frame_padded(
+                            &mut *left_w,
+                            &rewritten,
+                            &mut left_pad_state,
+                            PadFrameKind::Setup,
+                            inbound_mtu,
+                            &*clock,
+                        ),
                     ),
                 )
                 .await
@@ -197,7 +219,14 @@ pub(crate) async fn handle_stream_transit(
                     with_deadline(
                         &*clock,
                         setup_deadline,
-                        write_frame(&mut *left_w, &rewritten, &*clock),
+                        write_frame_padded(
+                            &mut *left_w,
+                            &rewritten,
+                            &mut left_pad_state,
+                            PadFrameKind::Setup,
+                            inbound_mtu,
+                            &*clock,
+                        ),
                     ),
                 )
                 .await
@@ -238,6 +267,7 @@ pub(crate) async fn handle_stream_transit(
                     right_r,
                     right_w,
                     right_mtu_watch,
+                    right_pad_state,
                     session_permit,
                 )))
             }
@@ -245,7 +275,7 @@ pub(crate) async fn handle_stream_transit(
     }
     .await;
 
-    let Some((ok_wire, right_r, right_w, right_mtu_watch, session_permit)) = (match pre_ok {
+    let Some((ok_wire, right_r, right_w, right_mtu_watch, right_pad_state, session_permit)) = (match pre_ok {
         Ok(opt) => opt,
         Err(err) => {
             if err == CoreError::Closed && scope.is_shutting_down() {
@@ -261,7 +291,14 @@ pub(crate) async fn handle_stream_transit(
                 .encode();
                 let _ = race2(
                     wait_shutdown(&mut shutdown_rx),
-                    write_frame_best_effort(&mut *left_w, &frame, &*clock),
+                    write_frame_best_effort_padded(
+                        &mut *left_w,
+                        &frame,
+                        &mut left_pad_state,
+                        PadFrameKind::Setup,
+                        inbound_mtu,
+                        &*clock,
+                    ),
                 )
                 .await;
             }
@@ -282,7 +319,14 @@ pub(crate) async fn handle_stream_transit(
         setup_deadline,
         race2(
             wait_shutdown(&mut shutdown_rx),
-            write_frame(&mut *left_w, &ok_wire, &*clock),
+            write_frame_padded(
+                &mut *left_w,
+                &ok_wire,
+                &mut left_pad_state,
+                PadFrameKind::Setup,
+                inbound_mtu,
+                &*clock,
+            ),
         ),
     )
     .await?
@@ -311,9 +355,11 @@ pub(crate) async fn handle_stream_transit(
         left_r,
         left_w,
         left_mtu_watch,
+        left_pad_state,
         right_r,
         right_w,
         right_mtu_watch,
+        right_pad_state,
     )
     .await;
     Ok(())
@@ -336,9 +382,11 @@ async fn run_stream_splice(
     mut left_r: Box<dyn StreamRead>,
     left_w: Box<dyn StreamWrite>,
     mut left_mtu_watch: MtuWatch,
+    left_pad_state: StreamPadState,
     mut right_r: Box<dyn StreamRead>,
     mut right_w: Box<dyn StreamWrite>,
     mut right_mtu_watch: MtuWatch,
+    mut right_pad_state: StreamPadState,
 ) {
     let clock = Arc::clone(&scope.runtime.clock);
     let span = scope.session_span(Plane::Stream, Role::Transit);
@@ -350,6 +398,7 @@ async fn run_stream_splice(
         floor,
         Arc::clone(&clock),
         &*scope.runtime.spawner,
+        left_pad_state,
     );
 
     // Shared control channel from left->right and right->left tasks to coordinator.
@@ -377,6 +426,8 @@ async fn run_stream_splice(
         scope.runtime.spawner.spawn(Box::pin(async move {
             let mut gate_cache = TrafficGateCache::new();
             let mut buf = vec![0u8; ST_HOP_HEADER + STREAM_SPLICE_QUANTUM];
+            let mut pad_scratch = Vec::new();
+            let mut left_pad_rx = OuterPadRxGuard::new();
             let res: Result<(), CoreError> = {
                 let forward = async {
                     loop {
@@ -385,12 +436,23 @@ async fn run_stream_splice(
                             return Ok(());
                         };
 
+                        if hdr.kind == outer::ST_PAD {
+                            // Hop-local `ST_PAD`: enforce context-sensitive DoS caps and discard
+                            // without forwarding downstream or charging TrafficGate.
+                            let pad_len = usize::from(hdr.len);
+                            left_pad_rx.on_st_pad(pad_len)?;
+                            drain_st_pad(&mut *left_r, pad_len).await?;
+                            continue;
+                        }
+                        left_pad_rx.on_real_frame(hdr.kind);
+
                         if hdr.kind == outer::ST_DATA {
                             let mut remaining = usize::from(hdr.len);
                             while remaining > 0 {
-                                let out_mtu = usize::from(right_mtu_c.current());
+                                let cur_out_mtu = right_mtu_c.current();
+                                let out_mtu = usize::from(cur_out_mtu);
                                 if out_mtu < usize::from(floor) {
-                                    return Err(CoreError::MtuTooSmall(right_mtu_c.current()));
+                                    return Err(CoreError::MtuTooSmall(cur_out_mtu));
                                 }
                                 let quantum =
                                     remaining.min(out_mtu.max(1)).min(STREAM_SPLICE_QUANTUM);
@@ -423,13 +485,21 @@ async fn run_stream_splice(
                                     ttl_or_dist: 0,
                                     len: q_len,
                                 };
+                                let wire_len = ST_HOP_HEADER + quantum;
                                 buf[..ST_HOP_HEADER].copy_from_slice(&out_hdr.encode());
-                                write_frame(
-                                    &mut *right_w,
-                                    &buf[..ST_HOP_HEADER + quantum],
-                                    &*clock_c,
-                                )
-                                .await?;
+                                if let Some(pad_len) = right_pad_state.next_st_pad_len(
+                                    PadFrameKind::Data,
+                                    wire_len,
+                                    cur_out_mtu,
+                                ) {
+                                    pad_scratch.clear();
+                                    pad_scratch.reserve(wire_len + ST_HOP_HEADER + pad_len);
+                                    pad_scratch.extend_from_slice(&buf[..wire_len]);
+                                    append_st_pad(&mut pad_scratch, pad_len);
+                                    write_frame(&mut *right_w, &pad_scratch, &*clock_c).await?;
+                                } else {
+                                    write_frame(&mut *right_w, &buf[..wire_len], &*clock_c).await?;
+                                }
                                 scope_c
                                     .metrics
                                     .record_rx(Plane::Stream, quantum as u64, false);
@@ -446,14 +516,15 @@ async fn run_stream_splice(
                                 }
                             } else {
                                 hdr.ttl_or_dist -= 1;
-                                let mut frame = [0u8; ST_HOP_HEADER + MAX_CONTROL];
-                                frame[..ST_HOP_HEADER].copy_from_slice(&hdr.encode());
-                                frame[ST_HOP_HEADER..ST_HOP_HEADER + body_len]
-                                    .copy_from_slice(&body[..body_len]);
-                                write_frame(
+                                write_hop_control_padded(
                                     &mut *right_w,
-                                    &frame[..ST_HOP_HEADER + body_len],
+                                    hdr.kind,
+                                    hdr.ttl_or_dist,
+                                    &body[..body_len],
                                     &*clock_c,
+                                    &mut right_pad_state,
+                                    right_mtu_c.current(),
+                                    &mut pad_scratch,
                                 )
                                 .await?;
                             }
@@ -515,6 +586,7 @@ async fn run_stream_splice(
         let mut shut_rx = scope.subscribe_shutdown();
         scope.runtime.spawner.spawn(Box::pin(async move {
             let mut gate_cache = TrafficGateCache::new();
+            let mut right_pad_rx = OuterPadRxGuard::new();
             let res: Result<(), CoreError> = {
                 let forward = async {
                     loop {
@@ -525,6 +597,16 @@ async fn run_stream_splice(
                             left_w_handle.flush_fifo().await?;
                             return Err(CoreError::UnexpectedEof);
                         };
+
+                        if hdr.kind == outer::ST_PAD {
+                            // Hop-local `ST_PAD`: enforce context-sensitive DoS caps and discard
+                            // without forwarding upstream or charging TrafficGate.
+                            let pad_len = usize::from(hdr.len);
+                            right_pad_rx.on_st_pad(pad_len)?;
+                            drain_st_pad(&mut *right_r, pad_len).await?;
+                            continue;
+                        }
+                        right_pad_rx.on_real_frame(hdr.kind);
 
                         if hdr.kind == outer::ST_DATA {
                             let mut remaining = usize::from(hdr.len);

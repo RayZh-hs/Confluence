@@ -12,6 +12,7 @@ members = [
     "crates/confluence-std-edge",
     "crates/confluence-std-host",
     "examples",
+    "thirdparty/confluence-tls-padder",
 ]
 
 [workspace.package]

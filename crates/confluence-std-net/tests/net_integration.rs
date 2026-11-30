@@ -1030,3 +1030,213 @@ async fn udp_dual_stack_ipv4_mapped_canonicalization_and_econnrefused_survival()
     resilient_mux.shutdown();
     resilient_mux.wait_stopped().await;
 }
+
+// ---------------------------------------------------------------------------
+// PR-0012: `DG_PADDED (0x21)` Unknown-Peer UDP Admission + `PadPolicy` Wiring
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dg_padded_unknown_peer_udp_admission_and_nested_rejection() {
+    use confluence_core::wire::outer::DG_PADDED;
+    use confluence_std_util::pad::FixedPadPolicy;
+
+    let rt = TokioRuntime::from_current().into_core_runtime();
+
+    let server_kp = ScopeKeypair::generate();
+    let server_pk = server_kp.public_key();
+    let server_scope = ScopeInstance::builder(server_kp, rt.clone())
+        .with_authorizer(Arc::new(AllowAll))
+        .build();
+    let _ep = server_scope
+        .publish_datagram_endpoint(
+            "echo-dg",
+            DATAGRAM_MIN_MTU,
+            Arc::new(DatagramEchoEndpoint {
+                runtime: rt.clone(),
+            }),
+        )
+        .unwrap();
+    let server_node = Node::builder(rt.clone()).build();
+    server_node.add_scope(Arc::clone(&server_scope)).unwrap();
+
+    // Server binds Pattern B `CoreUdpDemux` with `serve_on_node`, using a PadPolicy on replies too.
+    let server_pad: Arc<dyn confluence_core::channel::PadPolicy> =
+        Arc::new(FixedPadPolicy::uniform(48));
+    let server_mux = UdpSocketMux::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig::default(),
+        rt.clone(),
+    )
+    .await
+    .unwrap()
+    .with_pad_policy(Some(Arc::clone(&server_pad)));
+    let server_addr = server_mux.local_addr();
+    let _serve = server_mux.serve_on_node(Arc::clone(&server_node));
+
+    // Client configures `FixedPadPolicy::uniform(64)` on its `UdpSocketMux` so Core wraps the
+    // very first unknown-peer `SETUP_FWD` inside `DG_PADDED (0x21)` on the wire!
+    let client_pad: Arc<dyn confluence_core::channel::PadPolicy> =
+        Arc::new(FixedPadPolicy::uniform(64));
+    let client_mux = UdpSocketMux::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig::default(),
+        rt.clone(),
+    )
+    .await
+    .unwrap()
+    .with_pad_policy(Some(Arc::clone(&client_pad)));
+
+    let client_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    client_scope
+        .register_datagram_carrier("udp", client_mux.clone())
+        .unwrap();
+
+    let path = ExplicitPath::direct(1, "udp", format_socket_addr_locator(server_addr));
+    let dg = client_scope
+        .dial_datagram_via(server_pk, "echo-dg", DATAGRAM_MIN_MTU, path)
+        .await
+        .expect("unknown-peer DG_PADDED-wrapped SETUP_FWD must be admitted through UdpSocketMux");
+
+    dg.send_wait(PacketBuf::from_payload(b"dg-padded-loopback-ok"))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), dg.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.payload(), b"dg-padded-loopback-ok");
+    assert!(
+        wait_until(
+            || server_mux.stats().admitted_peers == 1,
+            Duration::from_secs(2)
+        )
+        .await,
+        "DG_PADDED peer must be promoted to admitted"
+    );
+
+    // Inject nested `DG_PADDED(DG_PADDED(...))` and truncated `DG_PADDED` from an unknown raw UDP
+    // peer: both MUST fail stack-only precheck without admitting any provisional peer!
+    let rogue = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let drops_before = server_mux.stats().precheck_drops_total;
+    // Nested DG_PADDED: [0x21 | pad_len=4 | 0x21 | pad_len=4 | 0x11 ... | zeros]
+    let mut nested = vec![DG_PADDED, 0x00, 0x04, DG_PADDED, 0x00, 0x04, 0x11, 0xAA, 0xBB];
+    nested.extend_from_slice(&[0u8; 8]);
+    rogue.send_to(&nested, server_addr).await.unwrap();
+    // Truncated DG_PADDED: [0x21, 0x00]
+    rogue.send_to(&[DG_PADDED, 0x00], server_addr).await.unwrap();
+
+    assert!(
+        wait_until(
+            || server_mux.stats().precheck_drops_total >= drops_before + 2,
+            Duration::from_secs(2)
+        )
+        .await,
+        "malformed/nested DG_PADDED from unknown peer must increment precheck_drops_total"
+    );
+    assert_eq!(server_mux.stats().provisional_peers, 0);
+    assert_eq!(server_mux.stats().admitted_peers, 1);
+
+    dg.close();
+    client_mux.shutdown();
+    server_mux.shutdown();
+    client_mux.wait_stopped().await;
+    server_mux.wait_stopped().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pad_policy_propagation_through_tcp_udp_peeked_and_extension_carriers() {
+    use confluence_core::channel::{PadFrameKind, PadPolicy};
+    use confluence_std_util::pad::FixedPadPolicy;
+
+    let rt = TokioRuntime::from_current().into_core_runtime();
+    let policy_c: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(37));
+    let policy_s: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(53));
+
+    // 1. TCP carrier, TCP listener, SharedStreamDemuxListener (`PeekedStream`), and
+    //    `ExtensionStreamCarrier` (`ExtensionClientStream`) all preserve `pad_policy()`.
+    let raw_listener = TcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        TcpConfig::default(),
+        Arc::clone(&rt.clock),
+    )
+    .await
+    .unwrap()
+    .with_pad_policy(Some(Arc::clone(&policy_s)));
+    let tcp_addr = raw_listener.local_addr();
+    let demux =
+        SharedStreamDemuxListener::new(raw_listener, rt.clone(), StreamDemuxConfig::default());
+    let ext_sub = demux
+        .register_extension_route("pad-policy-ext-test")
+        .unwrap();
+    demux.start();
+
+    let base_carrier =
+        TcpCarrier::new(TcpConfig::default(), Arc::clone(&rt.clock))
+            .with_pad_policy(Some(Arc::clone(&policy_c)));
+    let ext_carrier =
+        ExtensionStreamCarrier::new(base_carrier.clone(), "pad-policy-ext-test").unwrap();
+
+    let tcp_loc = format_socket_addr_locator(tcp_addr);
+    let client_ext_stream = ext_carrier.dial_stream(&tcp_loc).await.unwrap();
+    assert_eq!(
+        client_ext_stream
+            .pad_policy()
+            .expect("ExtensionClientStream must forward inner pad_policy")
+            .pad_len(PadFrameKind::Setup, 0, 100),
+        37
+    );
+    // `SharedStreamDemuxListener` peeks the 10-byte `[0xFF | ext_id:8B | inner_op:1B]` prefix
+    // before surfacing the `PeekedStream` to `ext_sub.accept()`.
+    let (_, mut cw) = client_ext_stream.into_halves();
+    cw.write_all(&[0x01]).await.unwrap();
+    cw.flush().await.unwrap();
+
+    let server_ext_stream = tokio::time::timeout(Duration::from_secs(2), ext_sub.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        server_ext_stream
+            .pad_policy()
+            .expect("PeekedStream must forward TcpStream pad_policy")
+            .pad_len(PadFrameKind::Setup, 0, 100),
+        53
+    );
+
+    // 2. UDP mux and `UdpSubMux` propagate their per-domain `pad_policy()`.
+    let udp_mux = UdpSocketMux::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig::default(),
+        rt.clone(),
+    )
+    .await
+    .unwrap()
+    .with_pad_policy(Some(Arc::clone(&policy_c)));
+    let sub_mux = udp_mux
+        .register_extension_sub_mux("pad-policy-udp-sub", |_| true)
+        .unwrap()
+        .with_pad_policy(Some(Arc::clone(&policy_s)));
+
+    let peer_loc = format_socket_addr_locator("127.0.0.1:4433".parse().unwrap());
+    let primary_link = udp_mux.open_link(&peer_loc).await.unwrap();
+    let sub_link = sub_mux.open_link(&peer_loc).await.unwrap();
+
+    assert_eq!(
+        primary_link
+            .pad_policy()
+            .expect("UdpPeerLink must report UdpSocketMux pad_policy")
+            .pad_len(PadFrameKind::Data, 0, 100),
+        37
+    );
+    assert_eq!(
+        sub_link
+            .pad_policy()
+            .expect("UdpPeerLink in UdpSubMux must report sub-mux pad_policy")
+            .pad_len(PadFrameKind::Data, 0, 100),
+        53
+    );
+
+    demux.shutdown();
+    udp_mux.shutdown();
+    udp_mux.wait_stopped().await;
+}

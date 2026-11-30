@@ -27,7 +27,9 @@ use confluence_core::auth::{
     AuthRequest, Authorizer, DenyAllAuthorizer, Revocation, RevocationReceiver,
     RevocationRecvError, SessionAuth, SessionGuard,
 };
-use confluence_core::channel::ChannelCaps;
+use confluence_core::channel::{ChannelCaps, PadPolicy};
+#[cfg(any(feature = "stream", feature = "datagram"))]
+use confluence_core::channel::PadFrameKind;
 #[cfg(all(feature = "net", feature = "stream"))]
 use confluence_core::channel::StreamListener as CoreStreamListener;
 #[cfg(feature = "stream")]
@@ -52,6 +54,21 @@ use confluence_core::{
 use confluence_std_net::{NonCoreDatagramHandler, UdpReplySocket, UdpSocketMux};
 #[cfg(all(feature = "net", feature = "stream"))]
 use confluence_std_net::{SharedStreamDemuxListener, StreamSubListener};
+#[cfg(all(feature = "net", feature = "datagram"))]
+use confluence_std_util::opcodes::EXTENSION_HEADER_LEN;
+#[cfg(feature = "stream")]
+use confluence_std_util::opcodes::EXT_PAD_HEADER_LEN;
+#[cfg(any(feature = "stream", feature = "datagram"))]
+use confluence_std_util::opcodes::{EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
+use confluence_std_util::pad::ExtPadPolicy;
+#[cfg(feature = "stream")]
+use confluence_std_util::pad::append_ext_pad_frame;
+#[cfg(all(feature = "net", feature = "datagram"))]
+use confluence_std_util::pad::wrap_ext_datagram_pad_vec;
+#[cfg(feature = "datagram")]
+use confluence_std_util::pad::{
+    strip_ext_datagram_pad, strip_ext_datagram_pad_slice, wrap_ext_datagram_pad_alloc,
+};
 #[cfg(feature = "datagram")]
 use confluence_std_util::queue::BoundedPacketQueue;
 #[cfg(feature = "datagram")]
@@ -84,8 +101,8 @@ use crate::error::RelayError;
 use crate::sync::{NotifyFlag, sleep_or_shutdown, with_deadline_or_shutdown};
 #[cfg(feature = "stream")]
 use crate::sync::{
-    OneShotReceiver, OneShotSender, oneshot, read_exact_deadline_or_shutdown,
-    write_all_flush_deadline,
+    OneShotExtPadStripRead, OneShotReceiver, OneShotSender, drain_ext_pad_deadline_or_shutdown,
+    oneshot, read_exact_deadline_or_shutdown, write_all_flush_deadline,
 };
 #[cfg(feature = "datagram")]
 use crate::wire::RegPlaintext;
@@ -185,14 +202,18 @@ impl Drop for PendingRegPermit {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "stream")]
+type ClaimReadReply = OneShotSender<(Box<dyn StreamRead>, bool)>;
+
+#[cfg(feature = "stream")]
 struct StandbySlot {
     id: u64,
     claim_nonce: [u8; 16],
     wake_key: Zeroizing<[u8; 32]>,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     write: Box<dyn StreamWrite>,
-    claim_tx: Option<OneShotSender<OneShotSender<Box<dyn StreamRead>>>>,
+    claim_tx: Option<OneShotSender<ClaimReadReply>>,
     expires_at: MonotonicTime,
     guards: Vec<Box<dyn SessionGuard>>,
 }
@@ -252,7 +273,14 @@ impl DatagramReturnSink {
         match self {
             Self::Link(l) => l.caps(),
             #[cfg(feature = "net")]
-            Self::Udp { .. } => ChannelCaps::fixed(DATAGRAM_MTU, false),
+            Self::Udp { reply, .. } => {
+                let base = ChannelCaps::fixed(DATAGRAM_MTU.min(reply.base_mtu()), false);
+                if reply.extension_id().is_some() {
+                    base.with_overhead(EXTENSION_HEADER_LEN as u16)
+                } else {
+                    base
+                }
+            }
         }
     }
 
@@ -261,6 +289,14 @@ impl DatagramReturnSink {
             Self::Link(l) => l.source_tag(),
             #[cfg(feature = "net")]
             Self::Udp { addr, .. } => ip_to_source_tag(addr.ip()),
+        }
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        match self {
+            Self::Link(l) => l.pad_policy(),
+            #[cfg(feature = "net")]
+            Self::Udp { .. } => None,
         }
     }
 
@@ -283,14 +319,25 @@ impl DatagramReturnSink {
         }
     }
 
-    fn try_send_bytes(&self, bytes: &[u8]) {
+    fn try_send_control(&self, ext_pad: Option<&ExtPadPolicy>, kind: PadFrameKind, bytes: &[u8]) {
+        let max_mtu = self.caps().mtu();
+        let pad_len = ext_pad.and_then(|ext| ext.next_datagram_pad_len(kind, bytes.len(), max_mtu));
         match self {
             Self::Link(l) => {
-                let _ = l.try_send(PacketBuf::from_payload(bytes));
+                let pkt = pad_len
+                    .and_then(|p| wrap_ext_datagram_pad_alloc(bytes, p, max_mtu).ok())
+                    .unwrap_or_else(|| PacketBuf::from_payload(bytes));
+                let _ = l.try_send(pkt);
             }
             #[cfg(feature = "net")]
             Self::Udp { reply, addr } => {
-                let _ = reply.try_send_to(*addr, bytes);
+                if let Some(wrapped) =
+                    pad_len.and_then(|p| wrap_ext_datagram_pad_vec(bytes, p, max_mtu).ok())
+                {
+                    let _ = reply.try_send_to(*addr, &wrapped);
+                } else {
+                    let _ = reply.try_send_to(*addr, bytes);
+                }
             }
         }
     }
@@ -429,6 +476,10 @@ impl DatagramLink for RelayMuxLink {
 
     fn link_id(&self) -> confluence_core::LinkId {
         self.link_id
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.state.lock().sink.pad_policy()
     }
 }
 
@@ -584,6 +635,7 @@ struct RelayInner {
     #[cfg(feature = "stream")]
     next_id: AtomicU64,
     under_load_override: Mutex<Option<bool>>,
+    ext_pad: Mutex<Option<Arc<ExtPadPolicy>>>,
     shutdown: NotifyFlag,
 }
 
@@ -929,6 +981,7 @@ pub struct RelayServerBuilder {
     runtime: Runtime,
     authorizer: Arc<dyn Authorizer>,
     config: RelayServerConfig,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl RelayServerBuilder {
@@ -940,6 +993,7 @@ impl RelayServerBuilder {
             runtime,
             authorizer: Arc::new(DenyAllAuthorizer),
             config: RelayServerConfig::default(),
+            pad_policy: None,
         }
     }
 
@@ -957,9 +1011,21 @@ impl RelayServerBuilder {
         self
     }
 
+    /// Configures an optional [`PadPolicy`] enabling `EXT_PAD (0xFE)` padding on outbound passive
+    /// relay control frames (default: `None`, zero padding, 100% backwards-compatible).
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
+    }
+
     /// Builds and starts background revocation and sweep tasks on `runtime.spawner`.
     pub fn build(self) -> Result<Arc<RelayServer>, RelayError> {
-        RelayServer::new(self.keypair, self.runtime, self.authorizer, self.config)
+        let srv = RelayServer::new(self.keypair, self.runtime, self.authorizer, self.config)?;
+        if let Some(policy) = self.pad_policy {
+            srv.set_pad_policy(Some(policy));
+        }
+        Ok(srv)
     }
 }
 
@@ -1018,6 +1084,7 @@ impl RelayServer {
             pending_regs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "stream")]
             next_id: AtomicU64::new(1),
+            ext_pad: Mutex::new(None),
             shutdown: NotifyFlag::new(),
         });
 
@@ -1050,6 +1117,22 @@ impl RelayServer {
     /// Overrides flood-cookie challenge load mode (`Some(true)` forces cookies, `None` auto).
     pub fn set_under_load(&self, override_load: Option<bool>) {
         *self.inner.under_load_override.lock() = override_load;
+    }
+
+    /// Configures or clears the optional [`PadPolicy`] controlling `EXT_PAD (0xFE)` padding on
+    /// outbound passive relay control frames.
+    pub fn set_pad_policy(&self, policy: Option<Arc<dyn PadPolicy>>) {
+        *self.inner.ext_pad.lock() = policy.map(|p| Arc::new(ExtPadPolicy::new(p)));
+    }
+
+    /// Returns the currently configured control-frame [`PadPolicy`], if any.
+    #[must_use]
+    pub fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.inner
+            .ext_pad
+            .lock()
+            .as_ref()
+            .map(|ext| Arc::clone(ext.policy()))
     }
 
     /// Attaches an external revocation receiver to the relay registration registry.
@@ -1344,7 +1427,7 @@ impl StreamTransitHandler for PassiveStreamTransit {
                 if claim_tx.send(read_tx).is_err() {
                     continue;
                 }
-                let Some(read) = read_rx.recv().await else {
+                let Some((read, pad_consumed)) = read_rx.recv().await else {
                     continue;
                 };
 
@@ -1360,10 +1443,11 @@ impl StreamTransitHandler for PassiveStreamTransit {
                     .clock
                     .now()
                     .saturating_add(self.inner.config.reg_timeout);
-                if write_all_flush_deadline(
+                if write_padded_stream_control(
+                    &self.inner,
                     &mut *slot.write,
+                    PadFrameKind::HopControl,
                     &wake_frame,
-                    self.inner.runtime.clock.as_ref(),
                     deadline,
                 )
                 .await
@@ -1382,14 +1466,39 @@ impl StreamTransitHandler for PassiveStreamTransit {
                 // while Core's own Scope transit SessionAuth/guards enforce active transit policy.
                 drop(slot.guards);
 
+                let wrapped_read: Box<dyn StreamRead> =
+                    Box::new(OneShotExtPadStripRead::new(read, pad_consumed));
                 return Ok(BoxedStream::from_parts(
                     slot.caps,
                     slot.source_tag,
-                    read,
+                    wrapped_read,
                     slot.write,
-                ));
+                )
+                .with_pad_policy(slot.pad_policy));
             }
         })
+    }
+}
+
+#[cfg(feature = "stream")]
+async fn write_padded_stream_control(
+    inner: &RelayInner,
+    write: &mut dyn StreamWrite,
+    kind: PadFrameKind,
+    raw: &[u8],
+    deadline: MonotonicTime,
+) -> Result<(), RelayError> {
+    let ext_pad = inner.ext_pad.lock().clone();
+    let pad_len = ext_pad
+        .as_ref()
+        .and_then(|ext| ext.next_stream_pad_len(kind, raw.len()));
+    if let Some(pad_len) = pad_len {
+        let mut buf = Vec::with_capacity(raw.len() + EXT_PAD_HEADER_LEN + pad_len);
+        buf.extend_from_slice(raw);
+        append_ext_pad_frame(&mut buf, pad_len).map_err(RelayError::Core)?;
+        write_all_flush_deadline(write, &buf, inner.runtime.clock.as_ref(), deadline).await
+    } else {
+        write_all_flush_deadline(write, raw, inner.runtime.clock.as_ref(), deadline).await
     }
 }
 
@@ -1397,6 +1506,7 @@ impl StreamTransitHandler for PassiveStreamTransit {
 async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
     let caps = stream.caps();
     let source_tag = stream.source_tag();
+    let pad_policy = stream.pad_policy();
     let (mut read, mut write) = stream.into_halves();
     let deadline = inner
         .runtime
@@ -1643,10 +1753,11 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     };
 
-    if write_all_flush_deadline(
+    if write_padded_stream_control(
+        &inner,
         &mut *write,
+        PadFrameKind::Setup,
         &ok_wire,
-        inner.runtime.clock.as_ref(),
         deadline,
     )
     .await
@@ -1680,6 +1791,7 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         wake_key: Zeroizing::new(*keys.wake_key),
         caps,
         source_tag,
+        pad_policy,
         write,
         claim_tx: Some(claim_tx),
         expires_at,
@@ -1756,53 +1868,104 @@ fn spawn_standby_read_watcher(
     target: String,
     slot_id: u64,
     mut read: Box<dyn StreamRead>,
-    claim_rx: OneShotReceiver<OneShotSender<Box<dyn StreamRead>>>,
+    claim_rx: OneShotReceiver<ClaimReadReply>,
 ) {
     let spawner = Arc::clone(&inner.runtime.spawner);
     spawner.spawn(Box::pin(async move {
-        let mut byte = [0u8; 1];
-        match crate::sync::race2(claim_rx.recv(), read.read(&mut byte)).await {
-            crate::sync::Either::Left(Some(reply_tx)) => {
-                let _ = reply_tx.send(read);
-            }
-            crate::sync::Either::Left(None) => {
-                // Slot was dropped/evicted without claiming.
-            }
-            crate::sync::Either::Right(_) => {
-                // Idle standby stream hit EOF, error, or unexpected pre-wake bytes: evict it!
-                let cleanup = {
-                    let mut tables = inner.tables.lock();
-                    let mut dropped_slots = Vec::new();
-                    let mut stream_targets = Vec::new();
-                    if let Some(entry) = tables.stream_targets.get_mut(&target) {
-                        if let Some(pos) = entry.standbys.iter().position(|s| s.id == slot_id) {
-                            if let Some(removed) = entry.standbys.remove(pos) {
-                                dropped_slots.push(removed);
+        let mut consumed_pad = false;
+        let mut claim_fut = core::pin::pin!(claim_rx.recv());
+        loop {
+            let mut byte = [0u8; 1];
+            match crate::sync::race2(claim_fut.as_mut(), read.read(&mut byte)).await {
+                crate::sync::Either::Left(Some(reply_tx)) => {
+                    let _ = reply_tx.send((read, consumed_pad));
+                    return;
+                }
+                crate::sync::Either::Left(None) => {
+                    // Slot was dropped/evicted without claiming.
+                    return;
+                }
+                crate::sync::Either::Right(Ok(1))
+                    if byte[0] == EXT_PAD_OPCODE && !consumed_pad =>
+                {
+                    // Drain at most ONE trailing `EXT_PAD (0xFE)` frame coalesced after
+                    // `RELAY_STREAM_CLAIM` (`len <= MAX_EXT_PAD_LEN = 2048`), evicting immediately
+                    // on timeout, oversized pad, or subsequent bytes.
+                    let deadline = inner
+                        .runtime
+                        .clock
+                        .now()
+                        .saturating_add(inner.config.reg_timeout);
+                    let mut len_buf = [0u8; 2];
+                    let pad_ok = match read_exact_deadline_or_shutdown(
+                        &mut *read,
+                        &mut len_buf,
+                        inner.runtime.clock.as_ref(),
+                        deadline,
+                        &inner.shutdown,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let pad_len = usize::from(u16::from_be_bytes(len_buf));
+                            if pad_len > MAX_EXT_PAD_LEN {
+                                false
+                            } else {
+                                drain_ext_pad_deadline_or_shutdown(
+                                    &mut *read,
+                                    pad_len,
+                                    inner.runtime.clock.as_ref(),
+                                    deadline,
+                                    &inner.shutdown,
+                                )
+                                .await
+                                .is_ok()
                             }
                         }
-                        if entry.standbys.is_empty() {
-                            if let Some(removed_entry) = tables.stream_targets.remove(&target) {
-                                if removed_entry.had_live_standby {
-                                    stream_targets.push(target.clone());
-                                }
+                        Err(_) => false,
+                    };
+                    if pad_ok {
+                        consumed_pad = true;
+                        continue;
+                    }
+                }
+                crate::sync::Either::Right(_) => {}
+            }
+
+            // Idle standby stream hit EOF, error, abusive pad, or unexpected pre-wake bytes: evict!
+            let cleanup = {
+                let mut tables = inner.tables.lock();
+                let mut dropped_slots = Vec::new();
+                let mut stream_targets = Vec::new();
+                if let Some(entry) = tables.stream_targets.get_mut(&target) {
+                    if let Some(pos) = entry.standbys.iter().position(|s| s.id == slot_id) {
+                        if let Some(removed) = entry.standbys.remove(pos) {
+                            dropped_slots.push(removed);
+                        }
+                    }
+                    if entry.standbys.is_empty() {
+                        if let Some(removed_entry) = tables.stream_targets.remove(&target) {
+                            if removed_entry.had_live_standby {
+                                stream_targets.push(target.clone());
                             }
                         }
                     }
-                    inner.sync_gauges_locked(&tables);
-                    PendingCleanup {
-                        stream_revokers: tables.stream_revokers.clone(),
-                        stream_targets,
-                        datagram_revokers: Vec::new(),
-                        datagram_targets: Vec::new(),
-                        dropped_slots,
-                        #[cfg(feature = "datagram")]
-                        close_muxes: Vec::new(),
-                        dropped_guards: Vec::new(),
-                        metrics: Arc::clone(&inner.metrics),
-                    }
-                };
-                cleanup.execute();
-            }
+                }
+                inner.sync_gauges_locked(&tables);
+                PendingCleanup {
+                    stream_revokers: tables.stream_revokers.clone(),
+                    stream_targets,
+                    datagram_revokers: Vec::new(),
+                    datagram_targets: Vec::new(),
+                    dropped_slots,
+                    #[cfg(feature = "datagram")]
+                    close_muxes: Vec::new(),
+                    dropped_guards: Vec::new(),
+                    metrics: Arc::clone(&inner.metrics),
+                }
+            };
+            cleanup.execute();
+            return;
         }
     }));
 }
@@ -1821,7 +1984,7 @@ async fn send_stream_err(
         .fetch_add(1, Ordering::Relaxed);
     if let Ok(frame) = responder.seal_err_reply(err) {
         let _ =
-            write_all_flush_deadline(write, &frame, inner.runtime.clock.as_ref(), deadline).await;
+            write_padded_stream_control(inner, write, PadFrameKind::Setup, &frame, deadline).await;
     }
 }
 
@@ -1955,6 +2118,28 @@ fn handle_inbound_datagram_packet(
         return;
     }
     let b0 = payload[0];
+    if b0 == EXT_PAD_OPCODE {
+        if strip_ext_datagram_pad(&mut pkt, MAX_EXT_PAD_LEN).is_err() {
+            inner
+                .metrics
+                .non_core_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let unwrapped = pkt.payload();
+        if matches!(
+            unwrapped.first().copied(),
+            Some(RELAY_HELLO | RELAY_REGISTER | RELAY_KEEPALIVE | RELAY_DEREGISTER | RELAY_DG_BIND)
+        ) {
+            handle_inbound_datagram_control_slice(inner, sink, unwrapped);
+        } else {
+            inner
+                .metrics
+                .non_core_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     if b0 == RELAY_DG_FORWARD {
         let endpoint = sink.endpoint_id();
         let Ok(binding_id) = strip_dg_forward_header(&mut pkt) else {
@@ -2017,12 +2202,43 @@ fn handle_inbound_datagram_packet(
 }
 
 #[cfg(feature = "datagram")]
+fn handle_inbound_datagram_control_slice(
+    inner: &Arc<RelayInner>,
+    sink: DatagramReturnSink,
+    wire: &[u8],
+) {
+    match wire[0] {
+        RELAY_HELLO | RELAY_REGISTER => handle_dg_reg(inner, sink, wire),
+        RELAY_KEEPALIVE => handle_dg_keepalive(inner, sink, wire),
+        RELAY_DEREGISTER => handle_dg_deregister(inner, wire),
+        RELAY_DG_BIND => handle_dg_bind(inner, sink, wire),
+        _ => {
+            inner
+                .metrics
+                .non_core_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "datagram")]
 fn handle_inbound_datagram_slice(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]) {
     if wire.is_empty() {
         inner
             .metrics
             .non_core_drops_total
             .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if wire[0] == EXT_PAD_OPCODE {
+        let Ok((unwrapped, true)) = strip_ext_datagram_pad_slice(wire, MAX_EXT_PAD_LEN) else {
+            inner
+                .metrics
+                .non_core_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        handle_inbound_datagram_control_slice(inner, sink, unwrapped);
         return;
     }
     match wire[0] {
@@ -2098,7 +2314,8 @@ fn handle_dg_reg(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8])
                         .issue_challenge(&source_tag, parsed.mac1, now)
                 {
                     let frame: [u8; RELAY_CHALLENGE_LEN] = encode_challenge(&challenge);
-                    sink.try_send_bytes(&frame);
+                    let ext_pad = inner.ext_pad.lock().clone();
+                    sink.try_send_control(ext_pad.as_deref(), PadFrameKind::Setup, &frame);
                     inner
                         .metrics
                         .cookie_challenges_total
@@ -2255,7 +2472,8 @@ async fn finalize_datagram_reg(
             session_token: 0,
             binding_id: 0,
         }) {
-            sink.try_send_bytes(&ok_wire);
+            let ext_pad = inner.ext_pad.lock().clone();
+            sink.try_send_control(ext_pad.as_deref(), PadFrameKind::Setup, &ok_wire);
             inner
                 .metrics
                 .datagram_regs_accepted_total
@@ -2359,7 +2577,8 @@ async fn finalize_datagram_reg(
     };
     drop(retired_guards);
 
-    sink.try_send_bytes(&ok_wire);
+    let ext_pad = inner.ext_pad.lock().clone();
+    sink.try_send_control(ext_pad.as_deref(), PadFrameKind::Setup, &ok_wire);
     inner
         .metrics
         .datagram_regs_accepted_total
@@ -2378,7 +2597,8 @@ fn send_dg_err(
         .datagram_regs_rejected_total
         .fetch_add(1, Ordering::Relaxed);
     if let Ok(frame) = responder.seal_err_reply(err) {
-        sink.try_send_bytes(&frame);
+        let ext_pad = inner.ext_pad.lock().clone();
+        sink.try_send_control(ext_pad.as_deref(), PadFrameKind::Setup, &frame);
     }
 }
 
@@ -2410,7 +2630,8 @@ fn handle_dg_keepalive(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: 
         let ack_mac = compute_keepalive_mac(&entry.keys.ctrl_key, token, seq, true);
         encode_keepalive(token, seq, &ack_mac)
     };
-    sink.try_send_bytes(&ack);
+    let ext_pad = inner.ext_pad.lock().clone();
+    sink.try_send_control(ext_pad.as_deref(), PadFrameKind::HopControl, &ack);
 }
 
 #[cfg(feature = "datagram")]
@@ -2560,6 +2781,7 @@ fn handle_dg_bind(inner: &Arc<RelayInner>, sink: DatagramReturnSink, wire: &[u8]
         cleanup.execute();
     }
     if let Some(ack) = ack_opt {
-        sink.try_send_bytes(&ack);
+        let ext_pad = inner.ext_pad.lock().clone();
+        sink.try_send_control(ext_pad.as_deref(), PadFrameKind::HopControl, &ack);
     }
 }

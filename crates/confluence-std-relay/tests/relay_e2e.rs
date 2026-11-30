@@ -1374,6 +1374,1078 @@ mod runtime_agnostic_tests {
         pool.shutdown();
         ok_relay.shutdown();
     }
+
+    #[test]
+    fn ext_pad_stream_and_datagram_control_frames_e2e_wire_capture_and_compat() {
+        use core::pin::Pin;
+        use confluence_core::channel::{DatagramListener, PadFrameKind, PadPolicy, StreamWrite};
+        use confluence_std_relay::{
+            RELAY_CHALLENGE, RELAY_DG_BIND, RELAY_HELLO, RELAY_KEEPALIVE, RELAY_REGISTER,
+            RELAY_REGISTER_OK, RELAY_STREAM_CLAIM,
+        };
+        use confluence_std_util::opcodes::{EXT_PAD_HEADER_LEN, EXT_PAD_OPCODE};
+        use confluence_std_util::pad::{FixedPadPolicy, strip_ext_datagram_pad_slice};
+        use confluence_std_util::queue::{PipeRead, PipeWrite};
+
+        // Wire-capturing Stream wrapper that also exposes a base `PadPolicy` for forwarding checks.
+        struct CapStreamWrite {
+            inner: PipeWrite,
+            wire: Arc<parking_lot::Mutex<Vec<u8>>>,
+            chunks: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+        }
+        impl StreamWrite for CapStreamWrite {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, CoreError>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        if n > 0 {
+                            self.wire.lock().extend_from_slice(&buf[..n]);
+                            self.chunks.lock().push(buf[..n].to_vec());
+                        }
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), CoreError>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), CoreError>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+        struct CapStream {
+            caps: ChannelCaps,
+            source_tag: [u8; 16],
+            pad: Option<Arc<dyn PadPolicy>>,
+            read: PipeRead,
+            write: CapStreamWrite,
+        }
+        impl IntoStreamHalves for CapStream {
+            type Read = PipeRead;
+            type Write = CapStreamWrite;
+            fn caps(&self) -> ChannelCaps {
+                self.caps.clone()
+            }
+            fn source_tag(&self) -> [u8; 16] {
+                self.source_tag
+            }
+            fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+                self.pad.clone()
+            }
+            fn into_halves(self) -> (Self::Read, Self::Write) {
+                (self.read, self.write)
+            }
+        }
+        type ChunkLog = Arc<parking_lot::Mutex<Vec<Vec<u8>>>>;
+
+        #[derive(Clone)]
+        struct CapStreamCarrier {
+            hub: Arc<confluence_std_relay_test_helpers::AsyncQueue<CapStream>>,
+            c2s_chunks: Arc<parking_lot::Mutex<Vec<ChunkLog>>>,
+            s2c_chunks: Arc<parking_lot::Mutex<Vec<ChunkLog>>>,
+            client_pad: Option<Arc<dyn PadPolicy>>,
+            server_pad: Option<Arc<dyn PadPolicy>>,
+        }
+        #[derive(Clone)]
+        struct CapStreamListener {
+            hub: Arc<confluence_std_relay_test_helpers::AsyncQueue<CapStream>>,
+        }
+        impl StreamCarrier for CapStreamCarrier {
+            type Stream = CapStream;
+            fn caps(&self) -> ChannelCaps {
+                ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+            }
+            async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+                let (a, b) = ByteRingPipe::pair(64 * 1024);
+                let c2s_wire = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let c2s_ch = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let s2c_wire = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let s2c_ch = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                self.c2s_chunks.lock().push(Arc::clone(&c2s_ch));
+                self.s2c_chunks.lock().push(Arc::clone(&s2c_ch));
+
+                let (ar, aw) = a.into_halves();
+                let (br, bw) = b.into_halves();
+                let srv = CapStream {
+                    caps: ChannelCaps::fixed(STREAM_CHUNK as u16, true),
+                    source_tag: [0x22; 16],
+                    pad: self.server_pad.clone(),
+                    read: br,
+                    write: CapStreamWrite {
+                        inner: bw,
+                        wire: s2c_wire,
+                        chunks: s2c_ch,
+                    },
+                };
+                self.hub.push(srv)?;
+                Ok(CapStream {
+                    caps: ChannelCaps::fixed(STREAM_CHUNK as u16, true),
+                    source_tag: [0x11; 16],
+                    pad: self.client_pad.clone(),
+                    read: ar,
+                    write: CapStreamWrite {
+                        inner: aw,
+                        wire: c2s_wire,
+                        chunks: c2s_ch,
+                    },
+                })
+            }
+        }
+        impl StreamListener for CapStreamListener {
+            type Stream = CapStream;
+            async fn accept(&self) -> Result<Self::Stream, CoreError> {
+                self.hub.pop().await
+            }
+        }
+
+        // Wire-capturing Datagram wrapper that also exposes a base `PadPolicy`.
+        struct CapDgLink {
+            inner: Arc<confluence_core::testing::MemoryDatagramLink>,
+            sent: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+            pad: Option<Arc<dyn PadPolicy>>,
+        }
+        impl DatagramLink for CapDgLink {
+            fn caps(&self) -> ChannelCaps {
+                self.inner.caps()
+            }
+            fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+                self.inner.poll_send_ready(cx)
+            }
+            fn try_send(&self, packet: PacketBuf) -> Result<(), TrySendError> {
+                self.sent.lock().push(packet.payload().to_vec());
+                self.inner.try_send(packet)
+            }
+            fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<PacketBuf, CoreError>> {
+                self.inner.poll_recv(cx)
+            }
+            fn source_tag(&self) -> [u8; 16] {
+                self.inner.source_tag()
+            }
+            fn link_id(&self) -> confluence_core::LinkId {
+                self.inner.link_id()
+            }
+            fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+                self.pad.clone()
+            }
+        }
+        struct CapDgCarrier {
+            inner: confluence_core::testing::MemoryDatagramCarrier,
+            sent: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+            pad: Option<Arc<dyn PadPolicy>>,
+        }
+        impl DatagramCarrier for CapDgCarrier {
+            type Link = CapDgLink;
+            fn caps(&self) -> ChannelCaps {
+                self.inner.caps()
+            }
+            async fn open_link(&self, locator: &[u8]) -> Result<Self::Link, CoreError> {
+                let l = self.inner.open_link(locator).await?;
+                Ok(CapDgLink {
+                    inner: l,
+                    sent: Arc::clone(&self.sent),
+                    pad: self.pad.clone(),
+                })
+            }
+        }
+        struct CapDgListener {
+            inner: confluence_core::testing::MemoryDatagramListener,
+            sent: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+            pad: Option<Arc<dyn PadPolicy>>,
+        }
+        impl DatagramListener for CapDgListener {
+            type Link = CapDgLink;
+            async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+                let l = self.inner.accept_link().await?;
+                Ok(CapDgLink {
+                    inner: l,
+                    sent: Arc::clone(&self.sent),
+                    pad: self.pad.clone(),
+                })
+            }
+        }
+
+        let tr = TestRuntime::new();
+        let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
+        let c2s_st_chunks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let s2c_st_chunks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let base_st_c_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(31));
+        let base_st_s_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(33));
+        let base_dg_c_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(37));
+        let base_dg_s_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(39));
+
+        let relay_st_carrier = CapStreamCarrier {
+            hub: Arc::clone(&hub),
+            c2s_chunks: Arc::clone(&c2s_st_chunks),
+            s2c_chunks: Arc::clone(&s2c_st_chunks),
+            client_pad: Some(Arc::clone(&base_st_c_pad)),
+            server_pad: Some(Arc::clone(&base_st_s_pad)),
+        };
+        let relay_st_listener = CapStreamListener { hub };
+
+        let (mem_dg_c, mem_dg_l, _) = memory_datagram_channel(1400);
+        let c2s_dg_pkts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let s2c_dg_pkts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let relay_dg_carrier = Arc::new(CapDgCarrier {
+            inner: mem_dg_c,
+            sent: Arc::clone(&c2s_dg_pkts),
+            pad: Some(Arc::clone(&base_dg_c_pad)),
+        });
+        let relay_dg_listener = CapDgListener {
+            inner: mem_dg_l,
+            sent: Arc::clone(&s2c_dg_pkts),
+            pad: Some(Arc::clone(&base_dg_s_pad)),
+        };
+
+        let (core_st_carrier, core_st_listener, _) = memory_stream_channel(STREAM_CHUNK as u16);
+        let (core_dg_carrier, core_dg_listener, _) = memory_datagram_channel(1400);
+
+        // Relay Server R with `FixedPadPolicy::uniform(48)` and under-load challenge enabled!
+        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
+            .build();
+        let r_node = Node::builder(tr.runtime.clone()).build();
+        r_node.add_scope(Arc::clone(&r_scope)).unwrap();
+        let rn1 = Arc::clone(&r_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rn1.serve_stream_listener(core_st_listener).await;
+        }));
+        let rn2 = Arc::clone(&r_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rn2.serve_datagram_listener(core_dg_listener).await;
+        }));
+
+        let server_ctrl_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(48));
+        let client_ctrl_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(64));
+
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .with_pad_policy(Some(Arc::clone(&server_ctrl_pad)))
+            .build()
+            .unwrap();
+        // Force 2-RTT `RELAY_CHALLENGE` so we capture padded `RELAY_HELLO`, `RELAY_CHALLENGE`,
+        // `RELAY_REGISTER` (with mac2), and `RELAY_REGISTER_OK`!
+        relay.set_under_load(Some(true));
+        let _guards = relay.publish_on_scope(&r_scope).unwrap();
+        let rs1 = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs1.serve_stream_listener(relay_st_listener).await;
+        }));
+        let rs2 = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = rs2.serve_datagram_listener(relay_dg_listener).await;
+        }));
+
+        // Destination B with `PassivePresenceConfig::with_pad_policy(Some(64))`
+        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
+            .build();
+        let b_node = Node::builder(tr.runtime.clone()).build();
+        b_node.add_scope(Arc::clone(&b_scope)).unwrap();
+        let _b_st_ep = b_scope
+            .publish_stream_endpoint("echo-st", Arc::new(EchoStreamEndpoint { tr: tr.clone() }))
+            .unwrap();
+        let _b_dg_ep = b_scope
+            .publish_datagram_endpoint(
+                "echo-dg",
+                1152,
+                Arc::new(EchoDatagramEndpoint { tr: tr.clone() }),
+            )
+            .unwrap();
+
+        let b_relay_kp = RelayKeypair::generate();
+        let b_target = b_relay_kp.scope_kid().to_string();
+        let b_client = tr
+            .spawner
+            .try_block_on(PassivePresenceClient::start(
+                Some(Arc::new(relay_st_carrier)),
+                Some(Arc::clone(&relay_dg_carrier)),
+                PassivePresenceConfig::new()
+                    .with_stream(
+                        PassiveStreamPoolConfig::new(
+                            b"relay",
+                            relay.public_key(),
+                            b_relay_kp.clone(),
+                            Arc::new(EmptyCredentials),
+                            tr.runtime.clone(),
+                        )
+                        .with_target_standby(1)
+                        .with_startup(RelayStartup::Strict),
+                    )
+                    .with_datagram(
+                        RelayClientDatagramConfig::new(
+                            b"relay",
+                            relay.public_key(),
+                            b_relay_kp,
+                            Arc::new(EmptyCredentials),
+                            tr.runtime.clone(),
+                        )
+                        .with_keepalive_interval(Duration::from_secs(5))
+                        .with_startup(RelayStartup::Strict),
+                    )
+                    .with_pad_policy(Some(Arc::clone(&client_ctrl_pad))),
+            ))
+            .unwrap()
+            .unwrap();
+
+        // Verify `RelayClientDatagramLink` forwards inner `DatagramLink::pad_policy()` (37 B)!
+        assert_eq!(
+            b_client
+                .datagram_link()
+                .unwrap()
+                .pad_policy()
+                .expect("RelayClientDatagramLink must forward inner pad_policy")
+                .pad_len(PadFrameKind::Setup, 0, 100),
+            37
+        );
+
+        let b_pool = b_client.stream_listener().unwrap().clone();
+        let bn1 = Arc::clone(&b_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = bn1.serve_stream_listener(b_pool).await;
+        }));
+        let b_dg_listener = b_client.datagram_listener().unwrap();
+        let bn2 = Arc::clone(&b_node);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = bn2.serve_datagram_listener(b_dg_listener).await;
+        }));
+
+        // Originator A
+        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        a_scope
+            .register_stream_carrier("mem-st", core_st_carrier)
+            .unwrap();
+        a_scope
+            .register_datagram_carrier("mem-dg", core_dg_carrier)
+            .unwrap();
+        let transit_name = format!("relay/{b_target}");
+
+        // 1. Stream E2E A -> R -> B (activates padded standby stream and strips trailing 0xFE!)
+        let st_path =
+            ExplicitPath::direct(1, "mem-st", b"r".to_vec()).with_hops(vec![HopSpec::new(
+                r_scope.public_key(),
+                transit_name.clone(),
+            )]);
+        let st_res = tr.spawner.try_block_on(async {
+            let mut st = a_scope
+                .dial_stream_via(b_scope.public_key(), "echo-st", st_path)
+                .await?;
+            st.write_all(b"padded-relay-stream-echo").await?;
+            st.shutdown().await?;
+            let mut buf = vec![0u8; 24];
+            st.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"padded-relay-stream-echo");
+            assert_eq!(st.read(&mut buf).await?, 0);
+            Ok::<(), CoreError>(())
+        });
+        assert_eq!(st_res, Some(Ok(())));
+
+        // Inspect captured stream control chunks on standby stream 0:
+        // - Client->Server chunk 0: [RELAY_STREAM_CLAIM | ... | 0xFE | 61 | 61 zeros]
+        let c_pad_body = 64 - EXT_PAD_HEADER_LEN;
+        let s_pad_body = 48 - EXT_PAD_HEADER_LEN;
+        let st0_c2s = c2s_st_chunks.lock()[0].lock().clone();
+        let claim_chunk = &st0_c2s[0];
+        assert_eq!(claim_chunk[0], RELAY_STREAM_CLAIM);
+        let claim_pad_off = claim_chunk.len() - (EXT_PAD_HEADER_LEN + c_pad_body);
+        assert_eq!(claim_chunk[claim_pad_off], EXT_PAD_OPCODE);
+        assert_eq!(
+            u16::from_be_bytes([claim_chunk[claim_pad_off + 1], claim_chunk[claim_pad_off + 2]])
+                as usize,
+            c_pad_body
+        );
+        assert!(
+            claim_chunk[claim_pad_off + EXT_PAD_HEADER_LEN..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // - Server->Client chunk 0: [RELAY_REGISTER_OK | 0xFE | 45 | 45 zeros]
+        // - Server->Client chunk 1: [RELAY_STREAM_ACTIVATE | 0xFE | 45 | 45 zeros]
+        let st0_s2c = s2c_st_chunks.lock()[0].lock().clone();
+        let reg_ok_chunk = &st0_s2c[0];
+        assert_eq!(reg_ok_chunk[0], RELAY_REGISTER_OK);
+        let ok_pad_off = reg_ok_chunk.len() - (EXT_PAD_HEADER_LEN + s_pad_body);
+        assert_eq!(reg_ok_chunk[ok_pad_off], EXT_PAD_OPCODE);
+        assert_eq!(
+            u16::from_be_bytes([reg_ok_chunk[ok_pad_off + 1], reg_ok_chunk[ok_pad_off + 2]])
+                as usize,
+            s_pad_body
+        );
+        assert!(
+            reg_ok_chunk[ok_pad_off + EXT_PAD_HEADER_LEN..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        let activate_chunk = &st0_s2c[1];
+        assert_eq!(activate_chunk[0], RELAY_STREAM_ACTIVATE);
+        let act_pad_off = activate_chunk.len() - (EXT_PAD_HEADER_LEN + s_pad_body);
+        assert_eq!(activate_chunk[act_pad_off], EXT_PAD_OPCODE);
+        assert_eq!(
+            u16::from_be_bytes([
+                activate_chunk[act_pad_off + 1],
+                activate_chunk[act_pad_off + 2]
+            ]) as usize,
+            s_pad_body
+        );
+        assert!(
+            activate_chunk[act_pad_off + EXT_PAD_HEADER_LEN..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // 2. Datagram E2E A -> R -> B, plus keepalive (`VirtualClock`), NAT rebind (`RELAY_DG_BIND`),
+        //    and deregister (`RELAY_DEREGISTER`) — ALL wrapped in `EXT_PAD (0xFE)`!
+        let dg_path = ExplicitPath::direct(2, "mem-dg", b"r".to_vec())
+            .with_hops(vec![HopSpec::new(r_scope.public_key(), transit_name)]);
+        let dg = tr
+            .spawner
+            .try_block_on(a_scope.dial_datagram_via(b_scope.public_key(), "echo-dg", 1152, dg_path))
+            .unwrap()
+            .unwrap();
+        tr.spawner
+            .try_block_on(dg.send_wait(PacketBuf::from_payload(b"padded-relay-dgram-1")))
+            .unwrap()
+            .unwrap();
+        let rep1 = tr.spawner.try_block_on(dg.recv()).unwrap().unwrap();
+        assert_eq!(rep1.payload(), b"padded-relay-dgram-1");
+
+        // Advance virtual clock by 6 s so padded `RELAY_KEEPALIVE` fires!
+        tr.advance_and_drive(Duration::from_secs(6));
+
+        // Rebind to a new link so padded `RELAY_DG_BIND` fires!
+        let new_dg_link = tr
+            .spawner
+            .try_block_on(relay_dg_carrier.open_link(b"relay-rebind"))
+            .unwrap()
+            .unwrap();
+        tr.spawner
+            .try_block_on(
+                b_client
+                    .datagram_link()
+                    .unwrap()
+                    .rebind_link(Arc::new(new_dg_link)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay.stats().nat_rebinds_total, 1);
+
+        tr.spawner
+            .try_block_on(dg.send_wait(PacketBuf::from_payload(b"padded-relay-dgram-2")))
+            .unwrap()
+            .unwrap();
+        let rep2 = tr.spawner.try_block_on(dg.recv()).unwrap().unwrap();
+        assert_eq!(rep2.payload(), b"padded-relay-dgram-2");
+        dg.close();
+
+        // Deregister so padded `RELAY_DEREGISTER` fires!
+        tr.spawner
+            .try_block_on(b_client.deregister())
+            .unwrap()
+            .unwrap();
+
+        // Verify EVERY client->server and server->client relay control datagram opcode was wrapped
+        // in `EXT_PAD (0xFE)` with valid zero-fill and `len <= 1400`, and `precheck_datagram_reg`
+        // accepts the padded `RELAY_HELLO` and `RELAY_REGISTER` packets!
+        let mut saw_c2s = std::collections::BTreeSet::new();
+        for pkt in c2s_dg_pkts.lock().iter() {
+            assert!(pkt.len() <= 1400);
+            if pkt[0] == EXT_PAD_OPCODE {
+                let (inner, was_padded) = strip_ext_datagram_pad_slice(pkt, 2048).unwrap();
+                assert!(was_padded);
+                saw_c2s.insert(inner[0]);
+                if inner[0] == RELAY_HELLO || inner[0] == RELAY_REGISTER {
+                    assert!(
+                        relay.precheck_datagram_reg(pkt),
+                        "precheck_datagram_reg must accept EXT_PAD-wrapped opcode 0x{:02X}",
+                        inner[0]
+                    );
+                }
+            }
+        }
+        for op in [
+            RELAY_HELLO,
+            RELAY_REGISTER,
+            RELAY_KEEPALIVE,
+            RELAY_DG_BIND,
+            RELAY_DEREGISTER,
+        ] {
+            assert!(
+                saw_c2s.contains(&op),
+                "expected EXT_PAD-wrapped client->server relay control opcode 0x{op:02X}, saw {saw_c2s:?}"
+            );
+        }
+
+        let mut saw_s2c = std::collections::BTreeSet::new();
+        for pkt in s2c_dg_pkts.lock().iter() {
+            assert!(pkt.len() <= 1400);
+            if pkt[0] == EXT_PAD_OPCODE {
+                let (inner, was_padded) = strip_ext_datagram_pad_slice(pkt, 2048).unwrap();
+                assert!(was_padded);
+                saw_s2c.insert(inner[0]);
+            }
+        }
+        for op in [RELAY_CHALLENGE, RELAY_REGISTER_OK] {
+            assert!(
+                saw_s2c.contains(&op),
+                "expected EXT_PAD-wrapped server->client relay control opcode 0x{op:02X}, saw {saw_s2c:?}"
+            );
+        }
+
+        // 3. Asymmetric backwards-compatibility (padded client <-> unpadded server) +
+        //    explicit `pad_policy()` forwarding checks on `PassiveStreamPool`,
+        //    `PassiveStreamTransit`, and `RelayMuxLink`!
+        let compat_hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
+        let compat_st_c = CapStreamCarrier {
+            hub: Arc::clone(&compat_hub),
+            c2s_chunks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            s2c_chunks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            client_pad: Some(Arc::clone(&base_st_c_pad)),
+            server_pad: Some(Arc::clone(&base_st_s_pad)),
+        };
+        let compat_st_l = CapStreamListener { hub: compat_hub };
+        let (compat_mem_dg_c, compat_mem_dg_l, _) = memory_datagram_channel(1400);
+        let compat_dg_c = CapDgCarrier {
+            inner: compat_mem_dg_c,
+            sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            pad: Some(Arc::clone(&base_dg_c_pad)),
+        };
+        let compat_dg_l = CapDgListener {
+            inner: compat_mem_dg_l,
+            sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            pad: Some(Arc::clone(&base_dg_s_pad)),
+        };
+        let unpadded_relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .build()
+            .unwrap();
+        let ur1 = Arc::clone(&unpadded_relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = ur1.serve_stream_listener(compat_st_l).await;
+        }));
+        let ur2 = Arc::clone(&unpadded_relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = ur2.serve_datagram_listener(compat_dg_l).await;
+        }));
+        let compat_kp = RelayKeypair::generate();
+        let compat_target = compat_kp.scope_kid().to_string();
+        let compat_client = tr
+            .spawner
+            .try_block_on(PassivePresenceClient::start(
+                Some(Arc::new(compat_st_c)),
+                Some(Arc::new(compat_dg_c)),
+                PassivePresenceConfig::new()
+                    .with_stream(
+                        PassiveStreamPoolConfig::new(
+                            b"r",
+                            unpadded_relay.public_key(),
+                            compat_kp.clone(),
+                            Arc::new(EmptyCredentials),
+                            tr.runtime.clone(),
+                        )
+                        .with_target_standby(1)
+                        .with_startup(RelayStartup::Strict),
+                    )
+                    .with_datagram(
+                        RelayClientDatagramConfig::new(
+                            b"r",
+                            unpadded_relay.public_key(),
+                            compat_kp,
+                            Arc::new(EmptyCredentials),
+                            tr.runtime.clone(),
+                        )
+                        .with_startup(RelayStartup::Strict),
+                    )
+                    .with_pad_policy(Some(client_ctrl_pad)),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(unpadded_relay.stats().active_stream_targets, 1);
+        assert_eq!(unpadded_relay.stats().active_datagram_targets, 1);
+
+        // Verify `PassiveStreamTransit` (server-side 33 B), `PassiveStreamPool` (client-side 31 B),
+        // and `PassiveDatagramTransit` / `RelayMuxLink` (server-side 39 B) preserve `pad_policy()`!
+        let st_transit = unpadded_relay.stream_transit_handler();
+        let client_acc = Arc::new(parking_lot::Mutex::new(None));
+        let client_acc_c = Arc::clone(&client_acc);
+        let compat_pool = compat_client.stream_listener().unwrap().clone();
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            *client_acc_c.lock() = Some(compat_pool.accept().await.unwrap());
+        }));
+        let srv_stream = tr
+            .spawner
+            .try_block_on(confluence_core::handler::StreamTransitHandler::open(
+                &st_transit,
+                &compat_target,
+                SessionAuth::new(
+                    ScopeKeypair::generate().public_key(),
+                    confluence_core::auth::AuthExtensions::default(),
+                ),
+            ))
+            .unwrap()
+            .unwrap();
+        tr.drive_until_idle();
+        let cli_stream = client_acc.lock().take().unwrap();
+        assert_eq!(
+            srv_stream
+                .pad_policy()
+                .expect("PassiveStreamTransit must forward inner stream pad_policy")
+                .pad_len(PadFrameKind::Setup, 0, 100),
+            33
+        );
+        assert_eq!(
+            cli_stream
+                .pad_policy()
+                .expect("PassiveStreamPool must forward inner stream pad_policy")
+                .pad_len(PadFrameKind::Setup, 0, 100),
+            31
+        );
+
+        let dg_transit = unpadded_relay.datagram_transit_handler();
+        let srv_dg_link = tr
+            .spawner
+            .try_block_on(confluence_core::handler::DatagramTransitHandler::open(
+                &dg_transit,
+                &compat_target,
+                SessionAuth::new(
+                    ScopeKeypair::generate().public_key(),
+                    confluence_core::auth::AuthExtensions::default(),
+                ),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            srv_dg_link
+                .pad_policy()
+                .expect("RelayMuxLink must forward inner datagram link pad_policy")
+                .pad_len(PadFrameKind::Setup, 0, 100),
+            39
+        );
+
+        tr.spawner
+            .try_block_on(compat_client.deregister())
+            .unwrap()
+            .unwrap();
+        unpadded_relay.shutdown();
+        relay.shutdown();
+    }
+
+    #[test]
+    fn ext_pad_dos_rejection_stream_and_datagram() {
+        use core::pin::Pin;
+        use confluence_core::channel::StreamWrite;
+        use confluence_std_relay::{
+            RELAY_DG_FORWARD, RELAY_HELLO, RELAY_REGISTER_OK, RELAY_STREAM_CLAIM,
+        };
+        use confluence_std_util::opcodes::{EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
+        use confluence_std_util::queue::{PipeRead, PipeWrite};
+
+        // Helper stream wrapper that appends a malicious byte suffix immediately after the first
+        // write matching a target leading opcode!
+        struct InjectAfterOpcodeWrite {
+            inner: PipeWrite,
+            trigger_opcode: u8,
+            suffix: Option<Vec<u8>>,
+        }
+        impl StreamWrite for InjectAfterOpcodeWrite {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, CoreError>> {
+                if buf.first() == Some(&self.trigger_opcode) {
+                    if let Some(suffix) = self.suffix.take() {
+                        let mut combined = Vec::with_capacity(buf.len() + suffix.len());
+                        combined.extend_from_slice(buf);
+                        combined.extend_from_slice(&suffix);
+                        let _ = Pin::new(&mut self.inner).poll_write(cx, &combined);
+                        return Poll::Ready(Ok(buf.len()));
+                    }
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), CoreError>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), CoreError>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+        struct InjectStream {
+            read: PipeRead,
+            write: InjectAfterOpcodeWrite,
+        }
+        impl IntoStreamHalves for InjectStream {
+            type Read = PipeRead;
+            type Write = InjectAfterOpcodeWrite;
+            fn caps(&self) -> ChannelCaps {
+                ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+            }
+            fn source_tag(&self) -> [u8; 16] {
+                [0xCC; 16]
+            }
+            fn into_halves(self) -> (Self::Read, Self::Write) {
+                (self.read, self.write)
+            }
+        }
+
+        let consecutive_ext_pad = vec![
+            EXT_PAD_OPCODE,
+            0x00,
+            0x04,
+            0,
+            0,
+            0,
+            0,
+            EXT_PAD_OPCODE,
+            0x00,
+            0x04,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let too_big = (MAX_EXT_PAD_LEN + 1) as u16;
+        let mut oversized_ext_pad = vec![EXT_PAD_OPCODE];
+        oversized_ext_pad.extend_from_slice(&too_big.to_be_bytes());
+
+        // ---------------------------------------------------------------------
+        // 1. Stream Server DoS: valid `RELAY_STREAM_CLAIM` + 2x `0xFE` OR
+        //    oversized `0xFE(len=2049)` -> standby watcher immediately evicts!
+        // ---------------------------------------------------------------------
+        for bad_suffix in [consecutive_ext_pad.clone(), oversized_ext_pad.clone()] {
+            let tr = TestRuntime::new();
+            let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
+            #[derive(Clone)]
+            struct BadClientCarrier {
+                hub: Arc<
+                    confluence_std_relay_test_helpers::AsyncQueue<
+                        confluence_std_util::queue::PipeStream,
+                    >,
+                >,
+                suffix: Vec<u8>,
+            }
+            impl StreamCarrier for BadClientCarrier {
+                type Stream = InjectStream;
+                fn caps(&self) -> ChannelCaps {
+                    ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+                }
+                async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+                    let (a, b) = ByteRingPipe::pair(64 * 1024);
+                    self.hub.push(b)?;
+                    let (ar, aw) = a.into_halves();
+                    Ok(InjectStream {
+                        read: ar,
+                        write: InjectAfterOpcodeWrite {
+                            inner: aw,
+                            trigger_opcode: RELAY_STREAM_CLAIM,
+                            suffix: Some(self.suffix.clone()),
+                        },
+                    })
+                }
+            }
+            struct RawListener(
+                Arc<
+                    confluence_std_relay_test_helpers::AsyncQueue<
+                        confluence_std_util::queue::PipeStream,
+                    >,
+                >,
+            );
+            impl StreamListener for RawListener {
+                type Stream = confluence_std_util::queue::PipeStream;
+                async fn accept(&self) -> Result<Self::Stream, CoreError> {
+                    self.0.pop().await
+                }
+            }
+
+            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+                .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+                .build()
+                .unwrap();
+            let r_task = Arc::clone(&relay);
+            let hub_l = Arc::clone(&hub);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                let _ = r_task.serve_stream_listener(RawListener(hub_l)).await;
+            }));
+
+            let pool = tr
+                .spawner
+                .try_block_on(PassiveStreamPool::start(
+                    Arc::new(BadClientCarrier {
+                        hub: Arc::clone(&hub),
+                        suffix: bad_suffix,
+                    }),
+                    PassiveStreamPoolConfig::new(
+                        b"r",
+                        relay.public_key(),
+                        RelayKeypair::generate(),
+                        Arc::new(EmptyCredentials),
+                        tr.runtime.clone(),
+                    )
+                    .with_target_standby(1)
+                    .with_startup(RelayStartup::Degraded),
+                ))
+                .unwrap()
+                .unwrap();
+            tr.drive_until_idle();
+            assert_eq!(
+                relay.stats().active_standby_streams,
+                0,
+                "server standby watcher MUST evict stream sending abusive EXT_PAD"
+            );
+            pool.shutdown();
+            relay.shutdown();
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. Stream Client DoS:
+        //    (a) `RELAY_REGISTER_OK` followed by 2x `0xFE` -> client drops standby slot.
+        //    (b) `RELAY_STREAM_ACTIVATE` followed by 2x `0xFE` or `pad_len=2049`
+        //        -> `OneShotExtPadStripRead` fails with `CoreError::Malformed`!
+        // ---------------------------------------------------------------------
+        #[derive(Clone)]
+        struct BadServerListener {
+            hub: Arc<confluence_std_relay_test_helpers::AsyncQueue<InjectStream>>,
+        }
+        impl StreamListener for BadServerListener {
+            type Stream = InjectStream;
+            async fn accept(&self) -> Result<Self::Stream, CoreError> {
+                self.hub.pop().await
+            }
+        }
+        #[derive(Clone)]
+        struct BadServerClientCarrier {
+            hub: Arc<confluence_std_relay_test_helpers::AsyncQueue<InjectStream>>,
+            trigger_opcode: u8,
+            suffix: Vec<u8>,
+        }
+        impl StreamCarrier for BadServerClientCarrier {
+            type Stream = confluence_std_util::queue::PipeStream;
+            fn caps(&self) -> ChannelCaps {
+                ChannelCaps::fixed(STREAM_CHUNK as u16, true)
+            }
+            async fn dial_stream(&self, _locator: &[u8]) -> Result<Self::Stream, CoreError> {
+                let (a, b) = ByteRingPipe::pair(64 * 1024);
+                let (br, bw) = b.into_halves();
+                self.hub.push(InjectStream {
+                    read: br,
+                    write: InjectAfterOpcodeWrite {
+                        inner: bw,
+                        trigger_opcode: self.trigger_opcode,
+                        suffix: Some(self.suffix.clone()),
+                    },
+                })?;
+                Ok(a)
+            }
+        }
+
+        // (a) Duplicate `0xFE` after `RELAY_REGISTER_OK` -> standby stream immediately dropped!
+        {
+            let tr = TestRuntime::new();
+            let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
+            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+                .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+                .build()
+                .unwrap();
+            let r_task = Arc::clone(&relay);
+            let hub_l = Arc::clone(&hub);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                let _ = r_task
+                    .serve_stream_listener(BadServerListener { hub: hub_l })
+                    .await;
+            }));
+            let pool = tr
+                .spawner
+                .try_block_on(PassiveStreamPool::start(
+                    Arc::new(BadServerClientCarrier {
+                        hub,
+                        trigger_opcode: RELAY_REGISTER_OK,
+                        suffix: consecutive_ext_pad.clone(),
+                    }),
+                    PassiveStreamPoolConfig::new(
+                        b"r",
+                        relay.public_key(),
+                        RelayKeypair::generate(),
+                        Arc::new(EmptyCredentials),
+                        tr.runtime.clone(),
+                    )
+                    .with_target_standby(1)
+                    .with_startup(RelayStartup::Degraded),
+                ))
+                .unwrap()
+                .unwrap();
+            tr.drive_until_idle();
+            assert_eq!(
+                pool.stats().active_standby_streams,
+                0,
+                "client MUST drop standby stream after duplicate EXT_PAD following RELAY_REGISTER_OK"
+            );
+            pool.shutdown();
+            relay.shutdown();
+        }
+
+        // (b) Duplicate `0xFE` or oversized `0xFE` after `RELAY_STREAM_ACTIVATE` -> `Malformed`!
+        for bad_suffix in [consecutive_ext_pad, oversized_ext_pad.clone()] {
+            let tr = TestRuntime::new();
+            let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
+            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+                .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+                .build()
+                .unwrap();
+            let r_task = Arc::clone(&relay);
+            let hub_l = Arc::clone(&hub);
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                let _ = r_task
+                    .serve_stream_listener(BadServerListener { hub: hub_l })
+                    .await;
+            }));
+
+            let client_kp = RelayKeypair::generate();
+            let target = client_kp.scope_kid().to_string();
+            let pool = tr
+                .spawner
+                .try_block_on(PassiveStreamPool::start(
+                    Arc::new(BadServerClientCarrier {
+                        hub,
+                        trigger_opcode: RELAY_STREAM_ACTIVATE,
+                        suffix: bad_suffix,
+                    }),
+                    PassiveStreamPoolConfig::new(
+                        b"r",
+                        relay.public_key(),
+                        client_kp,
+                        Arc::new(EmptyCredentials),
+                        tr.runtime.clone(),
+                    )
+                    .with_target_standby(1)
+                    .with_startup(RelayStartup::Strict),
+                ))
+                .unwrap()
+                .unwrap();
+
+            // Activate the standby stream via `PassiveStreamTransit::open`!
+            let transit = relay.stream_transit_handler();
+            let accepted = Arc::new(parking_lot::Mutex::new(None));
+            let acc_c = Arc::clone(&accepted);
+            let pool_c = pool.clone();
+            tr.runtime.spawner.spawn(Box::pin(async move {
+                *acc_c.lock() = Some(pool_c.accept().await.unwrap());
+            }));
+            let open_res = tr
+                .spawner
+                .try_block_on(confluence_core::handler::StreamTransitHandler::open(
+                    &transit,
+                    &target,
+                    SessionAuth::new(
+                        ScopeKeypair::generate().public_key(),
+                        confluence_core::auth::AuthExtensions::default(),
+                    ),
+                ))
+                .unwrap();
+            assert!(open_res.is_ok());
+            tr.drive_until_idle();
+
+            let activated = accepted.lock().take().expect("pool must yield activated stream");
+            let (mut rd, _wr) = activated.into_halves();
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                tr.spawner.try_block_on(rd.read(&mut buf)).unwrap(),
+                Err(CoreError::Malformed),
+                "OneShotExtPadStripRead MUST reject abusive EXT_PAD after RELAY_STREAM_ACTIVATE"
+            );
+            pool.shutdown();
+            relay.shutdown();
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. Datagram DoS on Server & `precheck_datagram_reg`:
+        //    - Nested `0xFE(0xFE(RELAY_HELLO))`
+        //    - Oversized `0xFE(len=2049)`
+        //    - `0xFE`-wrapped `RELAY_DG_FORWARD` (data plane must never be wrapped)
+        // ---------------------------------------------------------------------
+        let tr = TestRuntime::new();
+        let (dg_c, dg_l, _) = memory_datagram_channel(1400);
+        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
+            .build()
+            .unwrap();
+        let r_dg = Arc::clone(&relay);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = r_dg.serve_datagram_listener(dg_l).await;
+        }));
+
+        let link = tr
+            .spawner
+            .try_block_on(dg_c.open_link(b"dos-dg"))
+            .unwrap()
+            .unwrap();
+
+        let nested_hello = vec![
+            EXT_PAD_OPCODE,
+            0x00,
+            0x02,
+            EXT_PAD_OPCODE,
+            0x00,
+            0x02,
+            RELAY_HELLO,
+            0x01,
+            0x02,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut oversized_hello = vec![EXT_PAD_OPCODE];
+        oversized_hello.extend_from_slice(&too_big.to_be_bytes());
+        oversized_hello.extend_from_slice(&[RELAY_HELLO; 32]);
+        let padded_forward = vec![
+            EXT_PAD_OPCODE,
+            0x00,
+            0x04,
+            RELAY_DG_FORWARD,
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+            0xAA,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        assert!(!relay.precheck_datagram_reg(&nested_hello));
+        assert!(!relay.precheck_datagram_reg(&oversized_hello));
+        assert!(!relay.precheck_datagram_reg(&padded_forward));
+
+        for pkt in [nested_hello, oversized_hello, padded_forward] {
+            link.try_send(PacketBuf::from_payload(&pkt)).unwrap();
+        }
+        tr.drive_until_idle();
+        assert_eq!(relay.stats().active_datagram_targets, 0);
+        assert!(
+            relay.stats().non_core_drops_total >= 3,
+            "all 3 abusive datagram packets must increment non_core_drops_total (got {})",
+            relay.stats().non_core_drops_total
+        );
+        relay.shutdown();
+    }
 }
 
 #[cfg(all(feature = "net", feature = "stream", feature = "datagram"))]
@@ -1678,5 +2750,96 @@ mod net_loopback_tests {
         b_udp1.shutdown();
         b_udp2.shutdown();
         a_udp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn net_attach_udp_mux_max_ext_pad_respects_extension_prefix_overhead() {
+        use confluence_core::auth::AuthExtensions;
+        use confluence_core::channel::PadPolicy;
+        use confluence_core::constants::DATAGRAM_MTU;
+        use confluence_core::handler::DatagramTransitHandler;
+        use confluence_std_relay::{RELAY_DG_FORWARD_HEADER_LEN, RelayClientDatagramLink};
+        use confluence_std_util::opcodes::EXTENSION_HEADER_LEN;
+        use confluence_std_util::pad::FixedPadPolicy;
+
+        let rt = tokio_runtime(tokio::runtime::Handle::current());
+        let udp_cfg = UdpConfig::default().with_base_mtu(DATAGRAM_MTU);
+
+        let srv_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr: SocketAddr = srv_sock.local_addr().unwrap();
+        let srv_mux = UdpSocketMux::from_socket(srv_sock, udp_cfg, rt.clone()).unwrap();
+
+        let max_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(2048));
+        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer))
+            .with_pad_policy(Some(Arc::clone(&max_pad)))
+            .build()
+            .unwrap();
+        // Force 2-RTT `RELAY_CHALLENGE` + `RELAY_REGISTER_OK` under maximum requested padding!
+        relay.set_under_load(Some(true));
+        relay.attach_udp_mux(&srv_mux).unwrap();
+
+        let cli_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_mux = UdpSocketMux::from_socket(cli_sock, udp_cfg, rt.clone()).unwrap();
+        let cli_sub = Arc::new(client_udp_sub_mux(&cli_mux).unwrap());
+
+        let cli_kp = RelayKeypair::generate();
+        let cli_target = cli_kp.scope_kid().to_string();
+        let udp_loc = format_socket_addr_locator(srv_addr);
+
+        let dg_link = RelayClientDatagramLink::start(
+            cli_sub,
+            RelayClientDatagramConfig::new(
+                udp_loc,
+                relay.public_key(),
+                cli_kp,
+                Arc::new(EmptyCredentials),
+                rt.clone(),
+            )
+            .with_pad_policy(Some(max_pad))
+            .with_keepalive_interval(Duration::from_millis(120))
+            .with_startup(RelayStartup::Strict),
+        )
+        .await
+        .expect("max-padded registration over attach_udp_mux must never exceed DATAGRAM_MTU");
+
+        // Wait for at least one padded keepalive + server keepalive ACK round-trip!
+        tokio::time::sleep(Duration::from_millis(280)).await;
+
+        assert_eq!(relay.stats().active_datagram_targets, 1);
+        assert!(
+            relay.stats().cookie_challenges_total >= 1,
+            "under-load RELAY_CHALLENGE must have been issued and received"
+        );
+        assert_eq!(
+            cli_mux.stats().oversized_drops_total,
+            0,
+            "client UdpSocketMux (base_mtu=DATAGRAM_MTU) must drop ZERO server replies"
+        );
+        assert_eq!(
+            srv_mux.stats().oversized_drops_total,
+            0,
+            "server UdpSocketMux (base_mtu=DATAGRAM_MTU) must drop ZERO client control packets"
+        );
+
+        // Verify `RelayMuxLink::caps().mtu()` accounts for BOTH the 9 B extension prefix
+        // (`EXTENSION_HEADER_LEN`) AND the 5 B `RELAY_DG_FORWARD_HEADER_LEN`!
+        let dg_transit = relay.datagram_transit_handler();
+        let mux_link = DatagramTransitHandler::open(
+            &dg_transit,
+            &cli_target,
+            SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mux_link.caps().mtu(),
+            DATAGRAM_MTU - EXTENSION_HEADER_LEN as u16 - RELAY_DG_FORWARD_HEADER_LEN as u16
+        );
+
+        dg_link.deregister().await.unwrap();
+        relay.shutdown();
+        srv_mux.shutdown();
+        cli_mux.shutdown();
     }
 }

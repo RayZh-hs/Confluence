@@ -32,18 +32,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, Weak};
 
 use confluence_core::channel::{
-    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, StreamCarrier,
-    StreamListener, StreamRead, StreamWrite, StreamWriteExt, TrySendError,
+    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, PadFrameKind,
+    PadPolicy, StreamCarrier, StreamListener, StreamRead, StreamWrite, StreamWriteExt,
+    TrySendError,
 };
 use confluence_core::constants::DATAGRAM_MIN_MTU;
 use confluence_core::runtime::{Clock, MonotonicTime, Runtime};
 use confluence_core::{CoreError, LinkId, PacketBuf};
+use confluence_std_util::opcodes::{EXT_PAD_HEADER_LEN, EXT_PAD_OPCODE, MAX_EXT_PAD_LEN};
+use confluence_std_util::pad::{ExtPadPolicy, ExtPadRxGuard, append_ext_pad_frame};
 use confluence_std_util::queue::BoundedPacketQueue;
 use confluence_std_util::time::with_clock_timeout;
 use rand_core::{OsRng, RngCore};
 
 use crate::sync::{
-    BoundedQueue, NotifyFlag, QueuePushError, WakeSignal, lock_unpoisoned, sleep_or_shutdown,
+    BoundedQueue, NotifyFlag, QueuePushError, SharedPadPolicyOverride, WakeSignal, lock_unpoisoned,
+    sleep_or_shutdown,
 };
 
 /// Extension name used when multiplexing `DgramOverStream` over a `0xFF` extension demuxer.
@@ -56,6 +60,12 @@ pub const STRIPE_BIND: u8 = 0x02;
 pub const DG_OVER_ST_PING_PONG: u8 = 0x03;
 /// Alias for [`DG_OVER_ST_PING_PONG`].
 pub const STRIPE_PING_PONG: u8 = DG_OVER_ST_PING_PONG;
+
+const _: () = {
+    assert!(DG_OVER_ST_FRAME != EXT_PAD_OPCODE);
+    assert!(STRIPE_BIND != EXT_PAD_OPCODE);
+    assert!(DG_OVER_ST_PING_PONG != EXT_PAD_OPCODE);
+};
 
 const SINGLE_HEADER_LEN: usize = 3; // [0x01 | len:2B]
 const STRIPE_BIND_LEN: usize = 22; // [0x02 | pool_id:16B | lane_id:1B | generation:4B]
@@ -163,6 +173,21 @@ async fn read_exact_cancellable<R: StreamRead>(
     Ok(true)
 }
 
+async fn drain_ext_pad_cancellable<R: StreamRead>(
+    r: &mut R,
+    pad_len: usize,
+    cancel: &NotifyFlag,
+) -> Result<(), CoreError> {
+    let mut scratch = [0u8; 256];
+    let mut rem = pad_len;
+    while rem > 0 {
+        let take = rem.min(scratch.len());
+        read_exact_cancellable(r, &mut scratch[..take], cancel, false).await?;
+        rem -= take;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Single-Flight Outbound Link Cache Helpers
 // ---------------------------------------------------------------------------
@@ -258,6 +283,8 @@ struct DosLinkInner {
     link_id: LinkId,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
+    ext_pad: Option<ExtPadPolicy>,
     max_dgram: u16,
     max_queue_ttl: Option<Duration>,
     clock: Arc<dyn Clock>,
@@ -291,22 +318,31 @@ impl Drop for DosLinkHandle {
 #[derive(Clone)]
 pub struct DgramOverStreamLink {
     handle: Arc<DosLinkHandle>,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
 }
 
 impl DgramOverStreamLink {
     fn spawn<S: IntoStreamHalves>(
         stream: S,
         config: DgramOverStreamConfig,
+        pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
+        ext_pad: Option<ExtPadPolicy>,
         runtime: &Runtime,
     ) -> Self {
         let caps = config.caps();
         let source_tag = stream.source_tag();
+        let pad_policy = match &pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => stream.pad_policy(),
+        };
         let (rd, wr) = stream.into_halves();
 
         let inner = Arc::new(DosLinkInner {
             link_id: LinkId::allocate(),
             caps,
             source_tag,
+            pad_policy,
+            ext_pad,
             max_dgram: config.max_datagram_mtu,
             max_queue_ttl: config.max_queue_ttl,
             clock: Arc::clone(&runtime.clock),
@@ -327,7 +363,15 @@ impl DgramOverStreamLink {
 
         Self {
             handle: Arc::new(DosLinkHandle { inner }),
+            pad_policy_override,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`DatagramLink::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Explicitly closes this link and cancels background reader/writer tasks.
@@ -338,6 +382,7 @@ impl DgramOverStreamLink {
 
 async fn run_dos_writer<W: StreamWrite>(inner: Arc<DosLinkInner>, mut writer: W) {
     let mut header = [0u8; SINGLE_HEADER_LEN];
+    let mut coalesced: Vec<u8> = Vec::new();
     let mut frames_since_flush = 0usize;
 
     while let Ok(item) = inner.send_queue.pop().await {
@@ -356,15 +401,34 @@ async fn run_dos_writer<W: StreamWrite>(inner: Arc<DosLinkInner>, mut writer: W)
         };
         header[0] = DG_OVER_ST_FRAME;
         header[1..3].copy_from_slice(&len.to_be_bytes());
-        if let Err(err) = write_all_cancellable(&mut writer, &header, &inner.cancel).await {
-            inner.close_with(err);
-            return;
-        }
-        if let Err(err) =
-            write_all_cancellable(&mut writer, item.pkt.payload(), &inner.cancel).await
-        {
-            inner.close_with(err);
-            return;
+        let pad_len = inner.ext_pad.as_ref().and_then(|ext| {
+            ext.next_stream_pad_len(PadFrameKind::Data, SINGLE_HEADER_LEN + item.pkt.len())
+        });
+
+        if let Some(pad_len) = pad_len {
+            coalesced.clear();
+            coalesced.reserve(SINGLE_HEADER_LEN + item.pkt.len() + EXT_PAD_HEADER_LEN + pad_len);
+            coalesced.extend_from_slice(&header);
+            coalesced.extend_from_slice(item.pkt.payload());
+            if append_ext_pad_frame(&mut coalesced, pad_len).is_err() {
+                inner.close_with(CoreError::InvalidParameter);
+                return;
+            }
+            if let Err(err) = write_all_cancellable(&mut writer, &coalesced, &inner.cancel).await {
+                inner.close_with(err);
+                return;
+            }
+        } else {
+            if let Err(err) = write_all_cancellable(&mut writer, &header, &inner.cancel).await {
+                inner.close_with(err);
+                return;
+            }
+            if let Err(err) =
+                write_all_cancellable(&mut writer, item.pkt.payload(), &inner.cancel).await
+            {
+                inner.close_with(err);
+                return;
+            }
         }
         frames_since_flush += 1;
         if inner.send_queue.is_empty() || frames_since_flush >= DOS_FLUSH_BATCH {
@@ -380,6 +444,7 @@ async fn run_dos_writer<W: StreamWrite>(inner: Arc<DosLinkInner>, mut writer: W)
 
 async fn run_dos_reader<R: StreamRead>(inner: Arc<DosLinkInner>, mut reader: R) {
     let mut header = [0u8; SINGLE_HEADER_LEN];
+    let mut pad_guard = ExtPadRxGuard::new(MAX_EXT_PAD_LEN);
     loop {
         match read_exact_cancellable(&mut reader, &mut header, &inner.cancel, true).await {
             Ok(false) => {
@@ -393,10 +458,30 @@ async fn run_dos_reader<R: StreamRead>(inner: Arc<DosLinkInner>, mut reader: R) 
             }
         }
 
-        if header[0] != DG_OVER_ST_FRAME {
-            inner.close_with(CoreError::Malformed);
-            return;
+        match header[0] {
+            EXT_PAD_OPCODE => {
+                let pad_len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+                if let Err(err) = pad_guard.on_ext_pad(pad_len) {
+                    inner.close_with(err);
+                    return;
+                }
+                if let Err(err) =
+                    drain_ext_pad_cancellable(&mut reader, pad_len, &inner.cancel).await
+                {
+                    inner.close_with(err);
+                    return;
+                }
+                continue;
+            }
+            DG_OVER_ST_FRAME => {
+                pad_guard.on_real_frame();
+            }
+            _ => {
+                inner.close_with(CoreError::Malformed);
+                return;
+            }
         }
+
         let len = u16::from_be_bytes([header[1], header[2]]);
         if len > inner.max_dgram {
             inner.close_with(CoreError::Malformed);
@@ -466,6 +551,13 @@ impl DatagramLink for DgramOverStreamLink {
     fn link_id(&self) -> LinkId {
         self.handle.inner.link_id
     }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => self.handle.inner.pad_policy.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for DgramOverStreamLink {
@@ -483,6 +575,8 @@ pub struct DgramOverStreamCarrier<C: StreamCarrier> {
     inner: C,
     config: DgramOverStreamConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
+    ext_pad: Option<ExtPadPolicy>,
     cache: Arc<Mutex<HashMap<Vec<u8>, OutboundSlot<DosLinkHandle>>>>,
 }
 
@@ -492,6 +586,8 @@ impl<C: StreamCarrier + Clone> Clone for DgramOverStreamCarrier<C> {
             inner: self.inner.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
+            ext_pad: self.ext_pad.clone(),
             cache: Arc::clone(&self.cache),
         }
     }
@@ -505,8 +601,26 @@ impl<C: StreamCarrier> DgramOverStreamCarrier<C> {
             inner,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
+            ext_pad: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by opened [`DgramOverStreamLink`]s instead of
+    /// forwarding the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `DG_OVER_ST_FRAME`
+    /// (`0x01`) frames driven by `policy`.
+    #[must_use]
+    pub fn with_ext_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.ext_pad = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Borrows the underlying [`StreamCarrier`].
@@ -539,7 +653,10 @@ impl<C: StreamCarrier> DatagramCarrier for DgramOverStreamCarrier<C> {
                         OutboundSlot::Established(weak) => {
                             if let Some(handle) = weak.upgrade() {
                                 if !handle.inner.closed.load(Ordering::Acquire) {
-                                    return Ok(DgramOverStreamLink { handle });
+                                    return Ok(DgramOverStreamLink {
+                                        handle,
+                                        pad_policy_override: self.pad_policy_override.clone(),
+                                    });
                                 }
                             }
                             cache.remove(&key);
@@ -583,7 +700,13 @@ impl<C: StreamCarrier> DatagramCarrier for DgramOverStreamCarrier<C> {
             };
 
             let stream = self.inner.dial_stream(locator).await?;
-            let link = DgramOverStreamLink::spawn(stream, self.config, &self.runtime);
+            let link = DgramOverStreamLink::spawn(
+                stream,
+                self.config,
+                self.pad_policy_override.clone(),
+                self.ext_pad.clone(),
+                &self.runtime,
+            );
 
             {
                 let mut cache = lock_unpoisoned(&self.cache);
@@ -608,6 +731,8 @@ struct DosListenerShared<L: StreamListener> {
     inner: Arc<L>,
     config: DgramOverStreamConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
+    ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<DgramOverStreamLink>>,
     shutdown: Arc<NotifyFlag>,
     started: AtomicBool,
@@ -643,11 +768,29 @@ impl<L: StreamListener> DgramOverStreamListener<L> {
                 inner: Arc::new(inner),
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
+                ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`DgramOverStreamLink`]s instead of
+    /// forwarding the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `DG_OVER_ST_FRAME`
+    /// (`0x01`) frames driven by `policy`.
+    #[must_use]
+    pub fn with_ext_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.ext_pad) = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Closes this listener and its ready queue.
@@ -663,6 +806,8 @@ impl<L: StreamListener> DgramOverStreamListener<L> {
         let inner = Arc::clone(&self.shared.inner);
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
+        let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let shutdown = Arc::clone(&self.shared.shutdown);
 
@@ -709,7 +854,13 @@ impl<L: StreamListener> DgramOverStreamListener<L> {
                     }
                 };
 
-                let link = DgramOverStreamLink::spawn(stream, config, &runtime);
+                let link = DgramOverStreamLink::spawn(
+                    stream,
+                    config,
+                    lock_unpoisoned(&pad_policy_override).clone(),
+                    lock_unpoisoned(&ext_pad).clone(),
+                    &runtime,
+                );
                 if let Err(QueuePushError::Full(_) | QueuePushError::Closed(_)) =
                     ready.try_push(link)
                 {
@@ -992,6 +1143,8 @@ struct StripedPoolInner {
     link_id: LinkId,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
+    ext_pad: Option<ExtPadPolicy>,
     config: StripedConfig,
     runtime: Runtime,
     send_queue: BoundedQueue<QueuedPacket>,
@@ -1011,6 +1164,8 @@ impl StripedPoolInner {
     fn new(
         pool_id: [u8; 16],
         source_tag: [u8; 16],
+        pad_policy: Option<Arc<dyn PadPolicy>>,
+        ext_pad: Option<ExtPadPolicy>,
         config: StripedConfig,
         runtime: Runtime,
     ) -> Arc<Self> {
@@ -1020,6 +1175,8 @@ impl StripedPoolInner {
             link_id: LinkId::allocate(),
             caps: config.caps(),
             source_tag,
+            pad_policy,
+            ext_pad,
             config,
             runtime,
             send_queue: BoundedQueue::new(config.queue_cap),
@@ -1067,6 +1224,7 @@ impl StripedPoolInner {
         rd: R,
         wr: W,
         require_newer_gen: bool,
+        initial_seen_real_frame: bool,
     ) -> bool {
         let idx = usize::from(lane_id);
         if idx >= self.config.lanes || self.closed.load(Ordering::Acquire) {
@@ -1107,7 +1265,7 @@ impl StripedPoolInner {
         let pool_r = Arc::clone(self);
         let lane_r = Arc::clone(&new_lane);
         self.runtime.spawner.spawn(Box::pin(async move {
-            run_striped_lane_reader(pool_r, lane_r, rd).await;
+            run_striped_lane_reader(pool_r, lane_r, rd, initial_seen_real_frame).await;
         }));
 
         self.dispatch_wake.notify();
@@ -1252,6 +1410,7 @@ async fn run_striped_lane_writer<W: StreamWrite>(
 ) {
     let mut hdr = [0u8; STRIPE_DATA_HEADER_LEN];
     let mut ctrl = [0u8; STRIPE_PING_PONG_LEN];
+    let mut coalesced: Vec<u8> = Vec::new();
 
     loop {
         let cmd = poll_fn(|cx| {
@@ -1291,11 +1450,31 @@ async fn run_striped_lane_writer<W: StreamWrite>(
                     hdr[0] = DG_OVER_ST_FRAME;
                     hdr[1..3].copy_from_slice(&len.to_be_bytes());
                     hdr[3..5].copy_from_slice(&tx_ts.to_be_bytes());
+                    let pad_len = pool.ext_pad.as_ref().and_then(|ext| {
+                        ext.next_stream_pad_len(
+                            PadFrameKind::Data,
+                            STRIPE_DATA_HEADER_LEN + item.pkt.len(),
+                        )
+                    });
 
                     let res = async {
-                        write_all_cancellable(&mut writer, &hdr, &lane.cancel).await?;
-                        write_all_cancellable(&mut writer, item.pkt.payload(), &lane.cancel)
-                            .await?;
+                        if let Some(pad_len) = pad_len {
+                            coalesced.clear();
+                            coalesced.reserve(
+                                STRIPE_DATA_HEADER_LEN
+                                    + item.pkt.len()
+                                    + EXT_PAD_HEADER_LEN
+                                    + pad_len,
+                            );
+                            coalesced.extend_from_slice(&hdr);
+                            coalesced.extend_from_slice(item.pkt.payload());
+                            append_ext_pad_frame(&mut coalesced, pad_len)?;
+                            write_all_cancellable(&mut writer, &coalesced, &lane.cancel).await?;
+                        } else {
+                            write_all_cancellable(&mut writer, &hdr, &lane.cancel).await?;
+                            write_all_cancellable(&mut writer, item.pkt.payload(), &lane.cancel)
+                                .await?;
+                        }
                         flush_cancellable(&mut writer, &lane.cancel).await
                     }
                     .await;
@@ -1312,8 +1491,19 @@ async fn run_striped_lane_writer<W: StreamWrite>(
                 ctrl[0] = DG_OVER_ST_PING_PONG;
                 ctrl[1] = 0;
                 ctrl[2..10].copy_from_slice(&nonce.to_be_bytes());
+                let pad_len = pool.ext_pad.as_ref().and_then(|ext| {
+                    ext.next_stream_pad_len(PadFrameKind::HopControl, STRIPE_PING_PONG_LEN)
+                });
                 async {
-                    write_all_cancellable(&mut writer, &ctrl, &lane.cancel).await?;
+                    if let Some(pad_len) = pad_len {
+                        coalesced.clear();
+                        coalesced.reserve(STRIPE_PING_PONG_LEN + EXT_PAD_HEADER_LEN + pad_len);
+                        coalesced.extend_from_slice(&ctrl);
+                        append_ext_pad_frame(&mut coalesced, pad_len)?;
+                        write_all_cancellable(&mut writer, &coalesced, &lane.cancel).await?;
+                    } else {
+                        write_all_cancellable(&mut writer, &ctrl, &lane.cancel).await?;
+                    }
                     flush_cancellable(&mut writer, &lane.cancel).await
                 }
                 .await
@@ -1322,8 +1512,19 @@ async fn run_striped_lane_writer<W: StreamWrite>(
                 ctrl[0] = DG_OVER_ST_PING_PONG;
                 ctrl[1] = 1;
                 ctrl[2..10].copy_from_slice(&nonce.to_be_bytes());
+                let pad_len = pool.ext_pad.as_ref().and_then(|ext| {
+                    ext.next_stream_pad_len(PadFrameKind::HopControl, STRIPE_PING_PONG_LEN)
+                });
                 async {
-                    write_all_cancellable(&mut writer, &ctrl, &lane.cancel).await?;
+                    if let Some(pad_len) = pad_len {
+                        coalesced.clear();
+                        coalesced.reserve(STRIPE_PING_PONG_LEN + EXT_PAD_HEADER_LEN + pad_len);
+                        coalesced.extend_from_slice(&ctrl);
+                        append_ext_pad_frame(&mut coalesced, pad_len)?;
+                        write_all_cancellable(&mut writer, &coalesced, &lane.cancel).await?;
+                    } else {
+                        write_all_cancellable(&mut writer, &ctrl, &lane.cancel).await?;
+                    }
                     flush_cancellable(&mut writer, &lane.cancel).await
                 }
                 .await
@@ -1347,8 +1548,14 @@ async fn run_striped_lane_reader<R: StreamRead>(
     pool: Arc<StripedPoolInner>,
     lane: Arc<LaneInstance>,
     mut reader: R,
+    initial_seen_real_frame: bool,
 ) {
     let mut op = [0u8; 1];
+    let mut pad_guard = if initial_seen_real_frame {
+        ExtPadRxGuard::after_real_frame(MAX_EXT_PAD_LEN)
+    } else {
+        ExtPadRxGuard::new(MAX_EXT_PAD_LEN)
+    };
     loop {
         match read_exact_cancellable(&mut reader, &mut op, &lane.cancel, true).await {
             Ok(true) => {}
@@ -1360,7 +1567,33 @@ async fn run_striped_lane_reader<R: StreamRead>(
         }
 
         match op[0] {
+            EXT_PAD_OPCODE => {
+                let mut len_bytes = [0u8; 2];
+                if read_exact_cancellable(&mut reader, &mut len_bytes, &lane.cancel, false)
+                    .await
+                    .is_err()
+                {
+                    lane.kill();
+                    pool.remove_lane_if_matches(&lane);
+                    return;
+                }
+                let pad_len = usize::from(u16::from_be_bytes(len_bytes));
+                if pad_guard.on_ext_pad(pad_len).is_err() {
+                    lane.kill();
+                    pool.remove_lane_if_matches(&lane);
+                    return;
+                }
+                if drain_ext_pad_cancellable(&mut reader, pad_len, &lane.cancel)
+                    .await
+                    .is_err()
+                {
+                    lane.kill();
+                    pool.remove_lane_if_matches(&lane);
+                    return;
+                }
+            }
             DG_OVER_ST_FRAME => {
+                pad_guard.on_real_frame();
                 let mut rest = [0u8; STRIPE_DATA_HEADER_LEN - 1];
                 if read_exact_cancellable(&mut reader, &mut rest, &lane.cancel, false)
                     .await
@@ -1414,6 +1647,7 @@ async fn run_striped_lane_reader<R: StreamRead>(
                 }
             }
             DG_OVER_ST_PING_PONG => {
+                pad_guard.on_real_frame();
                 let mut rest = [0u8; STRIPE_PING_PONG_LEN - 1];
                 if read_exact_cancellable(&mut reader, &mut rest, &lane.cancel, false)
                     .await
@@ -1471,9 +1705,17 @@ impl Drop for StripedLinkHandle {
 #[derive(Clone)]
 pub struct StripedDatagramLink {
     handle: Arc<StripedLinkHandle>,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
 }
 
 impl StripedDatagramLink {
+    /// Overrides the Core [`PadPolicy`] reported by [`DatagramLink::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
+    }
+
     /// Returns the 128-bit striped pool identifier.
     #[must_use]
     pub fn pool_id(&self) -> [u8; 16] {
@@ -1550,6 +1792,13 @@ impl DatagramLink for StripedDatagramLink {
     fn link_id(&self) -> LinkId {
         self.handle.inner.link_id
     }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => self.handle.inner.pad_policy.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for StripedDatagramLink {
@@ -1568,6 +1817,8 @@ pub struct StripedStreamDatagramCarrier<C: StreamCarrier> {
     inner: Arc<C>,
     config: StripedConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
+    ext_pad: Option<ExtPadPolicy>,
     cache: Arc<Mutex<HashMap<Vec<u8>, OutboundSlot<StripedLinkHandle>>>>,
 }
 
@@ -1577,6 +1828,8 @@ impl<C: StreamCarrier> Clone for StripedStreamDatagramCarrier<C> {
             inner: Arc::clone(&self.inner),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
+            ext_pad: self.ext_pad.clone(),
             cache: Arc::clone(&self.cache),
         }
     }
@@ -1590,8 +1843,26 @@ impl<C: StreamCarrier> StripedStreamDatagramCarrier<C> {
             inner: Arc::new(inner),
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
+            ext_pad: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by opened [`StripedDatagramLink`]s instead of
+    /// forwarding the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `STRIPE_BIND`
+    /// (`0x02`), `STRIPE_PING_PONG` (`0x03`), and `DG_OVER_ST_FRAME` (`0x01`) frames.
+    #[must_use]
+    pub fn with_ext_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.ext_pad = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Borrows the underlying [`StreamCarrier`].
@@ -1607,6 +1878,7 @@ impl<C: StreamCarrier> StripedStreamDatagramCarrier<C> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dial_and_bind_lane<C: StreamCarrier>(
     inner: &C,
     locator: &[u8],
@@ -1615,9 +1887,11 @@ async fn dial_and_bind_lane<C: StreamCarrier>(
     generation: u32,
     bind_timeout: Duration,
     clock: &dyn Clock,
+    ext_pad: Option<&ExtPadPolicy>,
 ) -> Result<
     (
         [u8; 16],
+        Option<Arc<dyn PadPolicy>>,
         <C::Stream as IntoStreamHalves>::Read,
         <C::Stream as IntoStreamHalves>::Write,
     ),
@@ -1625,15 +1899,24 @@ async fn dial_and_bind_lane<C: StreamCarrier>(
 > {
     let stream = inner.dial_stream(locator).await?;
     let source_tag = stream.source_tag();
+    let stream_pad_policy = stream.pad_policy();
     let (rd, mut wr) = stream.into_halves();
     let bind_frame = encode_stripe_bind(pool_id, lane_id, generation);
+    let pad_len = ext_pad.and_then(|ext| ext.next_stream_pad_len(PadFrameKind::Setup, STRIPE_BIND_LEN));
     with_clock_timeout(clock, bind_timeout, async {
-        wr.write_all(&bind_frame).await?;
+        if let Some(pad_len) = pad_len {
+            let mut buf = Vec::with_capacity(STRIPE_BIND_LEN + EXT_PAD_HEADER_LEN + pad_len);
+            buf.extend_from_slice(&bind_frame);
+            append_ext_pad_frame(&mut buf, pad_len)?;
+            wr.write_all(&buf).await?;
+        } else {
+            wr.write_all(&bind_frame).await?;
+        }
         wr.flush().await?;
         Ok::<(), CoreError>(())
     })
     .await??;
-    Ok((source_tag, rd, wr))
+    Ok((source_tag, stream_pad_policy, rd, wr))
 }
 
 fn spawn_client_lane_supervisor<C: StreamCarrier>(
@@ -1684,7 +1967,7 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                 let flag_d = Arc::clone(&dialing[lane_idx]);
                 pool.runtime.spawner.spawn(Box::pin(async move {
                     let _reset = DialingReset { flag: flag_d };
-                    if let Ok((_, rd, wr)) = dial_and_bind_lane(
+                    if let Ok((_, _, rd, wr)) = dial_and_bind_lane(
                         carrier_d.as_ref(),
                         &loc_d,
                         &pool_d.pool_id,
@@ -1692,10 +1975,11 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                         gen_num,
                         config.bind_timeout,
                         pool_d.runtime.clock.as_ref(),
+                        pool_d.ext_pad.as_ref(),
                     )
                     .await
                     {
-                        pool_d.install_lane(lane_idx as u8, gen_num, rd, wr, false);
+                        pool_d.install_lane(lane_idx as u8, gen_num, rd, wr, false, false);
                     }
                 }));
             }
@@ -1756,12 +2040,13 @@ fn spawn_client_lane_supervisor<C: StreamCarrier>(
                     gen_num,
                     config.bind_timeout,
                     pool.runtime.clock.as_ref(),
+                    pool.ext_pad.as_ref(),
                 )
                 .await
                 {
-                    Ok((_, rd, wr)) => {
+                    Ok((_, _, rd, wr)) => {
                         lane_backoff[idx] = REDIAL_BACKOFF_INITIAL;
-                        pool.install_lane(idx as u8, gen_num, rd, wr, false);
+                        pool.install_lane(idx as u8, gen_num, rd, wr, false, false);
                     }
                     Err(_) => {
                         let bo = lane_backoff[idx];
@@ -1806,7 +2091,10 @@ impl<C: StreamCarrier> DatagramCarrier for StripedStreamDatagramCarrier<C> {
                         OutboundSlot::Established(weak) => {
                             if let Some(handle) = weak.upgrade() {
                                 if !handle.inner.closed.load(Ordering::Acquire) {
-                                    return Ok(StripedDatagramLink { handle });
+                                    return Ok(StripedDatagramLink {
+                                        handle,
+                                        pad_policy_override: self.pad_policy_override.clone(),
+                                    });
                                 }
                             }
                             cache.remove(&key);
@@ -1852,7 +2140,7 @@ impl<C: StreamCarrier> DatagramCarrier for StripedStreamDatagramCarrier<C> {
             let mut pool_id = [0u8; 16];
             OsRng.fill_bytes(&mut pool_id);
 
-            let (source_tag, rd0, wr0) = dial_and_bind_lane(
+            let (source_tag, stream_pad_policy, rd0, wr0) = dial_and_bind_lane(
                 self.inner.as_ref(),
                 locator,
                 &pool_id,
@@ -1860,19 +2148,31 @@ impl<C: StreamCarrier> DatagramCarrier for StripedStreamDatagramCarrier<C> {
                 1,
                 self.config.bind_timeout,
                 self.runtime.clock.as_ref(),
+                self.ext_pad.as_ref(),
             )
             .await?;
 
-            let pool =
-                StripedPoolInner::new(pool_id, source_tag, self.config, self.runtime.clone());
+            let pad_policy = match &self.pad_policy_override {
+                Some(override_policy) => override_policy.clone(),
+                None => stream_pad_policy,
+            };
+            let pool = StripedPoolInner::new(
+                pool_id,
+                source_tag,
+                pad_policy,
+                self.ext_pad.clone(),
+                self.config,
+                self.runtime.clone(),
+            );
             // Lane 0 used generation 1; bump next_gen[0] to 2.
             pool.next_gen[0].store(2, Ordering::Release);
-            pool.install_lane(0, 1, rd0, wr0, false);
+            pool.install_lane(0, 1, rd0, wr0, false, false);
             pool.spawn_dispatcher();
             spawn_client_lane_supervisor(Arc::clone(&self.inner), key.clone(), Arc::clone(&pool));
 
             let link = StripedDatagramLink {
                 handle: Arc::new(StripedLinkHandle { inner: pool }),
+                pad_policy_override: self.pad_policy_override.clone(),
             };
 
             {
@@ -1902,6 +2202,8 @@ struct StripedListenerShared<L: StreamListener> {
     inner: Arc<L>,
     config: StripedConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
+    ext_pad: Arc<Mutex<Option<ExtPadPolicy>>>,
     ready: Arc<BoundedQueue<StripedDatagramLink>>,
     pools: Arc<Mutex<HashMap<[u8; 16], Weak<StripedPoolInner>>>>,
     shutdown: Arc<NotifyFlag>,
@@ -1939,12 +2241,30 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                 inner: Arc::new(inner),
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
+                ext_pad: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 pools: Arc::new(Mutex::new(HashMap::new())),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`StripedDatagramLink`]s instead of
+    /// forwarding the underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
+    }
+
+    /// Enables opt-in extension-level `EXT_PAD (0xFE)` trailing padding after `STRIPE_PING_PONG`
+    /// (`0x03`) and `DG_OVER_ST_FRAME` (`0x01`) frames.
+    #[must_use]
+    pub fn with_ext_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.ext_pad) = policy.map(ExtPadPolicy::new);
+        self
     }
 
     /// Closes this listener and its ready queue.
@@ -1960,6 +2280,8 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
         let inner = Arc::clone(&self.shared.inner);
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
+        let ext_pad = Arc::clone(&self.shared.ext_pad);
         let ready = Arc::clone(&self.shared.ready);
         let pools = Arc::clone(&self.shared.pools);
         let shutdown = Arc::clone(&self.shared.shutdown);
@@ -2011,9 +2333,12 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                 let pools_t = Arc::clone(&pools);
                 let ready_t = Arc::clone(&ready);
                 let shutdown_t = Arc::clone(&shutdown);
+                let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
+                let ext_pad_t = lock_unpoisoned(&ext_pad).clone();
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let source_tag = stream.source_tag();
+                    let stream_pad_policy = stream.pad_policy();
                     let (mut rd, wr) = stream.into_halves();
                     let mut bind_buf = [0u8; STRIPE_BIND_LEN];
                     let read_res =
@@ -2042,7 +2367,7 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                                 // Enforce identical `source_tag()` for every lane joining a pool.
                                 return;
                             } else {
-                                existing.install_lane(lane_id, generation, rd, wr, true);
+                                existing.install_lane(lane_id, generation, rd, wr, true, true);
                                 return;
                             }
                         } else {
@@ -2055,17 +2380,24 @@ impl<L: StreamListener> StripedStreamDatagramListener<L> {
                             if table.len() >= config.max_pools {
                                 return;
                             }
+                            let pad_policy = match &policy_override_t {
+                                Some(override_policy) => override_policy.clone(),
+                                None => stream_pad_policy,
+                            };
                             let pool = StripedPoolInner::new(
                                 pool_id,
                                 source_tag,
+                                pad_policy,
+                                ext_pad_t,
                                 config,
                                 runtime_t.clone(),
                             );
-                            pool.install_lane(lane_id, generation, rd, wr, false);
+                            pool.install_lane(lane_id, generation, rd, wr, false, true);
                             pool.spawn_dispatcher();
                             table.insert(pool_id, Arc::downgrade(&pool));
                             Some(StripedDatagramLink {
                                 handle: Arc::new(StripedLinkHandle { inner: pool }),
+                                pad_policy_override: policy_override_t,
                             })
                         }
                     };

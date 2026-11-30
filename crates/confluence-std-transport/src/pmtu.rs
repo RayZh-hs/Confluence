@@ -30,7 +30,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use confluence_core::channel::{
-    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, MtuSender, MtuWatch, TrySendError,
+    ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, MtuSender, MtuWatch, PadPolicy,
+    TrySendError,
 };
 use confluence_core::constants::DATAGRAM_MTU;
 use confluence_core::runtime::{BoxFuture, Clock, MonotonicTime, Runtime};
@@ -812,12 +813,14 @@ impl<D: DatagramLink> Drop for PmtuHandle<D> {
 /// and `inner.source_tag()` unchanged, and restores exact `PacketBuf` framing on [`TrySendError`].
 pub struct PmtuLink<D: DatagramLink> {
     handle: Arc<PmtuHandle<D>>,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
 }
 
 impl<D: DatagramLink> Clone for PmtuLink<D> {
     fn clone(&self) -> Self {
         Self {
             handle: Arc::clone(&self.handle),
+            pad_policy_override: self.pad_policy_override.clone(),
         }
     }
 }
@@ -857,7 +860,16 @@ impl<D: DatagramLink> PmtuLink<D> {
 
         Self {
             handle: Arc::new(PmtuHandle { shared }),
+            pad_policy_override: None,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`DatagramLink::pad_policy`] instead of
+    /// forwarding `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Returns the currently confirmed inner payload MTU exported via `caps().mtu()`.
@@ -949,6 +961,13 @@ impl<D: DatagramLink> DatagramLink for PmtuLink<D> {
 
     fn link_id(&self) -> LinkId {
         self.handle.shared.link_id
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        match &self.pad_policy_override {
+            Some(override_policy) => override_policy.clone(),
+            None => self.handle.shared.inner.pad_policy(),
+        }
     }
 }
 
@@ -1255,6 +1274,7 @@ pub struct PmtuCarrier<C: DatagramCarrier> {
     inner: C,
     config: PmtuConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
     links: Arc<Mutex<PmtuLinkTable<C::Link>>>,
 }
 
@@ -1264,6 +1284,7 @@ impl<C: DatagramCarrier + Clone> Clone for PmtuCarrier<C> {
             inner: self.inner.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
             links: Arc::clone(&self.links),
         }
     }
@@ -1277,8 +1298,17 @@ impl<C: DatagramCarrier> PmtuCarrier<C> {
             inner,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
             links: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by opened [`PmtuLink`]s instead of forwarding
+    /// `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Borrows the underlying [`DatagramCarrier`].
@@ -1312,7 +1342,10 @@ impl<C: DatagramCarrier> DatagramCarrier for PmtuCarrier<C> {
         let mut table = lock_unpoisoned(&self.links);
         if let Some(existing) = table.get(&link_id).and_then(Weak::upgrade) {
             if !existing.shared.closed.load(Ordering::Acquire) {
-                return Ok(PmtuLink { handle: existing });
+                return Ok(PmtuLink {
+                    handle: existing,
+                    pad_policy_override: self.pad_policy_override.clone(),
+                });
             }
             table.remove(&link_id);
         }
@@ -1327,7 +1360,8 @@ impl<C: DatagramCarrier> DatagramCarrier for PmtuCarrier<C> {
             return Err(CoreError::Busy);
         }
 
-        let link = PmtuLink::new(inner_link, self.config, self.runtime.clone());
+        let mut link = PmtuLink::new(inner_link, self.config, self.runtime.clone());
+        link.pad_policy_override = self.pad_policy_override.clone();
         table.insert(link_id, Arc::downgrade(&link.handle));
         Ok(link)
     }
@@ -1347,6 +1381,7 @@ pub struct PmtuListener<L: DatagramListener> {
     inner: L,
     config: PmtuConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
     links: Arc<Mutex<PmtuLinkTable<L::Link>>>,
 }
 
@@ -1356,6 +1391,7 @@ impl<L: DatagramListener + Clone> Clone for PmtuListener<L> {
             inner: self.inner.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
             links: Arc::clone(&self.links),
         }
     }
@@ -1369,8 +1405,17 @@ impl<L: DatagramListener> PmtuListener<L> {
             inner,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
             links: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`PmtuLink`]s instead of forwarding
+    /// `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Borrows the underlying [`DatagramListener`].
@@ -1396,7 +1441,10 @@ impl<L: DatagramListener> DatagramListener for PmtuListener<L> {
         let mut table = lock_unpoisoned(&self.links);
         if let Some(existing) = table.get(&link_id).and_then(Weak::upgrade) {
             if !existing.shared.closed.load(Ordering::Acquire) {
-                return Ok(PmtuLink { handle: existing });
+                return Ok(PmtuLink {
+                    handle: existing,
+                    pad_policy_override: self.pad_policy_override.clone(),
+                });
             }
             table.remove(&link_id);
         }
@@ -1411,7 +1459,8 @@ impl<L: DatagramListener> DatagramListener for PmtuListener<L> {
             return Err(CoreError::Busy);
         }
 
-        let link = PmtuLink::new(inner_link, self.config, self.runtime.clone());
+        let mut link = PmtuLink::new(inner_link, self.config, self.runtime.clone());
+        link.pad_policy_override = self.pad_policy_override.clone();
         table.insert(link_id, Arc::downgrade(&link.handle));
         Ok(link)
     }

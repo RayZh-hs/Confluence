@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use confluence_core::channel::{
     ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, MtuWatch,
-    StreamCarrier, StreamListener, StreamRead, StreamWrite, TrySendError,
+    PadPolicy, StreamCarrier, StreamListener, StreamRead, StreamWrite, TrySendError,
 };
 use confluence_core::constants::STREAM_CHUNK;
 use confluence_core::runtime::{BoxFuture, Clock, MonotonicTime, Runtime};
@@ -39,8 +39,8 @@ use confluence_core::{CoreError, LinkId, PacketBuf};
 use rand_core::{OsRng, RngCore};
 
 use crate::sync::{
-    BoundedQueue, NotifyFlag, QueuePushError, WakeSignal, lock_unpoisoned, sleep_or_shutdown,
-    yield_once,
+    BoundedQueue, NotifyFlag, QueuePushError, SharedPadPolicyOverride, WakeSignal, lock_unpoisoned,
+    sleep_or_shutdown, yield_once,
 };
 
 /// Extension name used when multiplexing `StreamOverDgram` over a `0xFF` extension demuxer.
@@ -1609,6 +1609,7 @@ struct SodMuxShared<D: DatagramLink> {
     config: SodConfig,
     runtime: Runtime,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     is_listener: bool,
     accept_queue: Option<Arc<BoundedQueue<SodStream>>>,
     state: Mutex<MuxState>,
@@ -1621,17 +1622,23 @@ impl<D: DatagramLink> SodMuxShared<D> {
         link: D,
         config: SodConfig,
         runtime: Runtime,
+        pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
         is_listener: bool,
         accept_queue: Option<Arc<BoundedQueue<SodStream>>>,
     ) -> Arc<Self> {
         let initial_mtu = link.caps().mtu();
         let source_tag = link.source_tag();
+        let pad_policy = match pad_policy_override {
+            Some(override_policy) => override_policy,
+            None => link.pad_policy(),
+        };
         let now = runtime.clock.now();
         let shared = Arc::new(Self {
             link,
             config,
             runtime: runtime.clone(),
             source_tag,
+            pad_policy,
             is_listener,
             accept_queue,
             state: Mutex::new(MuxState {
@@ -1716,6 +1723,7 @@ impl<D: DatagramLink> SodMuxShared<D> {
             Arc::clone(self) as Arc<dyn SodConnOps>,
             conn_id,
             self.source_tag,
+            self.pad_policy.clone(),
             counters,
         ))
     }
@@ -2165,6 +2173,7 @@ fn handle_inbound_packet<D: DatagramLink>(shared: &Arc<SodMuxShared<D>>, pkt: Pa
                             Arc::clone(shared) as Arc<dyn SodConnOps>,
                             conn_id,
                             shared.source_tag,
+                            shared.pad_policy.clone(),
                             counters,
                         ));
                     }
@@ -2195,6 +2204,7 @@ fn handle_inbound_packet<D: DatagramLink>(shared: &Arc<SodMuxShared<D>>, pkt: Pa
                             Arc::clone(shared) as Arc<dyn SodConnOps>,
                             conn_id,
                             shared.source_tag,
+                            shared.pad_policy.clone(),
                             counters,
                         ));
                     }
@@ -2531,6 +2541,7 @@ pub struct SodStream {
     ops: Arc<dyn SodConnOps>,
     conn_id: u32,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     counters: Arc<SodCounters>,
     read: SodStreamRead,
     write: SodStreamWrite,
@@ -2541,6 +2552,7 @@ impl SodStream {
         ops: Arc<dyn SodConnOps>,
         conn_id: u32,
         source_tag: [u8; 16],
+        pad_policy: Option<Arc<dyn PadPolicy>>,
         counters: Arc<SodCounters>,
     ) -> Self {
         Self {
@@ -2555,8 +2567,16 @@ impl SodStream {
             ops,
             conn_id,
             source_tag,
+            pad_policy,
             counters,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 
     /// Returns this stream's 32-bit `conn_id`.
@@ -2590,6 +2610,10 @@ impl IntoStreamHalves for SodStream {
         self.source_tag
     }
 
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
+    }
+
     fn into_halves(self) -> (Self::Read, Self::Write) {
         (self.read, self.write)
     }
@@ -2616,6 +2640,7 @@ pub struct StreamOverDgramCarrier<C: DatagramCarrier> {
     inner: C,
     config: SodConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
     muxes: Arc<Mutex<SodMuxTable<C::Link>>>,
 }
 
@@ -2625,6 +2650,7 @@ impl<C: DatagramCarrier + Clone> Clone for StreamOverDgramCarrier<C> {
             inner: self.inner.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
             muxes: Arc::clone(&self.muxes),
         }
     }
@@ -2638,8 +2664,17 @@ impl<C: DatagramCarrier> StreamOverDgramCarrier<C> {
             inner,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
             muxes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by dialed [`SodStream`]s instead of forwarding
+    /// `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Borrows the underlying [`DatagramCarrier`].
@@ -2673,8 +2708,14 @@ impl<C: DatagramCarrier> StreamCarrier for StreamOverDgramCarrier<C> {
                     existing
                 } else {
                     table.remove(&link_id);
-                    let fresh =
-                        SodMuxShared::spawn(link, self.config, self.runtime.clone(), false, None);
+                    let fresh = SodMuxShared::spawn(
+                        link,
+                        self.config,
+                        self.runtime.clone(),
+                        self.pad_policy_override.clone(),
+                        false,
+                        None,
+                    );
                     table.insert(link_id, Arc::downgrade(&fresh));
                     fresh
                 }
@@ -2685,14 +2726,24 @@ impl<C: DatagramCarrier> StreamCarrier for StreamOverDgramCarrier<C> {
                 if table.len() >= self.config.max_links {
                     return Err(CoreError::Busy);
                 }
-                let fresh =
-                    SodMuxShared::spawn(link, self.config, self.runtime.clone(), false, None);
+                let fresh = SodMuxShared::spawn(
+                    link,
+                    self.config,
+                    self.runtime.clone(),
+                    self.pad_policy_override.clone(),
+                    false,
+                    None,
+                );
                 table.insert(link_id, Arc::downgrade(&fresh));
                 fresh
             }
         };
 
-        mux.open_outbound().await
+        let mut stream = mux.open_outbound().await?;
+        if let Some(ref override_policy) = self.pad_policy_override {
+            stream = stream.with_pad_policy(override_policy.clone());
+        }
+        Ok(stream)
     }
 }
 
@@ -2708,6 +2759,7 @@ struct SodListenerShared<L: DatagramListener> {
     inner: Arc<L>,
     config: SodConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
     ready: Arc<BoundedQueue<SodStream>>,
     shutdown: Arc<NotifyFlag>,
     started: AtomicBool,
@@ -2744,11 +2796,20 @@ impl<L: DatagramListener> StreamOverDgramListener<L> {
                 inner: Arc::new(inner),
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by accepted [`SodStream`]s instead of forwarding
+    /// `inner.pad_policy()`.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
     }
 
     /// Returns a stack-only [`SodOpeningPredicate`] matching `0x01` `SYN` frames.
@@ -2772,6 +2833,7 @@ impl<L: DatagramListener> StreamOverDgramListener<L> {
         let runtime = self.shared.runtime.clone();
         let ready = Arc::clone(&self.shared.ready);
         let shutdown = Arc::clone(&self.shared.shutdown);
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
@@ -2822,10 +2884,12 @@ impl<L: DatagramListener> StreamOverDgramListener<L> {
                 if active_muxes.contains_key(&link_id) || active_muxes.len() >= config.max_links {
                     continue;
                 }
+                let policy_override = lock_unpoisoned(&pad_policy_override).clone();
                 let mux = SodMuxShared::spawn(
                     link,
                     config,
                     runtime.clone(),
+                    policy_override,
                     true,
                     Some(Arc::clone(&ready)),
                 );

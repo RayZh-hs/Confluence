@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 
 use confluence_core::CoreError;
 use confluence_core::channel::{
-    ChannelCaps, IntoStreamHalves, StreamCarrier, StreamListener, StreamRead, StreamWrite,
+    ChannelCaps, IntoStreamHalves, PadPolicy, StreamCarrier, StreamListener, StreamRead,
+    StreamWrite,
 };
 use confluence_core::constants::STREAM_CHUNK;
 use confluence_core::runtime::Runtime;
@@ -34,8 +35,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 use crate::error::TransportError;
 use crate::sync::{
-    BoundedQueue, DualWaker, NotifyFlag, PermitPool, QueuePushError, lock_unpoisoned,
-    sleep_or_shutdown,
+    BoundedQueue, DualWaker, NotifyFlag, PermitPool, QueuePushError, SharedPadPolicyOverride,
+    lock_unpoisoned, sleep_or_shutdown,
 };
 
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -600,6 +601,7 @@ impl<R: StreamRead, W: StreamWrite> fmt::Debug for TlsStreamWrite<R, W> {
 pub struct TlsStream<S: IntoStreamHalves> {
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     shared: Arc<TlsShared<S::Read, S::Write>>,
 }
 
@@ -651,6 +653,7 @@ impl<S: IntoStreamHalves> TlsStream<S> {
     ) -> Result<Self, CoreError> {
         let caps = raw.caps().with_cap(STREAM_CHUNK as u16);
         let source_tag = raw.source_tag();
+        let pad_policy = raw.pad_policy();
         let (read_half, write_half) = raw.into_halves();
         let mut st = TlsState::new(conn, read_half, write_half);
 
@@ -704,10 +707,18 @@ impl<S: IntoStreamHalves> TlsStream<S> {
         Ok(Self {
             caps,
             source_tag,
+            pad_policy,
             shared: Arc::new(TlsShared {
                 state: Mutex::new(st),
             }),
         })
+    }
+
+    /// Overrides the Core [`PadPolicy`] reported by [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 
     /// Returns the negotiated TLS protocol version (always `Some(ProtocolVersion::TLSv1_3)`).
@@ -727,6 +738,10 @@ impl<S: IntoStreamHalves> IntoStreamHalves for TlsStream<S> {
 
     fn source_tag(&self) -> [u8; 16] {
         self.source_tag
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     fn into_halves(self) -> (Self::Read, Self::Write) {
@@ -761,6 +776,7 @@ pub struct TlsStreamCarrier<C: StreamCarrier> {
     server_name: ServerNameSelector,
     config: TlsConfig,
     runtime: Runtime,
+    pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
 }
 
 impl<C: StreamCarrier + Clone> Clone for TlsStreamCarrier<C> {
@@ -771,6 +787,7 @@ impl<C: StreamCarrier + Clone> Clone for TlsStreamCarrier<C> {
             server_name: self.server_name.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
+            pad_policy_override: self.pad_policy_override.clone(),
         }
     }
 }
@@ -791,7 +808,16 @@ impl<C: StreamCarrier> TlsStreamCarrier<C> {
             server_name,
             config: config.clamped(),
             runtime,
+            pad_policy_override: None,
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] on dialed [`TlsStream`]s instead of forwarding the
+    /// underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy_override = Some(policy);
+        self
     }
 
     /// Borrows the underlying [`StreamCarrier`].
@@ -817,14 +843,18 @@ impl<C: StreamCarrier> StreamCarrier for TlsStreamCarrier<C> {
     async fn dial_stream(&self, locator: &[u8]) -> Result<Self::Stream, CoreError> {
         let server_name = self.server_name.select(locator)?;
         let raw = self.inner.dial_stream(locator).await?;
-        TlsStream::connect(
+        let mut stream = TlsStream::connect(
             raw,
             Arc::clone(&self.client_config),
             server_name,
             self.config.handshake_timeout,
             &self.runtime,
         )
-        .await
+        .await?;
+        if let Some(ref override_policy) = self.pad_policy_override {
+            stream = stream.with_pad_policy(override_policy.clone());
+        }
+        Ok(stream)
     }
 }
 
@@ -842,6 +872,7 @@ struct TlsListenerShared<L: StreamListener> {
     server_config: Arc<rustls::ServerConfig>,
     config: TlsConfig,
     runtime: Runtime,
+    pad_policy_override: SharedPadPolicyOverride,
     ready: Arc<BoundedQueue<TlsStream<L::Stream>>>,
     permits: Arc<PermitPool>,
     shutdown: Arc<NotifyFlag>,
@@ -884,12 +915,21 @@ impl<L: StreamListener> TlsStreamListener<L> {
                 server_config,
                 config,
                 runtime,
+                pad_policy_override: Arc::new(Mutex::new(None)),
                 ready: Arc::new(BoundedQueue::new(config.accept_queue_cap)),
                 permits: PermitPool::new(config.max_pending_handshakes),
                 shutdown: Arc::new(NotifyFlag::new()),
                 started: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Overrides the Core [`PadPolicy`] on accepted [`TlsStream`]s instead of forwarding the
+    /// underlying stream's policy.
+    #[must_use]
+    pub fn with_pad_policy(self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        *lock_unpoisoned(&self.shared.pad_policy_override) = Some(policy);
+        self
     }
 
     /// Stops accepting new streams and closes the ready accept queue.
@@ -909,6 +949,7 @@ impl<L: StreamListener> TlsStreamListener<L> {
         let ready = Arc::clone(&self.shared.ready);
         let permits = Arc::clone(&self.shared.permits);
         let shutdown = Arc::clone(&self.shared.shutdown);
+        let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
 
         self.shared.runtime.spawner.spawn(Box::pin(async move {
             let mut backoff = ACCEPT_BACKOFF_INITIAL;
@@ -962,6 +1003,7 @@ impl<L: StreamListener> TlsStreamListener<L> {
                 let runtime_t = runtime.clone();
                 let ready_t = Arc::clone(&ready);
                 let shutdown_t = Arc::clone(&shutdown);
+                let policy_override_t = lock_unpoisoned(&pad_policy_override).clone();
 
                 runtime.spawner.spawn(Box::pin(async move {
                     let _permit = permit;
@@ -973,7 +1015,10 @@ impl<L: StreamListener> TlsStreamListener<L> {
                     )
                     .await
                     {
-                        Ok(tls_stream) => {
+                        Ok(mut tls_stream) => {
+                            if let Some(override_policy) = policy_override_t {
+                                tls_stream = tls_stream.with_pad_policy(override_policy);
+                            }
                             if !shutdown_t.is_triggered() {
                                 if let Err(QueuePushError::Full(_) | QueuePushError::Closed(_)) =
                                     ready_t.try_push(tls_stream)

@@ -10,7 +10,8 @@ use confluence_core::constants::{
 };
 use confluence_core::wire::outer::{is_core, is_datagram, is_reserved, is_stream};
 use confluence_core::{CoreError, Credential, PacketBuf, Plane, ValidatedName};
-use confluence_std_util::opcodes::EXTENSION_ESCAPE;
+use confluence_std_util::opcodes::{EXT_PAD_OPCODE, EXTENSION_ESCAPE, MAX_EXT_PAD_LEN};
+use confluence_std_util::pad::strip_ext_datagram_pad_slice;
 use zeroize::Zeroizing;
 
 use crate::error::RelayError;
@@ -68,6 +69,7 @@ const _: () = {
         assert!(!is_stream(op));
         assert!(!is_reserved(op));
         assert!(op != EXTENSION_ESCAPE);
+        assert!(op != EXT_PAD_OPCODE);
         let mut j = i + 1;
         while j < ops.len() {
             assert!(op != ops[j]);
@@ -363,13 +365,17 @@ pub fn parse_datagram_reg_frame(wire: &[u8]) -> Result<ParsedDatagramReg<'_>, Re
     }
 }
 
-/// Zero-allocation stack precheck for flood-cookie and `mac1` validation on `0x01` / `0x03`.
+/// Zero-allocation stack precheck for flood-cookie and `mac1` validation on `0x01` / `0x03`
+/// (accepting an optional single-level `EXT_PAD (0xFE)` wrapper with `pad_len <= 2048`).
 ///
 /// Validates frame structure, length bounds, and constant-time BLAKE3 `mac1` keyed with
 /// `mac1_key` (`BLAKE3_derive_key("confluence-relay-v1-mac1", relay_pk)`).
 #[must_use]
 pub fn precheck_datagram_reg(wire: &[u8], mac1_key: &[u8; 32]) -> bool {
-    let Ok(parsed) = parse_datagram_reg_frame(wire) else {
+    let Ok((inner, _)) = strip_ext_datagram_pad_slice(wire, MAX_EXT_PAD_LEN) else {
+        return false;
+    };
+    let Ok(parsed) = parse_datagram_reg_frame(inner) else {
         return false;
     };
     crate::crypto::verify_mac1_with_key(mac1_key, parsed.mac1_input, parsed.mac1)

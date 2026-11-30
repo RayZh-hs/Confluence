@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use confluence_core::CoreError;
 use confluence_core::channel::{
-    ChannelCaps, IntoStreamHalves, StreamCarrier, StreamListener, StreamRead, StreamWrite,
-    StreamWriteExt,
+    ChannelCaps, IntoStreamHalves, PadPolicy, StreamCarrier, StreamListener, StreamRead,
+    StreamWrite, StreamWriteExt,
 };
 use confluence_core::constants::STREAM_CHUNK;
 use confluence_core::runtime::{Clock, Runtime};
@@ -219,6 +219,7 @@ impl fmt::Debug for TcpStreamWrite {
 pub struct TcpStream {
     inner: TokioTcpStream,
     peer_addr: SocketAddr,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl TcpStream {
@@ -232,6 +233,7 @@ impl TcpStream {
         Ok(Self {
             inner: stream,
             peer_addr: canonicalize_addr(peer_addr),
+            pad_policy: None,
         })
     }
 
@@ -241,7 +243,16 @@ impl TcpStream {
         Self {
             inner: stream,
             peer_addr: canonicalize_addr(peer_addr),
+            pad_policy: None,
         }
+    }
+
+    /// Attaches or clears an optional hop-local [`PadPolicy`] reported via
+    /// [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 
     /// Returns the canonical remote peer socket address (IPv4-mapped IPv6 normalized to IPv4).
@@ -324,6 +335,10 @@ impl IntoStreamHalves for TcpStream {
         ip_to_source_tag(self.peer_addr.ip())
     }
 
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
+    }
+
     fn into_halves(self) -> (Self::Read, Self::Write) {
         let (read, write) = self.inner.into_split();
         (
@@ -337,6 +352,7 @@ impl fmt::Debug for TcpStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpStream")
             .field("peer_addr", &self.peer_addr)
+            .field("has_pad_policy", &self.pad_policy.is_some())
             .finish()
     }
 }
@@ -353,19 +369,37 @@ impl fmt::Debug for TcpStream {
 pub struct TcpCarrier {
     config: TcpConfig,
     clock: Arc<dyn Clock>,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl TcpCarrier {
     /// Creates a new `TcpCarrier` with explicit `config` and injected Core `clock`.
     #[must_use]
     pub fn new(config: TcpConfig, clock: Arc<dyn Clock>) -> Self {
-        Self { config, clock }
+        Self {
+            config,
+            clock,
+            pad_policy: None,
+        }
     }
 
     /// Creates a new `TcpCarrier` with [`TcpConfig::default`] and injected Core `clock`.
     #[must_use]
     pub fn with_defaults(clock: Arc<dyn Clock>) -> Self {
         Self::new(TcpConfig::default(), clock)
+    }
+
+    /// Configures an optional hop-local [`PadPolicy`] attached to every dialed [`TcpStream`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
+    }
+
+    /// Returns the carrier's configured hop-local [`PadPolicy`], if any.
+    #[must_use]
+    pub fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     /// Returns the carrier's active [`TcpConfig`].
@@ -393,7 +427,8 @@ impl StreamCarrier for TcpCarrier {
         .await?
         .map_err(|err| map_tcp_io_error(&err))?;
         let peer_addr = stream.peer_addr().unwrap_or(addr);
-        TcpStream::from_tokio(stream, peer_addr, &self.config)
+        Ok(TcpStream::from_tokio(stream, peer_addr, &self.config)?
+            .with_pad_policy(self.pad_policy.clone()))
     }
 }
 
@@ -401,6 +436,7 @@ impl fmt::Debug for TcpCarrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpCarrier")
             .field("config", &self.config)
+            .field("has_pad_policy", &self.pad_policy.is_some())
             .finish()
     }
 }
@@ -419,6 +455,7 @@ pub struct TcpListener {
     config: TcpConfig,
     local_addr: SocketAddr,
     clock: Arc<dyn Clock>,
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl TcpListener {
@@ -460,7 +497,21 @@ impl TcpListener {
             config,
             local_addr,
             clock,
+            pad_policy: None,
         })
+    }
+
+    /// Configures an optional hop-local [`PadPolicy`] attached to every accepted [`TcpStream`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
+    }
+
+    /// Returns the listener's configured hop-local [`PadPolicy`], if any.
+    #[must_use]
+    pub fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     /// Converts and wraps a [`std::net::TcpListener`] (setting non-blocking mode automatically).
@@ -550,10 +601,14 @@ impl StreamListener for TcpListener {
     type Stream = TcpStream;
 
     async fn accept(&self) -> Result<Self::Stream, CoreError> {
+        let pad_policy = self.pad_policy.clone();
         accept_with_retry(
             self.clock.as_ref(),
             || self.inner.accept(),
-            |stream, peer_addr| TcpStream::from_tokio(stream, peer_addr, &self.config),
+            move |stream, peer_addr| {
+                Ok(TcpStream::from_tokio(stream, peer_addr, &self.config)?
+                    .with_pad_policy(pad_policy.clone()))
+            },
         )
         .await
     }
@@ -564,6 +619,7 @@ impl fmt::Debug for TcpListener {
         f.debug_struct("TcpListener")
             .field("local_addr", &self.local_addr)
             .field("config", &self.config)
+            .field("has_pad_policy", &self.pad_policy.is_some())
             .finish()
     }
 }
@@ -629,6 +685,7 @@ pub struct PeekedStream<S: IntoStreamHalves> {
     write: S::Write,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
     peeked_byte: u8,
 }
 
@@ -647,8 +704,17 @@ impl<S: IntoStreamHalves> PeekedStream<S> {
             write,
             caps,
             source_tag,
+            pad_policy: None,
             peeked_byte,
         }
+    }
+
+    /// Attaches or clears an optional hop-local [`PadPolicy`] reported via
+    /// [`IntoStreamHalves::pad_policy`].
+    #[must_use]
+    pub fn with_pad_policy(mut self, policy: Option<Arc<dyn PadPolicy>>) -> Self {
+        self.pad_policy = policy;
+        self
     }
 
     /// Reads byte 0 from any Seam 1 [`IntoStreamHalves`] stream under `timeout` on Core's
@@ -662,10 +728,11 @@ impl<S: IntoStreamHalves> PeekedStream<S> {
     pub async fn peek(stream: S, clock: &dyn Clock, timeout: Duration) -> Result<Self, CoreError> {
         let caps = stream.caps();
         let source_tag = stream.source_tag();
+        let pad_policy = stream.pad_policy();
         let (mut read, write) = stream.into_halves();
 
         let b0 = with_clock_timeout(clock, timeout, read_first_byte(&mut read)).await??;
-        Ok(Self::from_halves(b0, caps, source_tag, read, write))
+        Ok(Self::from_halves(b0, caps, source_tag, read, write).with_pad_policy(pad_policy))
     }
 
     /// Returns the leading byte that was peeked from the stream.
@@ -711,14 +778,16 @@ async fn peek_demux_stream<S: IntoStreamHalves>(
 ) -> Result<DemuxPeeked<S>, CoreError> {
     let caps = stream.caps();
     let source_tag = stream.source_tag();
+    let pad_policy = stream.pad_policy();
     let (mut read, write) = stream.into_halves();
 
     let deadline = clock.now().saturating_add(timeout);
     let b0 = with_clock_timeout(clock, timeout, read_first_byte(&mut read)).await??;
     if b0 != EXTENSION_ESCAPE {
-        return Ok(DemuxPeeked::RawByte(PeekedStream::from_halves(
-            b0, caps, source_tag, read, write,
-        )));
+        return Ok(DemuxPeeked::RawByte(
+            PeekedStream::from_halves(b0, caps, source_tag, read, write)
+                .with_pad_policy(pad_policy),
+        ));
     }
 
     let remaining = deadline.saturating_duration_since(clock.now());
@@ -730,7 +799,8 @@ async fn peek_demux_stream<S: IntoStreamHalves>(
     let ext_op = tail[EXTENSION_ID_LEN];
     Ok(DemuxPeeked::Extension {
         ext_id,
-        stream: PeekedStream::from_halves(ext_op, caps, source_tag, read, write),
+        stream: PeekedStream::from_halves(ext_op, caps, source_tag, read, write)
+            .with_pad_policy(pad_policy),
     })
 }
 
@@ -741,6 +811,7 @@ pub struct ExtensionClientStream<S: IntoStreamHalves> {
     write: S::Write,
     caps: ChannelCaps,
     source_tag: [u8; 16],
+    pad_policy: Option<Arc<dyn PadPolicy>>,
 }
 
 impl<S: IntoStreamHalves> IntoStreamHalves for ExtensionClientStream<S> {
@@ -753,6 +824,10 @@ impl<S: IntoStreamHalves> IntoStreamHalves for ExtensionClientStream<S> {
 
     fn source_tag(&self) -> [u8; 16] {
         self.source_tag
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     fn into_halves(self) -> (Self::Read, Self::Write) {
@@ -843,6 +918,7 @@ impl<C: StreamCarrier> StreamCarrier for ExtensionStreamCarrier<C> {
         let stream = self.inner.dial_stream(locator).await?;
         let caps = stream.caps();
         let source_tag = stream.source_tag();
+        let pad_policy = stream.pad_policy();
         let (read, mut write) = stream.into_halves();
         let hdr = self.ext_id.wire_header();
         write.write_all(&hdr).await?;
@@ -851,6 +927,7 @@ impl<C: StreamCarrier> StreamCarrier for ExtensionStreamCarrier<C> {
             write,
             caps,
             source_tag,
+            pad_policy,
         })
     }
 }
@@ -874,6 +951,10 @@ impl<S: IntoStreamHalves> IntoStreamHalves for PeekedStream<S> {
 
     fn source_tag(&self) -> [u8; 16] {
         self.source_tag
+    }
+
+    fn pad_policy(&self) -> Option<Arc<dyn PadPolicy>> {
+        self.pad_policy.clone()
     }
 
     fn into_halves(self) -> (Self::Read, Self::Write) {

@@ -23,7 +23,9 @@ use confluence_core::handler::{
 };
 use confluence_core::path::PathSource;
 use confluence_core::runtime::{BoxFuture, Clock, MonotonicTime, Runtime};
-use confluence_core::wire::outer::{SETUP_FRAG, SETUP_FWD, is_core, is_reserved, is_stream};
+use confluence_core::wire::outer::{
+    DG_PADDED, SETUP_FRAG, SETUP_FWD, is_core, is_reserved, is_stream,
+};
 use confluence_core::{
     CoreError, LinkId, Node, PacketBuf, Plane, PublicKey, PublicationId, PublishGuard,
     ScopeInstance, ScopeKid, TransitRevoker, WeakNode, WeakScope,
@@ -153,7 +155,7 @@ impl Default for DemuxState {
 /// - **Stream routes:** Rejects any byte `b` where `wire::outer::is_stream(b) || is_reserved(b)`,
 ///   while explicitly allowing TLS ClientHello (`0x16`) and all unassigned/outer bytes.
 /// - **Datagram routes:** Rejects any byte `b` where `wire::outer::is_core(b)`, and gates unknown
-///   Core peer creation on `(b0 == SETUP_FWD || b0 == SETUP_FRAG) && precheck(wire)`.
+///   Core peer creation on `(b0 == SETUP_FWD || b0 == SETUP_FRAG || b0 == DG_PADDED) && precheck(wire)`.
 #[derive(Default)]
 pub struct IngressDemuxRegistry {
     state: RwLock<DemuxState>,
@@ -644,12 +646,17 @@ impl IngressDemuxRegistry {
     }
 
     /// Returns `true` if an unknown UDP peer packet is eligible to create Core state on `node`.
+    ///
+    /// Accepts unfragmented `SETUP_FWD` (`0x11`), fragment 0 of `SETUP_FRAG` (`0x15`), and
+    /// single-level hop-local `DG_PADDED` (`0x21`) wrapping either one when verified by
+    /// `node.precheck_datagram_setup`.
     #[must_use]
     pub fn precheck_core_datagram(&self, node: &Node, wire: &[u8]) -> bool {
         let Some(&b0) = wire.first() else {
             return false;
         };
-        (b0 == SETUP_FWD || b0 == SETUP_FRAG) && node.precheck_datagram_setup(wire)
+        (b0 == SETUP_FWD || b0 == SETUP_FRAG || b0 == DG_PADDED)
+            && node.precheck_datagram_setup(wire)
     }
 
     /// Snapshots all registered Stream routes sorted by `(priority, id)`.

@@ -15,7 +15,9 @@ use confluence_core::channel::{
     ChannelCaps, IntoStreamHalves, StreamRead, StreamReadExt, StreamWrite, StreamWriteExt,
 };
 
-use crate::detector::{DetectionState, PadderEngine, TLS_RECORD_HEADER_LEN, WritePlan};
+use crate::detector::{
+    CommitAction, DetectionState, PadderEngine, TLS_RECORD_HEADER_LEN, WritePlan,
+};
 use crate::error::core_error_to_io;
 use crate::policy::{PadderConfig, PadderStats};
 use crate::rng::{OsPadRng, PadRng};
@@ -148,6 +150,9 @@ pub struct TlsPaddedWrite<W, G: PadRng = OsPadRng> {
     probe_drain: [u8; TLS_RECORD_HEADER_LEN],
     probe_drain_pos: usize,
     probe_drain_len: usize,
+    /// True if `probe_drain` holds remaining bytes of a detected TLS header that must also
+    /// advance the engine's streaming TLS record tracker as they drain.
+    probe_drain_is_tls: bool,
     /// Reusable scratch buffer used only when coalescing `< 5 B` buffered probe bytes with the
     /// completing write. Never allocates on steady-state or normal `>= 5 B` first writes.
     coalesce_scratch: Vec<u8>,
@@ -171,6 +176,7 @@ impl<W: PaddedWriteSink, G: PadRng> TlsPaddedWrite<W, G> {
             probe_drain: [0u8; TLS_RECORD_HEADER_LEN],
             probe_drain_pos: 0,
             probe_drain_len: 0,
+            probe_drain_is_tls: false,
             coalesce_scratch: Vec::new(),
         }
     }
@@ -252,21 +258,29 @@ impl<W: PaddedWriteSink, G: PadRng> TlsPaddedWrite<W, G> {
         Pin::new(self).poll_shutdown(cx).map_err(core_error_to_io)
     }
 
-    fn poll_drain_probe(&mut self, cx: &mut Context<'_>, count_as_app_bytes: bool) -> Poll<Result<(), CoreError>> {
+    fn poll_drain_probe(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
         while self.probe_drain_pos < self.probe_drain_len {
+            let max_write = self.sink.max_write_size();
+            if max_write == 0 {
+                return Poll::Ready(Err(CoreError::InvalidParameter));
+            }
             let rem = &self.probe_drain[self.probe_drain_pos..self.probe_drain_len];
-            let n = ready!(Pin::new(&mut self.sink).poll_write_padded(cx, rem, 0))?;
+            let chunk_len = rem.len().min(max_write);
+            let n = ready!(Pin::new(&mut self.sink).poll_write_padded(cx, &rem[..chunk_len], 0))?;
             if n == 0 {
                 return Poll::Ready(Err(CoreError::UnexpectedEof));
             }
-            let n = n.min(rem.len());
+            let n = n.min(chunk_len);
+            let start = self.probe_drain_pos;
             self.probe_drain_pos += n;
-            if count_as_app_bytes {
-                self.engine.record_flushed_probe_bytes(n);
-            }
+            self.engine.record_drained_probe_bytes(
+                &self.probe_drain[start..start + n],
+                self.probe_drain_is_tls,
+            );
         }
         self.probe_drain_pos = 0;
         self.probe_drain_len = 0;
+        self.probe_drain_is_tls = false;
         Poll::Ready(Ok(()))
     }
 
@@ -276,8 +290,9 @@ impl<W: PaddedWriteSink, G: PadRng> TlsPaddedWrite<W, G> {
             self.probe_drain = buf;
             self.probe_drain_pos = 0;
             self.probe_drain_len = len;
+            self.probe_drain_is_tls = false;
         }
-        self.poll_drain_probe(cx, true)
+        self.poll_drain_probe(cx)
     }
 }
 
@@ -295,7 +310,7 @@ impl<W: PaddedWriteSink, G: PadRng> StreamWrite for TlsPaddedWrite<W, G> {
         loop {
             // Drain any leftover probe prefix bytes from an earlier partial sink write first.
             if this.probe_drain_pos < this.probe_drain_len {
-                match this.poll_drain_probe(cx, false) {
+                match this.poll_drain_probe(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Ready(Ok(())) => {}
@@ -308,7 +323,10 @@ impl<W: PaddedWriteSink, G: PadRng> StreamWrite for TlsPaddedWrite<W, G> {
             }
             let pad_overhead = this.sink.pad_overhead();
 
-            match this.engine.plan_write(buf, max_write, pad_overhead, false) {
+            match this
+                .engine
+                .plan_write(buf, max_write, pad_overhead, false, true)
+            {
                 WritePlan::BufferProbe { take } => {
                     this.engine.push_probe_bytes(&buf[..take]);
                     return Poll::Ready(Ok(take));
@@ -363,6 +381,7 @@ impl<W: PaddedWriteSink, G: PadRng> StreamWrite for TlsPaddedWrite<W, G> {
                             .copy_from_slice(&this.engine.probe_bytes()[n..probe_len]);
                         this.probe_drain_pos = 0;
                         this.probe_drain_len = rem_len;
+                        this.probe_drain_is_tls = matches!(commit, CommitAction::TlsEmit { .. });
                         this.engine.commit_emit(
                             n,
                             pad_len,

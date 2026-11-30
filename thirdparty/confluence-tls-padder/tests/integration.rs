@@ -21,15 +21,13 @@ use confluence_core::runtime::BoxFuture;
 use confluence_core::testing::{MemoryStreamPair, TestRuntime, memory_stream_channel};
 use confluence_core::{CoreError, Node, PublicKey, ScopeInstance, ScopeKeypair};
 
-#[cfg(feature = "serde")]
-use confluence_tls_padder::TlsDetectConfig;
 #[cfg(feature = "tokio")]
 use confluence_tls_padder::{core_error_from_io, core_error_to_io};
 use confluence_tls_padder::{
     DetectionState, EndpointMode, FLAG_DATA, FLAG_END_PADDING, FRAMED_HEADER_LEN,
     FramedTlsPadder, FramedTlsRead, FramedTlsWrite, PaddedWriteSink, PadderConfig, PadderMode,
-    SeededPadRng, SeededPadRngFactory, TlsPaddedEndpoint, TlsPaddedRead, TlsPaddedStream,
-    TlsPaddedWrite,
+    SeededPadRng, SeededPadRngFactory, TlsDetectConfig, TlsPaddedEndpoint, TlsPaddedRead,
+    TlsPaddedStream, TlsPaddedWrite,
 };
 
 // ---------------------------------------------------------------------------
@@ -794,6 +792,7 @@ fn writes_larger_than_max_write_size_and_pending_partial_sink_preserve_atomicity
         .unwrap();
     assert_eq!(log_p.lock().unwrap().all_data(), ch);
     assert!(writer_p.stats().tls_detected);
+    assert_eq!(writer_p.stats().app_bytes, ch.len() as u64);
 
     // Extreme tiny MTU sink (`max_write_size = 2`) gracefully degrades pad_len to 0 without panic/stall.
     let (sink_tiny, log_tiny) = RecordingSink::new(2);
@@ -1468,6 +1467,468 @@ async fn tokio_async_io_round_trip_and_core_error_preservation() {
         core_error_from_io(&core_error_to_io(CoreError::Timeout)),
         Some(&CoreError::Timeout)
     );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Verifier R1 Regression Tests (Findings 1–4 + Zero-Data Frame Hardening)
+// ---------------------------------------------------------------------------
+
+/// Sink whose `max_write_size` can drop to 0 dynamically and whose per-write partial cap
+/// can be controlled write-by-write.
+struct ScriptedSink {
+    max_write_size: Arc<std::sync::atomic::AtomicUsize>,
+    pad_overhead: usize,
+    partial_limits: std::collections::VecDeque<usize>,
+    log: Arc<Mutex<SinkLog>>,
+}
+
+impl ScriptedSink {
+    fn new(max_write_size: usize, partial_limits: impl Into<Vec<usize>>) -> (Self, Arc<Mutex<SinkLog>>) {
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        (
+            Self {
+                max_write_size: Arc::new(std::sync::atomic::AtomicUsize::new(max_write_size)),
+                pad_overhead: ST_OVERHEAD,
+                partial_limits: partial_limits.into().into(),
+                log: Arc::clone(&log),
+            },
+            log,
+        )
+    }
+}
+
+impl PaddedWriteSink for ScriptedSink {
+    fn max_write_size(&self) -> usize {
+        self.max_write_size.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn pad_overhead(&self) -> usize {
+        self.pad_overhead
+    }
+
+    fn poll_write_padded(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        data: &[u8],
+        pad_len: usize,
+    ) -> Poll<Result<usize, CoreError>> {
+        let max_w = self.max_write_size();
+        assert!(max_w > 0, "caller must reject max_write_size == 0 before calling sink");
+        if pad_len > 0 {
+            assert!(data.len() + pad_len + self.pad_overhead <= max_w);
+        } else {
+            assert!(
+                data.len() <= max_w,
+                "unpadded write {} exceeded max_write_size {}",
+                data.len(),
+                max_w
+            );
+        }
+        let accept = self
+            .partial_limits
+            .pop_front()
+            .map_or(data.len(), |lim| data.len().min(lim));
+        self.log.lock().unwrap().writes.push(RecordedWrite {
+            data: data[..accept].to_vec(),
+            pad_len,
+        });
+        Poll::Ready(Ok(accept))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        self.log.lock().unwrap().flushes += 1;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), CoreError>> {
+        self.log.lock().unwrap().shutdowns += 1;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn regression_1_probe_drain_clamps_max_write_counts_app_bytes_and_syncs_tls_tracker() {
+    let tr = TestRuntime::new();
+
+    // 1a. Flushing and shutting down a 3-byte buffered probe on a tiny max_write_size = 2 sink
+    // must clamp every sink write to <= 2 bytes and account for all 3 app_bytes.
+    for do_shutdown in [false, true] {
+        let (sink, log) = RecordingSink::new(2);
+        let mut writer =
+            TlsPaddedWrite::with_rng(sink, PadderConfig::tls_detect(), SeededPadRng::new(101));
+        tr.spawner
+            .try_block_on(async {
+                writer.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+                if do_shutdown {
+                    writer.shutdown().await.unwrap();
+                } else {
+                    writer.flush().await.unwrap();
+                }
+            })
+            .unwrap();
+        let guard = log.lock().unwrap();
+        assert_eq!(guard.all_data(), &[0x16, 0x03, 0x01]);
+        assert!(guard.writes.iter().all(|w| w.data.len() <= 2 && w.pad_len == 0));
+        assert_eq!(writer.stats().app_bytes, 3);
+    }
+
+    // 1a-zero. Draining buffered probe when max_write_size drops to 0 returns InvalidParameter.
+    let (sink_zero, _log_zero) = ScriptedSink::new(16, vec![]);
+    let max_handle = Arc::clone(&sink_zero.max_write_size);
+    let mut writer_zero =
+        TlsPaddedWrite::with_rng(sink_zero, PadderConfig::tls_detect(), SeededPadRng::new(102));
+    let err = tr.spawner.try_block_on(async {
+        writer_zero.write_all(&[0x16, 0x03]).await.unwrap();
+        max_handle.store(0, std::sync::atomic::Ordering::Release);
+        writer_zero.flush().await
+    });
+    assert_eq!(err, Some(Err(CoreError::InvalidParameter)));
+
+    // 1b & 1c. Partial probe write (`n = 2 < probe_len = 3`) must:
+    // - Count all drained probe bytes in `stats.app_bytes`
+    // - Feed the drained probe byte (`0x01`) into `tls_tracker` so record boundaries stay synced!
+    let ch = tls12_client_hello(64);
+    let ccs = tls_ccs();
+    let app1 = tls_app_data(40, 1);
+    let app2 = tls_app_data(40, 2);
+    let app3 = tls_app_data(40, 3);
+    let app4 = tls_app_data(40, 4);
+
+    // First sink write accepts only 2 bytes (`[0x16, 0x03]`), leaving `[0x01]` in `probe_drain`;
+    // subsequent writes accept full chunks.
+    let (sink_p, log_p) = ScriptedSink::new(ST_MAX_BODY, vec![2]);
+    let mut writer_p =
+        TlsPaddedWrite::with_rng(sink_p, PadderConfig::tls_detect(), SeededPadRng::new(103));
+
+    tr.spawner
+        .try_block_on(async {
+            writer_p.write_all(&ch[..3]).await.unwrap();
+            writer_p.write_all(&ch[3..]).await.unwrap();
+            assert!(writer_p.stats().tls_detected);
+            assert_eq!(writer_p.state(), DetectionState::TlsHandshake);
+            assert_eq!(writer_p.stats().app_bytes, ch.len() as u64);
+
+            // If `tls_tracker` had desynced, CCS would be treated as Desynced -> TlsPostHandshake!
+            writer_p.write_all(&ccs).await.unwrap();
+            assert_eq!(
+                writer_p.state(),
+                DetectionState::TlsHandshake,
+                "tls_tracker must remain synced after draining partial probe byte"
+            );
+
+            // Exactly 3 post-handshake AppData writes pad, then 4th drops to 0-byte passthrough.
+            writer_p.write_all(&app1).await.unwrap();
+            assert_eq!(
+                writer_p.state(),
+                DetectionState::TlsPostHandshake {
+                    app_writes_padded: 1
+                }
+            );
+            writer_p.write_all(&app2).await.unwrap();
+            assert_eq!(
+                writer_p.state(),
+                DetectionState::TlsPostHandshake {
+                    app_writes_padded: 2
+                }
+            );
+            writer_p.write_all(&app3).await.unwrap();
+            assert!(writer_p.is_passthrough());
+            writer_p.write_all(&app4).await.unwrap();
+            writer_p.shutdown().await.unwrap();
+        })
+        .unwrap();
+
+    let mut expected = Vec::new();
+    for s in [&ch, &ccs, &app1, &app2, &app3, &app4] {
+        expected.extend_from_slice(s);
+    }
+    let guard_p = log_p.lock().unwrap();
+    assert_eq!(guard_p.all_data(), expected);
+    assert_eq!(writer_p.stats().app_bytes, expected.len() as u64);
+    assert_eq!(guard_p.writes.last().unwrap().pad_len, 0);
+}
+
+#[test]
+fn regression_2_partial_write_of_coalesced_ccs_appdata_does_not_prematurely_advance_state() {
+    let tr = TestRuntime::new();
+    let cfg = PadderConfig::new(PadderMode::TlsDetect(TlsDetectConfig {
+        post_handshake_app_writes: 1,
+        ..TlsDetectConfig::default()
+    }));
+
+    let ch = tls12_client_hello(80);
+    let ccs = tls_ccs();
+    let app = tls_app_data(60, 0xAA);
+    let mut coalesced = Vec::new();
+    coalesced.extend_from_slice(&ccs);
+    coalesced.extend_from_slice(&app);
+
+    // Write 1 (ClientHello): full accept.
+    // Write 2 (coalesced `[CCS (6B) || AppData (65B)]`): partial sink accepts ONLY 6B (`CCS`)!
+    // Write 3 (remaining `AppData`): full accept.
+    let (sink, log) = ScriptedSink::new(ST_MAX_BODY, vec![ch.len(), ccs.len()]);
+    let mut writer = TlsPaddedWrite::with_rng(sink, cfg, SeededPadRng::new(202));
+
+    tr.spawner
+        .try_block_on(async {
+            writer.write_all(&ch).await.unwrap();
+            assert_eq!(writer.state(), DetectionState::TlsHandshake);
+
+            // Single `write` returns partial `ccs.len()` (6 B); MUST NOT jump to Passthrough!
+            let n = writer.write(&coalesced).await.unwrap();
+            assert_eq!(n, ccs.len());
+            assert_eq!(
+                writer.state(),
+                DetectionState::TlsHandshake,
+                "partial write that stopped before AppData must stay in TlsHandshake"
+            );
+
+            // Now writing the AppData portion pads it once and transitions to Passthrough.
+            writer.write_all(&coalesced[n..]).await.unwrap();
+            assert!(writer.is_passthrough());
+
+            // Next AppData write must be 0-byte passthrough.
+            writer.write_all(&app).await.unwrap();
+        })
+        .unwrap();
+
+    let guard = log.lock().unwrap();
+    assert!(guard.writes[2].pad_len >= 64, "first AppData write must still be padded");
+    assert_eq!(guard.writes[3].pad_len, 0, "second AppData write must be passthrough");
+}
+
+#[test]
+fn regression_3_zero_post_handshake_app_writes_transitions_immediately_on_coalesced_tls13() {
+    let tr = TestRuntime::new();
+    let cfg = PadderConfig::new(PadderMode::TlsDetect(TlsDetectConfig {
+        post_handshake_app_writes: 0,
+        ..TlsDetectConfig::default()
+    }));
+    assert!(cfg.validate().is_ok());
+
+    // Coalesced TLS 1.3 flight (`ServerHello 0x16 + CCS 0x14 + Encrypted Cert 0x17`, total < 1400 B)
+    let flight = tls13_server_flight(300);
+    let next_app = tls_app_data(120, 0xCC);
+
+    // 3a. PaddedWriteSink mode
+    let (sink, log) = RecordingSink::new(ST_MAX_BODY);
+    let mut writer = TlsPaddedWrite::with_rng(sink, cfg.clone(), SeededPadRng::new(301));
+    tr.spawner
+        .try_block_on(async {
+            writer.write_all(&flight).await.unwrap();
+            assert!(
+                writer.is_passthrough(),
+                "coalesced TLS 1.3 flight with post_handshake_app_writes=0 must enter Passthrough immediately"
+            );
+            writer.write_all(&next_app).await.unwrap();
+        })
+        .unwrap();
+    let guard = log.lock().unwrap();
+    assert!(guard.writes[0].pad_len >= 64);
+    assert_eq!(guard.writes[1].pad_len, 0);
+
+    // 3b. FramedTlsWrite mode: MUST set FLAG_END_PADDING on the coalesced flight itself!
+    let pair = MemoryStreamPair::pair(16_384);
+    let (mut wire_r, wire_w) = (pair.b.into_halves().0, pair.a.into_halves().1);
+    let mut fw = FramedTlsWrite::with_rng(wire_w, ST_MAX_BODY, cfg.clone(), SeededPadRng::new(302));
+    tr.spawner
+        .try_block_on(async {
+            fw.write_all(&flight).await.unwrap();
+            assert!(fw.is_passthrough(), "FramedTlsWrite must set FLAG_END_PADDING immediately");
+            let mut hdr = [0u8; FRAMED_HEADER_LEN];
+            wire_r.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], FLAG_END_PADDING);
+            let data_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
+            let pad_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+            assert_eq!(data_len, flight.len());
+            assert!(pad_len >= 64);
+            let mut body = vec![0u8; data_len + pad_len];
+            wire_r.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body[..data_len], &flight[..]);
+
+            // Next write MUST appear raw on the wire (0 framing bytes)!
+            fw.write_all(&next_app).await.unwrap();
+            let mut raw = vec![0u8; next_app.len()];
+            wire_r.read_exact(&mut raw).await.unwrap();
+            assert_eq!(raw, next_app);
+        })
+        .unwrap();
+
+    // 3c. Coalesced `[Finished (0x16) || AppData (0x17)]` from `TlsHandshake` with `post_handshake_app_writes = 0`.
+    let (sink_c, log_c) = RecordingSink::new(ST_MAX_BODY);
+    let mut writer_c = TlsPaddedWrite::with_rng(sink_c, cfg, SeededPadRng::new(303));
+    let ch = tls12_client_hello(100);
+    let mut fin_plus_app = tls_record(0x16, 0x03, &[0x14; 36]);
+    fin_plus_app.extend_from_slice(&next_app);
+    tr.spawner
+        .try_block_on(async {
+            writer_c.write_all(&ch).await.unwrap();
+            assert_eq!(writer_c.state(), DetectionState::TlsHandshake);
+            writer_c.write_all(&fin_plus_app).await.unwrap();
+            assert!(writer_c.is_passthrough());
+            writer_c.write_all(&next_app).await.unwrap();
+        })
+        .unwrap();
+    assert_eq!(log_c.lock().unwrap().writes[2].pad_len, 0);
+}
+
+#[test]
+fn regression_4_native_endpoint_tiny_dst_no_padding_shrinkage_and_zero_data_frame_rejection() {
+    let tr = TestRuntime::new();
+
+    // 4a. Native EndpointPaddedRead with tiny `with_max_write_size(2)` (clamped >= 5) and tiny
+    // 2-byte caller `dst`, with a fragmented 3-byte TLS prefix from backend -> zero desync / data loss!
+    struct FragmentedTlsBackend {
+        rt: TestRuntime,
+        payload: Vec<u8>,
+    }
+    impl StreamEndpointHandler for FragmentedTlsBackend {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let rt = self.rt.clone();
+            let payload = self.payload.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(4096);
+                let (_r, mut w) = pair.b.into_halves();
+                rt.runtime.spawner.spawn(Box::pin(async move {
+                    w.write_all(&payload[..3]).await.unwrap();
+                    w.write_all(&payload[3..]).await.unwrap();
+                    w.shutdown().await.unwrap();
+                }));
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    let full_tls = {
+        let mut v = tls12_client_hello(90);
+        v.extend_from_slice(&tls_app_data(40, 0x5E));
+        v
+    };
+    let native_tiny = TlsPaddedEndpoint::native(
+        FragmentedTlsBackend {
+            rt: tr.clone(),
+            payload: full_tls.clone(),
+        },
+        PadderConfig::tls_detect(),
+    )
+    .with_max_write_size(2)
+    .with_rng_factory(SeededPadRngFactory::new(401));
+
+    let auth = SessionAuth::new(
+        PublicKey::from_bytes([1u8; 32]),
+        confluence_core::auth::AuthExtensions::empty(),
+    );
+    let res = tr.spawner.try_block_on(async {
+        let boxed = native_tiny.open(auth.clone()).await?;
+        let (mut r, _w) = boxed.into_halves();
+        let mut out = Vec::new();
+        let mut tiny_dst = [0u8; 2];
+        loop {
+            let n = r.read(&mut tiny_dst).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tiny_dst[..n]);
+        }
+        assert_eq!(out, full_tls);
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+
+    // 4b. Native EndpointPaddedRead MUST NOT shrink non-split writes to reserve discarded padding!
+    let msg_700 = tls12_client_hello(695); // 700 B total (< split threshold 1400, <= max_write_size 800)
+    assert_eq!(msg_700.len(), 700);
+    struct SingleBurstBackend {
+        rt: TestRuntime,
+        payload: Vec<u8>,
+    }
+    impl StreamEndpointHandler for SingleBurstBackend {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let rt = self.rt.clone();
+            let payload = self.payload.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(4096);
+                let (_r, mut w) = pair.b.into_halves();
+                rt.runtime.spawner.spawn(Box::pin(async move {
+                    w.write_all(&payload).await.unwrap();
+                    w.shutdown().await.unwrap();
+                }));
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    let native_800 = TlsPaddedEndpoint::native(
+        SingleBurstBackend {
+            rt: tr.clone(),
+            payload: msg_700.clone(),
+        },
+        PadderConfig::new(PadderMode::TlsDetect(TlsDetectConfig {
+            min_pad: 300,
+            max_pad: 400,
+            ..TlsDetectConfig::default()
+        })),
+    )
+    .with_max_write_size(800)
+    .with_rng_factory(SeededPadRngFactory::new(402));
+
+    let res_800 = tr.spawner.try_block_on(async {
+        let boxed = native_800.open(auth.clone()).await?;
+        let (mut r, _w) = boxed.into_halves();
+        let mut buf = [0u8; 2048];
+        let n = r.read(&mut buf).await?;
+        assert_eq!(
+            n,
+            msg_700.len(),
+            "Native mode must not shrink 700B chunk to reserve discarded padding"
+        );
+        assert_eq!(&buf[..n], &msg_700[..]);
+        assert_eq!(r.read(&mut buf).await?, 0);
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res_800, Some(Ok(())));
+
+    // 4c. Minor hardening: zero-data continuation frame (`data_len == 0 && !end_after`)
+    // MUST fail closed with `CoreError::Malformed`, while empty `FLAG_END_PADDING` succeeds!
+    let pair_zd = MemoryStreamPair::pair(1024);
+    let (r_zd, mut w_zd) = (pair_zd.b.into_halves().0, pair_zd.a.into_halves().1);
+    let mut fr_zd = FramedTlsRead::new(r_zd);
+    let err_zd = tr.spawner.try_block_on(async {
+        w_zd.write_all(&[FLAG_DATA, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        let mut dst = [0u8; 16];
+        fr_zd.read(&mut dst).await
+    });
+    assert_eq!(err_zd, Some(Err(CoreError::Malformed)));
+
+    // Same rejection on FramedEndpointWrite!
+    let framed_ep = TlsPaddedEndpoint::framed(EchoEndpoint { rt: tr.clone() }, PadderConfig::tls_detect());
+    let err_ep_zd = tr.spawner.try_block_on(async {
+        let boxed = framed_ep.open(auth).await.unwrap();
+        let (_r, mut w) = boxed.into_halves();
+        w.write_all(&[FLAG_DATA, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4])
+            .await
+    });
+    assert_eq!(err_ep_zd, Some(Err(CoreError::Malformed)));
+
+    // Empty `FLAG_END_PADDING` marker (`data_len == 0, pad_len == 0, flags == FLAG_END_PADDING`)
+    // transitions cleanly to 0-byte raw passthrough!
+    let pair_empty_end = MemoryStreamPair::pair(1024);
+    let (r_ee, mut w_ee) = (pair_empty_end.b.into_halves().0, pair_empty_end.a.into_halves().1);
+    let mut fr_ee = FramedTlsRead::new(r_ee);
+    let res_ee = tr.spawner.try_block_on(async {
+        w_ee.write_all(&[FLAG_END_PADDING, 0x00, 0x00, 0x00, 0x00])
+            .await
+            .unwrap();
+        w_ee.write_all(b"RAW_AFTER_EMPTY_END").await.unwrap();
+        let mut dst = [0u8; 19];
+        fr_ee.read_exact(&mut dst).await?;
+        assert_eq!(&dst, b"RAW_AFTER_EMPTY_END");
+        assert!(fr_ee.is_passthrough());
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res_ee, Some(Ok(())));
 }
 
 // ---------------------------------------------------------------------------

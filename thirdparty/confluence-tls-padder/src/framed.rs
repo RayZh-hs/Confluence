@@ -11,10 +11,12 @@
 //! +------------+------------------+------------------+----------------+---------------+
 //! ```
 //!
-//! - `flags == 0x00` ([`FLAG_DATA`]): Framed data + random padding; stream remains framed.
-//! - `flags == 0x01` ([`FLAG_END_PADDING`]): Final framed record; immediately after
-//!   `data_len + pad_len` bytes both sender and receiver transition **permanently** to
-//!   0-byte raw passthrough mode.
+//! - `flags == 0x00` ([`FLAG_DATA`]): Framed data + random padding; stream remains framed
+//!   (`data_len == 0` with `FLAG_DATA` is rejected with [`CoreError::Malformed`] to prevent
+//!   unbounded zero-data padding loops).
+//! - `flags == 0x01` ([`FLAG_END_PADDING`]): Final framed record (including an optional
+//!   empty `data_len == 0` transition marker); immediately after `data_len + pad_len` bytes
+//!   both sender and receiver transition **permanently** to 0-byte raw passthrough mode.
 //! - Any unknown flag bits (`flags & !FLAG_END_PADDING != 0`) fail closed with
 //!   [`CoreError::Malformed`].
 
@@ -75,6 +77,9 @@ fn decode_header(hdr: &[u8; FRAMED_HEADER_LEN]) -> Result<(bool, usize, usize), 
     let end_after = (flags & FLAG_END_PADDING) != 0;
     let data_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
     let pad_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+    if data_len == 0 && !end_after {
+        return Err(CoreError::Malformed);
+    }
     Ok((end_after, data_len, pad_len))
 }
 
@@ -459,7 +464,7 @@ impl<W: StreamWrite, G: PadRng> FramedTlsWrite<W, G> {
         self.out_buf.extend_from_slice(&hdr);
         self.out_buf.extend_from_slice(&probe[..len]);
         self.out_pos = 0;
-        self.engine.record_flushed_probe_bytes(len);
+        self.engine.record_drained_probe_bytes(&probe[..len], false);
         if end_padding {
             self.wire_passthrough = true;
         }
@@ -486,14 +491,14 @@ impl<W: StreamWrite, G: PadRng> StreamWrite for FramedTlsWrite<W, G> {
         if this.wire_passthrough {
             let n = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
             if n > 0 {
-                this.engine.record_flushed_probe_bytes(n);
+                this.engine.record_drained_probe_bytes(&buf[..n], false);
             }
             return Poll::Ready(Ok(n));
         }
 
         match this
             .engine
-            .plan_write(buf, this.max_write_size, FRAMED_HEADER_LEN, true)
+            .plan_write(buf, this.max_write_size, FRAMED_HEADER_LEN, true, true)
         {
             WritePlan::BufferProbe { take } => {
                 this.engine.push_probe_bytes(&buf[..take]);
@@ -1098,7 +1103,7 @@ impl<R: StreamRead, G: PadRng> EndpointPaddedRead<R, G> {
         let clamped = if framed {
             clamp_framed_max_write(max_write_size)
         } else {
-            max_write_size.clamp(1, ST_MAX_BODY)
+            max_write_size.clamp(TLS_RECORD_HEADER_LEN, ST_MAX_BODY)
         };
         Self {
             inner,
@@ -1188,17 +1193,18 @@ impl<R: StreamRead, G: PadRng> StreamRead for EndpointPaddedRead<R, G> {
             }
 
             // 4. Plan next emission from `&backend_buf[backend_pos..backend_len]`.
+            //    `out_buf` buffers across arbitrarily small `dst` slices, so `cap` is always
+            //    `this.max_write_size` (`>= TLS_RECORD_HEADER_LEN`), ensuring completing a
+            //    5-byte probe header always consumes >= 1 byte of `slice` and never desyncs
+            //    `tls_tracker`. In `Native` mode (`framed == false`), `emit_padding = false`
+            //    avoids reserving discarded padding space.
             let slice = &this.backend_buf[this.backend_pos..this.backend_len];
             let overhead = if this.framed { FRAMED_HEADER_LEN } else { 0 };
-            let cap = if this.framed {
-                this.max_write_size
-            } else {
-                this.max_write_size.min(dst.len().max(1))
-            };
+            let cap = this.max_write_size;
 
             match this
                 .engine
-                .plan_write(slice, cap, overhead, this.framed)
+                .plan_write(slice, cap, overhead, this.framed, this.framed)
             {
                 WritePlan::BufferProbe { take } => {
                     this.engine.push_probe_bytes(&slice[..take]);

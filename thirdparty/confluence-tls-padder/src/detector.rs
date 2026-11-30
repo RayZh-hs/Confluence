@@ -165,6 +165,77 @@ pub(crate) struct ObservedRecords {
     pub desynced: bool,
 }
 
+impl ObservedRecords {
+    const fn merge(self, other: Self) -> Self {
+        Self {
+            saw_handshake: self.saw_handshake || other.saw_handshake,
+            saw_ccs: self.saw_ccs || other.saw_ccs,
+            saw_app_data: self.saw_app_data || other.saw_app_data,
+            saw_alert: self.saw_alert || other.saw_alert,
+            desynced: self.desynced || other.desynced,
+        }
+    }
+}
+
+fn compute_tls_next_state(
+    cfg: &TlsDetectConfig,
+    prev_state: DetectionState,
+    obs: ObservedRecords,
+    next_tls_writes: usize,
+) -> DetectionState {
+    if next_tls_writes >= cfg.max_padded_writes {
+        return DetectionState::Passthrough;
+    }
+
+    match prev_state {
+        DetectionState::Probing { .. } => {
+            if obs.saw_app_data || obs.desynced {
+                if cfg.post_handshake_app_writes == 0 {
+                    DetectionState::Passthrough
+                } else {
+                    DetectionState::TlsPostHandshake {
+                        app_writes_padded: 0,
+                    }
+                }
+            } else {
+                DetectionState::TlsHandshake
+            }
+        }
+        DetectionState::TlsHandshake => {
+            if obs.saw_app_data || obs.desynced {
+                if obs.saw_handshake {
+                    if cfg.post_handshake_app_writes == 0 {
+                        DetectionState::Passthrough
+                    } else {
+                        DetectionState::TlsPostHandshake {
+                            app_writes_padded: 0,
+                        }
+                    }
+                } else if cfg.post_handshake_app_writes <= 1 {
+                    DetectionState::Passthrough
+                } else {
+                    DetectionState::TlsPostHandshake {
+                        app_writes_padded: 1,
+                    }
+                }
+            } else {
+                DetectionState::TlsHandshake
+            }
+        }
+        DetectionState::TlsPostHandshake { app_writes_padded } => {
+            let next_app = app_writes_padded + 1;
+            if next_app >= cfg.post_handshake_app_writes {
+                DetectionState::Passthrough
+            } else {
+                DetectionState::TlsPostHandshake {
+                    app_writes_padded: next_app,
+                }
+            }
+        }
+        other => other,
+    }
+}
+
 /// Streaming TLS record boundary tracker.
 ///
 /// Tracks `5 B` record headers and payload lengths across arbitrary chunk splits so
@@ -277,6 +348,7 @@ struct PendingDraw {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CommitAction {
     StayPassthrough,
+    EnterPassthrough,
     FirstNAdvance,
     NonTlsProbe {
         exhausted: bool,
@@ -381,8 +453,11 @@ impl<G: PadRng> PadderEngine<G> {
         self.rng.fill_bytes(dest);
     }
 
-    pub(crate) fn record_flushed_probe_bytes(&mut self, bytes: usize) {
-        self.stats.app_bytes = self.stats.app_bytes.saturating_add(bytes as u64);
+    pub(crate) fn record_drained_probe_bytes(&mut self, bytes: &[u8], feed_tls_tracker: bool) {
+        self.stats.app_bytes = self.stats.app_bytes.saturating_add(bytes.len() as u64);
+        if feed_tls_tracker && !bytes.is_empty() {
+            let _ = self.tls_tracker.observe(bytes);
+        }
     }
 
     /// Absorbs `bytes` into the internal 5-byte probe buffer (only valid after `BufferProbe`).
@@ -433,6 +508,10 @@ impl<G: PadRng> PadderEngine<G> {
     /// Plans the next write operation for non-empty `buf` without mutating engine state
     /// (except caching an RNG draw so `Poll::Pending` retries stay deterministic).
     ///
+    /// When `emit_padding` is `false` (used by `EndpointMode::Native` burst chunk-splitting),
+    /// TLS detection and randomized handshake burst splitting still run, while `pad_len` is
+    /// forced to `0` without shrinking `chunk_len` to reserve discarded padding space.
+    ///
     /// Caller MUST call [`Self::commit_emit`] once the underlying sink accepts bytes.
     pub(crate) fn plan_write(
         &mut self,
@@ -440,6 +519,7 @@ impl<G: PadRng> PadderEngine<G> {
         max_write_size: usize,
         pad_overhead: usize,
         always_reserve_overhead: bool,
+        emit_padding: bool,
     ) -> WritePlan {
         debug_assert!(!buf.is_empty());
         let max_write = max_write_size.max(1);
@@ -466,7 +546,11 @@ impl<G: PadRng> PadderEngine<G> {
                     } => (*min_pad, *max_pad),
                     _ => (0, 0),
                 };
-                let desired_pad = self.draw_first_n_pad(min_pad, max_pad);
+                let desired_pad = if emit_padding {
+                    self.draw_first_n_pad(min_pad, max_pad)
+                } else {
+                    0
+                };
                 let (chunk_len, pad_len) =
                     enforce_atomicity(buf.len(), desired_pad, max_write, pad_overhead, 0);
                 let chunk_len = if pad_len == 0 {
@@ -501,6 +585,7 @@ impl<G: PadRng> PadderEngine<G> {
                     max_write,
                     pad_overhead,
                     no_pad_limit,
+                    emit_padding,
                 )
             }
             DetectionState::TlsHandshake => {
@@ -515,7 +600,16 @@ impl<G: PadRng> PadderEngine<G> {
                         };
                     }
                 };
-                self.plan_tls_active(&cfg, false, 0, buf, max_write, pad_overhead, no_pad_limit)
+                self.plan_tls_active(
+                    &cfg,
+                    false,
+                    0,
+                    buf,
+                    max_write,
+                    pad_overhead,
+                    no_pad_limit,
+                    emit_padding,
+                )
             }
             DetectionState::TlsPostHandshake { app_writes_padded } => {
                 let cfg = match &self.mode {
@@ -537,11 +631,13 @@ impl<G: PadRng> PadderEngine<G> {
                     max_write,
                     pad_overhead,
                     no_pad_limit,
+                    emit_padding,
                 )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_probing(
         &mut self,
         cfg: &TlsDetectConfig,
@@ -550,6 +646,7 @@ impl<G: PadRng> PadderEngine<G> {
         max_write: usize,
         pad_overhead: usize,
         no_pad_limit: usize,
+        emit_padding: bool,
     ) -> WritePlan {
         let total_avail = self.probe_len + buf.len();
         let check_len = total_avail.min(TLS_RECORD_HEADER_LEN);
@@ -578,7 +675,11 @@ impl<G: PadRng> PadderEngine<G> {
 
         // Valid 5-byte TLS Handshake header detected!
         let (desired_chunk, split_applied) = self.choose_tls_chunk_len(cfg, total_avail);
-        let desired_pad = self.choose_handshake_pad(cfg, desired_chunk);
+        let desired_pad = if emit_padding {
+            self.choose_handshake_pad(cfg, desired_chunk)
+        } else {
+            0
+        };
         let (total_chunk, pad_len) =
             enforce_atomicity(desired_chunk, desired_pad, max_write, pad_overhead, self.probe_len);
         let total_chunk = if pad_len == 0 {
@@ -593,24 +694,14 @@ impl<G: PadRng> PadderEngine<G> {
         let probe_take = total_chunk.min(self.probe_len);
         let obs_probe = next_tracker.observe(&self.probe_buf[..probe_take]);
         let obs_buf = next_tracker.observe(&buf[..from_buf]);
-        let saw_app = obs_probe.saw_app_data || obs_buf.saw_app_data;
-        let desynced = obs_probe.desynced || obs_buf.desynced;
+        let combined_obs = obs_probe.merge(obs_buf);
 
-        let next_tls_writes = self.tls_writes_processed + 1;
-        let hit_cap = next_tls_writes >= cfg.max_padded_writes;
-
-        let next_state = if hit_cap {
-            DetectionState::Passthrough
-        } else if saw_app || desynced {
-            // Coalesced TLS 1.3 flight (ServerHello 0x16 + CCS 0x14 + Encrypted Cert 0x17):
-            // this chunk still carried Handshake (0x16), so post-handshake app writes start at 0.
-            DetectionState::TlsPostHandshake {
-                app_writes_padded: 0,
-            }
-        } else {
-            DetectionState::TlsHandshake
-        };
-
+        let next_state = compute_tls_next_state(
+            cfg,
+            self.state,
+            combined_obs,
+            self.tls_writes_processed + 1,
+        );
         let end_padding_after = next_state.is_passthrough();
 
         WritePlan::Emit {
@@ -631,13 +722,14 @@ impl<G: PadRng> PadderEngine<G> {
         &mut self,
         cfg: &TlsDetectConfig,
         in_post_handshake: bool,
-        app_writes_padded: usize,
+        _app_writes_padded: usize,
         buf: &[u8],
         max_write: usize,
         pad_overhead: usize,
         no_pad_limit: usize,
+        emit_padding: bool,
     ) -> WritePlan {
-        // Check if we already reached `post_handshake_app_writes == 0` when entering AppData.
+        // Check if `post_handshake_app_writes == 0` when entering AppData.
         if !in_post_handshake && cfg.post_handshake_app_writes == 0 {
             let mut peek_tracker = self.tls_tracker;
             let peek_obs = peek_tracker.observe(&buf[..buf.len().min(TLS_RECORD_HEADER_LEN)]);
@@ -646,18 +738,11 @@ impl<G: PadRng> PadderEngine<G> {
                 && !peek_obs.saw_ccs
             {
                 let from_buf = buf.len().min(no_pad_limit);
-                let mut next_tracker = self.tls_tracker;
-                let _ = next_tracker.observe(&buf[..from_buf]);
                 return WritePlan::Emit {
                     from_buf,
                     pad_len: 0,
                     end_padding_after: true,
-                    commit: CommitAction::TlsEmit {
-                        detected_now: false,
-                        split_applied: false,
-                        next_state: DetectionState::Passthrough,
-                        next_tracker,
-                    },
+                    commit: CommitAction::EnterPassthrough,
                 };
             }
         }
@@ -670,7 +755,9 @@ impl<G: PadRng> PadderEngine<G> {
         let obs = next_tracker.observe(&buf[..desired_chunk]);
         let is_handshake_like = !in_post_handshake && !obs.saw_app_data && !obs.desynced;
 
-        let desired_pad = if is_handshake_like {
+        let desired_pad = if !emit_padding {
+            0
+        } else if is_handshake_like {
             self.choose_handshake_pad(cfg, desired_chunk)
         } else {
             self.choose_app_pad(cfg)
@@ -688,40 +775,12 @@ impl<G: PadRng> PadderEngine<G> {
         let mut final_tracker = self.tls_tracker;
         let final_obs = final_tracker.observe(&buf[..chunk_len]);
 
-        let next_tls_writes = self.tls_writes_processed + 1;
-        let hit_cap = next_tls_writes >= cfg.max_padded_writes;
-
-        let next_state = if hit_cap {
-            DetectionState::Passthrough
-        } else if in_post_handshake {
-            let next_app = app_writes_padded + 1;
-            if next_app >= cfg.post_handshake_app_writes {
-                DetectionState::Passthrough
-            } else {
-                DetectionState::TlsPostHandshake {
-                    app_writes_padded: next_app,
-                }
-            }
-        } else if final_obs.saw_app_data || final_obs.desynced {
-            if final_obs.saw_handshake {
-                // Coalesced handshake + encrypted app data in one chunk: next write begins app count.
-                DetectionState::TlsPostHandshake {
-                    app_writes_padded: 0,
-                }
-            } else {
-                let next_app = 1;
-                if next_app >= cfg.post_handshake_app_writes {
-                    DetectionState::Passthrough
-                } else {
-                    DetectionState::TlsPostHandshake {
-                        app_writes_padded: next_app,
-                    }
-                }
-            }
-        } else {
-            DetectionState::TlsHandshake
-        };
-
+        let next_state = compute_tls_next_state(
+            cfg,
+            self.state,
+            final_obs,
+            self.tls_writes_processed + 1,
+        );
         let end_padding_after = next_state.is_passthrough();
 
         WritePlan::Emit {
@@ -757,6 +816,11 @@ impl<G: PadRng> PadderEngine<G> {
             CommitAction::StayPassthrough => {
                 self.stats.passthrough = true;
             }
+            CommitAction::EnterPassthrough => {
+                self.probe_len = 0;
+                self.state = DetectionState::Passthrough;
+                self.stats.passthrough = true;
+            }
             CommitAction::FirstNAdvance => {
                 if let DetectionState::FirstN { remaining } = self.state {
                     let next = remaining.saturating_sub(1);
@@ -786,6 +850,7 @@ impl<G: PadRng> PadderEngine<G> {
                 next_state,
                 next_tracker,
             } => {
+                let prev_state = self.state;
                 self.probe_len = 0;
                 self.tls_writes_processed += 1;
                 if detected_now {
@@ -795,20 +860,30 @@ impl<G: PadRng> PadderEngine<G> {
                     self.stats.burst_splits += 1;
                 }
                 // If the underlying sink performed a partial write smaller than planned,
-                // advance the TLS record tracker strictly over the bytes actually written.
-                if let Some(partial_slice) = actual_emitted_slice {
+                // advance BOTH `tls_tracker` AND `state` strictly over the bytes actually written!
+                let resolved_state = if let Some(partial_slice) = actual_emitted_slice {
                     let mut partial_tracker = if detected_now {
                         TlsRecordTracker::default()
                     } else {
                         self.tls_tracker
                     };
-                    let _ = partial_tracker.observe(partial_slice);
+                    let partial_obs = partial_tracker.observe(partial_slice);
                     self.tls_tracker = partial_tracker;
+                    match &self.mode {
+                        PadderMode::TlsDetect(cfg) => compute_tls_next_state(
+                            cfg,
+                            prev_state,
+                            partial_obs,
+                            self.tls_writes_processed,
+                        ),
+                        _ => next_state,
+                    }
                 } else {
                     self.tls_tracker = next_tracker;
-                }
-                self.state = next_state;
-                self.stats.passthrough = next_state.is_passthrough();
+                    next_state
+                };
+                self.state = resolved_state;
+                self.stats.passthrough = resolved_state.is_passthrough();
             }
         }
     }
@@ -1030,7 +1105,7 @@ mod tests {
 
         // 1. ClientHello (300 B) -> padded into 900..=1400 target band
         let ch = make_tls_record(0x16, 0x01, 295);
-        match engine.plan_write(&ch, ST_MAX_BODY, ST_OVERHEAD, false) {
+        match engine.plan_write(&ch, ST_MAX_BODY, ST_OVERHEAD, false, true) {
             WritePlan::Emit {
                 from_buf,
                 pad_len,
@@ -1054,7 +1129,7 @@ mod tests {
             pad_len,
             end_padding_after,
             commit,
-        } = engine.plan_write(&ccs, ST_MAX_BODY, ST_OVERHEAD, false)
+        } = engine.plan_write(&ccs, ST_MAX_BODY, ST_OVERHEAD, false, true)
         else {
             panic!("expected Emit");
         };
@@ -1072,7 +1147,7 @@ mod tests {
                 pad_len,
                 end_padding_after,
                 commit,
-            } = engine.plan_write(&app, ST_MAX_BODY, ST_OVERHEAD, false)
+            } = engine.plan_write(&app, ST_MAX_BODY, ST_OVERHEAD, false, true)
             else {
                 panic!("expected Emit");
             };
@@ -1085,7 +1160,7 @@ mod tests {
 
         // 6. Steady-state AppData -> pad_len == 0
         let WritePlan::Emit { pad_len, .. } =
-            engine.plan_write(&app, ST_MAX_BODY, ST_OVERHEAD, false)
+            engine.plan_write(&app, ST_MAX_BODY, ST_OVERHEAD, false, true)
         else {
             panic!("expected Emit");
         };
@@ -1108,7 +1183,7 @@ mod tests {
                 pad_len,
                 commit,
                 ..
-            } = engine.plan_write(&burst[offset..], ST_MAX_BODY, ST_OVERHEAD, false)
+            } = engine.plan_write(&burst[offset..], ST_MAX_BODY, ST_OVERHEAD, false, true)
             else {
                 panic!("expected Emit");
             };

@@ -54,6 +54,8 @@ use confluence_core::{
 use confluence_std_net::{NonCoreDatagramHandler, UdpReplySocket, UdpSocketMux};
 #[cfg(all(feature = "net", feature = "stream"))]
 use confluence_std_net::{SharedStreamDemuxListener, StreamSubListener};
+#[cfg(all(feature = "net", feature = "datagram"))]
+use confluence_std_util::opcodes::EXTENSION_HEADER_LEN;
 #[cfg(feature = "stream")]
 use confluence_std_util::opcodes::EXT_PAD_HEADER_LEN;
 #[cfg(any(feature = "stream", feature = "datagram"))]
@@ -271,7 +273,14 @@ impl DatagramReturnSink {
         match self {
             Self::Link(l) => l.caps(),
             #[cfg(feature = "net")]
-            Self::Udp { .. } => ChannelCaps::fixed(DATAGRAM_MTU, false),
+            Self::Udp { reply, .. } => {
+                let base = ChannelCaps::fixed(DATAGRAM_MTU.min(reply.base_mtu()), false);
+                if reply.extension_id().is_some() {
+                    base.with_overhead(EXTENSION_HEADER_LEN as u16)
+                } else {
+                    base
+                }
+            }
         }
     }
 

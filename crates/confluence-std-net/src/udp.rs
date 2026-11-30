@@ -634,6 +634,12 @@ impl UdpReplySocket {
         self.local_addr
     }
 
+    /// Returns the effective interface UDP payload base MTU of the shared physical socket.
+    #[must_use]
+    pub const fn base_mtu(&self) -> u16 {
+        self.base_mtu
+    }
+
     /// Returns the `0xFF` [`ExtensionId`] attached to this reply handle, if any.
     #[must_use]
     pub fn extension_id(&self) -> Option<ExtensionId> {

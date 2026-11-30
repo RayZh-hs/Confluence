@@ -1212,3 +1212,255 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
         );
     }
 }
+
+#[test]
+fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
+    use confluence_core::channel::{PadFrameKind, PadPolicy};
+    use confluence_std_transport::noise::NoiseDatagramLink;
+    use confluence_std_util::opcodes::{EXT_PAD_HEADER_LEN, EXT_PAD_OPCODE};
+    use confluence_std_util::pad::FixedPadPolicy;
+
+    let tr = TestRuntime::new();
+    let client_kp = LinkKeypair::generate();
+    let server_kp = LinkKeypair::generate();
+
+    // -------------------------------------------------------------------------
+    // 1. Concurrent MTU shrink (`MtuTooSmall`) peel-and-retry on alloc path:
+    //    `unpadded_noise_len <= bound` retries unpadded ciphertext ONCE with
+    //    the exact same `seq` & ciphertext (zero nonce reuse).
+    // -------------------------------------------------------------------------
+    let (mem_c, mem_l, _) = memory_datagram_channel(1400);
+    let insp_c = Arc::new(InspectCarrier::new(mem_c));
+    let insp_l = Arc::new(InspectListener::new(mem_l));
+    let carrier = NoiseLinkDatagramCarrier::new(
+        Arc::clone(&insp_c),
+        client_kp.clone(),
+        server_kp.public_key(),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    )
+    .with_ext_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(64))));
+    let listener = NoiseLinkDatagramListener::new(
+        Arc::clone(&insp_l),
+        server_kp.clone(),
+        PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    );
+
+    let c_slot = Arc::new(Mutex::new(None));
+    let s_slot = Arc::new(Mutex::new(None));
+    let cs = Arc::clone(&c_slot);
+    let ss = Arc::clone(&s_slot);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *ss.lock().unwrap() = Some(listener.accept_link().await.unwrap());
+    }));
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *cs.lock().unwrap() = Some(carrier.open_link(b"peel-alloc").await.unwrap());
+    }));
+    tr.drive_until_idle();
+
+    let c_link = c_slot.lock().unwrap().take().unwrap();
+    let s_link = s_slot.lock().unwrap().take().unwrap();
+    let c_state = insp_c.last_state();
+
+    let msg_alloc = b"peel-retry-alloc";
+    let unpadded_len = msg_alloc.len() + usize::from(NOISE_LINK_DATAGRAM_OVERHEAD); // 16 + 29 = 45 B
+    let before = c_state.lock().unwrap().sent_wire.len();
+    // Simulate concurrent shrink to 80 B: padded (45 + 64 = 109 B) fails, unpadded (45 B) fits!
+    c_state
+        .lock()
+        .unwrap()
+        .fail_next
+        .push_back(CoreError::MtuTooSmall(80));
+    c_link
+        .try_send(PacketBuf::from_payload(msg_alloc))
+        .expect("alloc path must peel 0xFE and succeed on unpadded retry");
+
+    let wires = c_state.lock().unwrap().sent_wire[before..].to_vec();
+    assert_eq!(wires.len(), 2, "must emit padded attempt + unpadded retry");
+    assert_eq!(wires[0][0], EXT_PAD_OPCODE);
+    assert_eq!(wires[1][0], NOISE_LINK_DATA);
+    assert_eq!(wires[1].len(), unpadded_len);
+    // Exact same sealed ciphertext & seq (zero nonce reuse)!
+    assert_eq!(
+        &wires[0][EXT_PAD_HEADER_LEN..EXT_PAD_HEADER_LEN + unpadded_len],
+        wires[1].as_slice()
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(s_link.recv()).unwrap().unwrap().payload(),
+        msg_alloc
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Concurrent MTU shrink peel-and-retry on IN-PLACE fast path + true
+    //    oversize rollback (`bound < unpadded_noise_len`).
+    // -------------------------------------------------------------------------
+    let (mem_c2, mem_l2, _) = memory_datagram_channel(1400);
+    let insp_c2 = Arc::new(InspectCarrier::new(mem_c2));
+    let insp_l2 = Arc::new(InspectListener::new(mem_l2));
+    let carrier2 = NoiseLinkDatagramCarrier::new(
+        Arc::clone(&insp_c2),
+        client_kp.clone(),
+        server_kp.public_key(),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    )
+    .with_ext_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(8))));
+    let listener2 = NoiseLinkDatagramListener::new(
+        Arc::clone(&insp_l2),
+        server_kp.clone(),
+        PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    );
+
+    let c2_slot = Arc::new(Mutex::new(None));
+    let s2_slot = Arc::new(Mutex::new(None));
+    let cs2 = Arc::clone(&c2_slot);
+    let ss2 = Arc::clone(&s2_slot);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *ss2.lock().unwrap() = Some(listener2.accept_link().await.unwrap());
+    }));
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *cs2.lock().unwrap() = Some(carrier2.open_link(b"peel-inplace").await.unwrap());
+    }));
+    tr.drive_until_idle();
+
+    let c2_link = c2_slot.lock().unwrap().take().unwrap();
+    let s2_link = s2_slot.lock().unwrap().take().unwrap();
+    let c2_state = insp_c2.last_state();
+
+    let msg_inplace = b"peel-retry-inplace";
+    let unpadded_inplace = msg_inplace.len() + usize::from(NOISE_LINK_DATAGRAM_OVERHEAD); // 18 + 29 = 47 B
+    let mut pkt_in = PacketBuf::with_capacity(64);
+    pkt_in.extend_tail(msg_inplace).unwrap();
+    assert!(pkt_in.tailroom() >= 16 + 8);
+    let before2 = c2_state.lock().unwrap().sent_wire.len();
+    // Padded (47 + 8 = 55 B) > 50, unpadded (47 B) <= 50!
+    c2_state
+        .lock()
+        .unwrap()
+        .fail_next
+        .push_back(CoreError::MtuTooSmall(50));
+    c2_link
+        .try_send(pkt_in)
+        .expect("in-place fast path must peel 0xFE and succeed on unpadded retry");
+
+    let wires2 = c2_state.lock().unwrap().sent_wire[before2..].to_vec();
+    assert_eq!(wires2.len(), 2);
+    assert_eq!(wires2[0][0], EXT_PAD_OPCODE);
+    assert_eq!(wires2[1][0], NOISE_LINK_DATA);
+    assert_eq!(wires2[1].len(), unpadded_inplace);
+    assert_eq!(
+        &wires2[0][EXT_PAD_HEADER_LEN..EXT_PAD_HEADER_LEN + unpadded_inplace],
+        wires2[1].as_slice()
+    );
+    assert_eq!(
+        tr.spawner.try_block_on(s2_link.recv()).unwrap().unwrap().payload(),
+        msg_inplace
+    );
+
+    // True oversize (`bound = 40 < unpadded 47 B`): NO retry, exact rollback, mapped MtuTooSmall(11)!
+    let mut pkt_over = PacketBuf::with_capacity(64);
+    pkt_over.extend_tail(msg_inplace).unwrap();
+    let h0 = pkt_over.headroom();
+    let t0 = pkt_over.tailroom();
+    let before3 = c2_state.lock().unwrap().sent_wire.len();
+    c2_state
+        .lock()
+        .unwrap()
+        .fail_next
+        .push_back(CoreError::MtuTooSmall(40));
+    let err = c2_link.try_send(pkt_over).unwrap_err();
+    assert_eq!(
+        err.error,
+        CoreError::MtuTooSmall(40 - NOISE_LINK_DATAGRAM_OVERHEAD)
+    );
+    assert_eq!(err.packet.payload(), msg_inplace);
+    assert_eq!(err.packet.headroom(), h0);
+    assert_eq!(err.packet.tailroom(), t0);
+    assert_eq!(
+        c2_state.lock().unwrap().sent_wire.len() - before3,
+        1,
+        "must not retry when unpadded packet already exceeds bound"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `rekey()` lock-freedom: re-entrant `PadPolicy::pad_len` querying
+    //    `current_tx_sid()` (which acquires `self.shared.tx`) MUST NOT deadlock!
+    // -------------------------------------------------------------------------
+    type LinkSlot =
+        Arc<Mutex<Option<Arc<NoiseDatagramLink<InspectLink<Arc<confluence_core::testing::MemoryDatagramLink>>>>>>>;
+    struct ReentrantSidPadPolicy {
+        link: LinkSlot,
+        observed_sid: Arc<Mutex<Option<u32>>>,
+    }
+    impl PadPolicy for ReentrantSidPadPolicy {
+        fn pad_len(&self, _kind: PadFrameKind, _frame_index: u64, _wire_len: usize) -> usize {
+            if let Some(link) = self.link.lock().unwrap().as_ref() {
+                // Acquires `self.shared.tx` internally — would deadlock if `rekey()` held `tx`!
+                *self.observed_sid.lock().unwrap() = Some(link.current_tx_sid());
+            }
+            32
+        }
+    }
+
+    let link_slot: LinkSlot = Arc::new(Mutex::new(None));
+    let observed_sid = Arc::new(Mutex::new(None));
+    let reentrant_pad: Arc<dyn PadPolicy> = Arc::new(ReentrantSidPadPolicy {
+        link: Arc::clone(&link_slot),
+        observed_sid: Arc::clone(&observed_sid),
+    });
+
+    let (mem_c3, mem_l3, _) = memory_datagram_channel(1400);
+    let insp_c3 = Arc::new(InspectCarrier::new(mem_c3));
+    let insp_l3 = Arc::new(InspectListener::new(mem_l3));
+    let carrier3 = NoiseLinkDatagramCarrier::new(
+        Arc::clone(&insp_c3),
+        client_kp.clone(),
+        server_kp.public_key(),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    )
+    .with_ext_pad_policy(Some(reentrant_pad));
+    let listener3 = NoiseLinkDatagramListener::new(
+        Arc::clone(&insp_l3),
+        server_kp.clone(),
+        PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
+        NoiseLinkConfig::default(),
+        tr.runtime.clone(),
+    );
+
+    let c3_slot = Arc::new(Mutex::new(None));
+    let s3_slot = Arc::new(Mutex::new(None));
+    let cs3 = Arc::clone(&c3_slot);
+    let ss3 = Arc::clone(&s3_slot);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *ss3.lock().unwrap() = Some(listener3.accept_link().await.unwrap());
+    }));
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        *cs3.lock().unwrap() = Some(carrier3.open_link(b"rekey-lock-free").await.unwrap());
+    }));
+    tr.drive_until_idle();
+
+    let c3_link = Arc::new(c3_slot.lock().unwrap().take().unwrap());
+    let s3_link = s3_slot.lock().unwrap().take().unwrap();
+    let old_sid = c3_link.current_tx_sid();
+    *link_slot.lock().unwrap() = Some(Arc::clone(&c3_link));
+
+    let new_sid = c3_link
+        .rekey()
+        .expect("rekey() must invoke PadPolicy::pad_len without holding tx lock");
+    assert_ne!(new_sid, old_sid);
+    assert_eq!(*observed_sid.lock().unwrap(), Some(old_sid));
+
+    c3_link
+        .try_send(PacketBuf::from_payload(b"post-lockfree-rekey"))
+        .unwrap();
+    assert_eq!(
+        tr.spawner.try_block_on(s3_link.recv()).unwrap().unwrap().payload(),
+        b"post-lockfree-rekey"
+    );
+    assert_eq!(s3_link.current_rx_sid(), new_sid);
+}

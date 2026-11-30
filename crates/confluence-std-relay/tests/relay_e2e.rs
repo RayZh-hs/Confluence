@@ -2751,4 +2751,95 @@ mod net_loopback_tests {
         b_udp2.shutdown();
         a_udp.shutdown();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn net_attach_udp_mux_max_ext_pad_respects_extension_prefix_overhead() {
+        use confluence_core::auth::AuthExtensions;
+        use confluence_core::channel::PadPolicy;
+        use confluence_core::constants::DATAGRAM_MTU;
+        use confluence_core::handler::DatagramTransitHandler;
+        use confluence_std_relay::{RELAY_DG_FORWARD_HEADER_LEN, RelayClientDatagramLink};
+        use confluence_std_util::opcodes::EXTENSION_HEADER_LEN;
+        use confluence_std_util::pad::FixedPadPolicy;
+
+        let rt = tokio_runtime(tokio::runtime::Handle::current());
+        let udp_cfg = UdpConfig::default().with_base_mtu(DATAGRAM_MTU);
+
+        let srv_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr: SocketAddr = srv_sock.local_addr().unwrap();
+        let srv_mux = UdpSocketMux::from_socket(srv_sock, udp_cfg, rt.clone()).unwrap();
+
+        let max_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(2048));
+        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+            .with_authorizer(Arc::new(AllowAllAuthorizer))
+            .with_pad_policy(Some(Arc::clone(&max_pad)))
+            .build()
+            .unwrap();
+        // Force 2-RTT `RELAY_CHALLENGE` + `RELAY_REGISTER_OK` under maximum requested padding!
+        relay.set_under_load(Some(true));
+        relay.attach_udp_mux(&srv_mux).unwrap();
+
+        let cli_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_mux = UdpSocketMux::from_socket(cli_sock, udp_cfg, rt.clone()).unwrap();
+        let cli_sub = Arc::new(client_udp_sub_mux(&cli_mux).unwrap());
+
+        let cli_kp = RelayKeypair::generate();
+        let cli_target = cli_kp.scope_kid().to_string();
+        let udp_loc = format_socket_addr_locator(srv_addr);
+
+        let dg_link = RelayClientDatagramLink::start(
+            cli_sub,
+            RelayClientDatagramConfig::new(
+                udp_loc,
+                relay.public_key(),
+                cli_kp,
+                Arc::new(EmptyCredentials),
+                rt.clone(),
+            )
+            .with_pad_policy(Some(max_pad))
+            .with_keepalive_interval(Duration::from_millis(120))
+            .with_startup(RelayStartup::Strict),
+        )
+        .await
+        .expect("max-padded registration over attach_udp_mux must never exceed DATAGRAM_MTU");
+
+        // Wait for at least one padded keepalive + server keepalive ACK round-trip!
+        tokio::time::sleep(Duration::from_millis(280)).await;
+
+        assert_eq!(relay.stats().active_datagram_targets, 1);
+        assert!(
+            relay.stats().cookie_challenges_total >= 1,
+            "under-load RELAY_CHALLENGE must have been issued and received"
+        );
+        assert_eq!(
+            cli_mux.stats().oversized_drops_total,
+            0,
+            "client UdpSocketMux (base_mtu=DATAGRAM_MTU) must drop ZERO server replies"
+        );
+        assert_eq!(
+            srv_mux.stats().oversized_drops_total,
+            0,
+            "server UdpSocketMux (base_mtu=DATAGRAM_MTU) must drop ZERO client control packets"
+        );
+
+        // Verify `RelayMuxLink::caps().mtu()` accounts for BOTH the 9 B extension prefix
+        // (`EXTENSION_HEADER_LEN`) AND the 5 B `RELAY_DG_FORWARD_HEADER_LEN`!
+        let dg_transit = relay.datagram_transit_handler();
+        let mux_link = DatagramTransitHandler::open(
+            &dg_transit,
+            &cli_target,
+            SessionAuth::new(ScopeKeypair::generate().public_key(), AuthExtensions::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mux_link.caps().mtu(),
+            DATAGRAM_MTU - EXTENSION_HEADER_LEN as u16 - RELAY_DG_FORWARD_HEADER_LEN as u16
+        );
+
+        dg_link.deregister().await.unwrap();
+        relay.shutdown();
+        srv_mux.shutdown();
+        cli_mux.shutdown();
+    }
 }

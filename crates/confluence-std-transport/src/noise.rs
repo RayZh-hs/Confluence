@@ -893,13 +893,13 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
             &key_snapshot,
             &[REKEY_KIND_KEEPALIVE],
         )?;
-        let pkt = maybe_wrap_dg_control(
-            pkt,
-            self.shared.ext_pad.as_ref(),
-            PadFrameKind::HopControl,
-            self.shared.inner.caps().mtu(),
-        );
-        self.shared.inner.try_send(pkt).map_err(|e| e.error)
+        let inner_mtu = self.shared.inner.caps().mtu();
+        let pad_len = self
+            .shared
+            .ext_pad
+            .as_ref()
+            .and_then(|ext| ext.next_datagram_pad_len(PadFrameKind::HopControl, pkt.len(), inner_mtu));
+        try_send_wrapped_dg_control(&self.shared.inner, pkt, pad_len, inner_mtu)
     }
 
     /// Initiates a forward-secret `sid:4B` TX key rotation by transmitting an authenticated
@@ -915,6 +915,15 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         let mut salt = Zeroizing::new([0u8; REKEY_SALT_LEN]);
         OsRng.fill_bytes(&mut *salt);
 
+        // Compute `EXT_PAD` length BEFORE locking `self.shared.tx` so a custom `PadPolicy`
+        // querying link state (e.g. `current_tx_sid()`) can never deadlock (zero-internal-locks
+        // `PadPolicy` contract).
+        const REKEY_WIRE_LEN: usize = DG_HEADER_LEN + REKEY_ROTATE_BODY_LEN + TAG_LEN;
+        let inner_mtu = self.shared.inner.caps().mtu();
+        let pad_len = self.shared.ext_pad.as_ref().and_then(|ext| {
+            ext.next_datagram_pad_len(PadFrameKind::HopControl, REKEY_WIRE_LEN, inner_mtu)
+        });
+
         let mut tx = lock_unpoisoned(&self.shared.tx);
         let old_sid = tx.sid;
         let next_sid = random_nonzero_sid(Some(old_sid));
@@ -926,17 +935,12 @@ impl<D: DatagramLink> NoiseDatagramLink<D> {
         body[5..37].copy_from_slice(&*salt);
 
         let pkt = seal_control_frame(NOISE_LINK_REKEY, old_sid, seq, &tx.key, &*body)?;
-        let pkt = maybe_wrap_dg_control(
-            pkt,
-            self.shared.ext_pad.as_ref(),
-            PadFrameKind::HopControl,
-            self.shared.inner.caps().mtu(),
-        );
+        debug_assert_eq!(pkt.len(), REKEY_WIRE_LEN);
         let next_key = Zeroizing::new(derive_rekey_key(&tx.key, next_sid, &salt));
 
         // Send under current epoch before switching TX state so a WouldBlock leaves TX epoch
         // intact while NEVER reusing the consumed `seq` nonce.
-        self.shared.inner.try_send(pkt).map_err(|e| e.error)?;
+        try_send_wrapped_dg_control(&self.shared.inner, pkt, pad_len, inner_mtu)?;
 
         tx.sid = next_sid;
         tx.key = next_key;
@@ -1049,6 +1053,46 @@ fn maybe_wrap_dg_control(
     wrap_ext_datagram_pad_alloc(pkt.payload(), pad_len, inner_mtu).unwrap_or(pkt)
 }
 
+fn try_send_wrapped_dg_control<D: DatagramLink>(
+    inner: &D,
+    mut pkt: PacketBuf,
+    pad_len: Option<usize>,
+    inner_mtu: u16,
+) -> Result<(), CoreError> {
+    let unpadded_len = pkt.len();
+    if let Some(pad_len) = pad_len {
+        if pkt.headroom() >= EXT_PAD_HEADER_LEN && pkt.tailroom() >= pad_len {
+            if let Ok(effective_pad) = wrap_ext_datagram_pad(&mut pkt, pad_len, inner_mtu) {
+                return match inner.try_send(pkt) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError {
+                        error: CoreError::MtuTooSmall(bound),
+                        packet: mut returned,
+                    }) if unpadded_len <= usize::from(bound) => {
+                        let _ = returned.strip_header(EXT_PAD_HEADER_LEN);
+                        let _ = returned.strip_tail(effective_pad);
+                        inner.try_send(returned).map_err(|e| e.error)
+                    }
+                    Err(e) => Err(e.error),
+                };
+            }
+        }
+        if let Ok(padded_pkt) = wrap_ext_datagram_pad_alloc(pkt.payload(), pad_len, inner_mtu) {
+            return match inner.try_send(padded_pkt) {
+                Ok(()) => Ok(()),
+                Err(TrySendError {
+                    error: CoreError::MtuTooSmall(bound),
+                    ..
+                }) if unpadded_len <= usize::from(bound) => {
+                    inner.try_send(pkt).map_err(|e| e.error)
+                }
+                Err(e) => Err(e.error),
+            };
+        }
+    }
+    inner.try_send(pkt).map_err(|e| e.error)
+}
+
 fn seal_control_frame(
     opcode: u8,
     sid: u32,
@@ -1142,12 +1186,11 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
             return Err(TrySendError::new(CoreError::InvalidParameter, packet));
         }
 
+        let unpadded_noise_len = packet.len();
         let inner_mtu = self.shared.inner.caps().mtu();
-        let pad_len = self
-            .shared
-            .ext_pad
-            .as_ref()
-            .and_then(|ext| ext.next_datagram_pad_len(PadFrameKind::Data, packet.len(), inner_mtu));
+        let pad_len = self.shared.ext_pad.as_ref().and_then(|ext| {
+            ext.next_datagram_pad_len(PadFrameKind::Data, unpadded_noise_len, inner_mtu)
+        });
 
         let rollback = |mut pkt: PacketBuf, error: CoreError| -> TrySendError {
             // Roll back framing and decrypt in place so `payload()`, `headroom()`, and
@@ -1180,6 +1223,19 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                         Err(TrySendError { error, mut packet }) => {
                             let _ = packet.strip_header(EXT_PAD_HEADER_LEN);
                             let _ = packet.strip_tail(effective_pad);
+                            // Mirror PR-0012: on concurrent MTU shrink (`MtuTooSmall(bound)`) where
+                            // the unpadded ciphertext still fits inside `bound`, peel `0xFE` and
+                            // retry once with the exact same sealed packet (zero nonce reuse).
+                            if let CoreError::MtuTooSmall(bound) = error {
+                                if unpadded_noise_len <= usize::from(bound) {
+                                    return match self.shared.inner.try_send(packet) {
+                                        Ok(()) => Ok(()),
+                                        Err(TrySendError { error, packet }) => {
+                                            Err(rollback(packet, error))
+                                        }
+                                    };
+                                }
+                            }
                             Err(rollback(packet, error))
                         }
                     };
@@ -1189,7 +1245,19 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
             {
                 return match self.shared.inner.try_send(padded_pkt) {
                     Ok(()) => Ok(()),
-                    Err(TrySendError { error, .. }) => Err(rollback(packet, error)),
+                    Err(TrySendError { error, .. }) => {
+                        if let CoreError::MtuTooSmall(bound) = error {
+                            if unpadded_noise_len <= usize::from(bound) {
+                                return match self.shared.inner.try_send(packet) {
+                                    Ok(()) => Ok(()),
+                                    Err(TrySendError { error, packet }) => {
+                                        Err(rollback(packet, error))
+                                    }
+                                };
+                            }
+                        }
+                        Err(rollback(packet, error))
+                    }
                 };
             }
         }

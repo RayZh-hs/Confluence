@@ -7,7 +7,7 @@
 use core::fmt;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
-use core::task::Poll;
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -755,19 +755,47 @@ impl SignalFlag {
     }
 }
 
+fn is_ingress_closed(ingress: &DatagramIngress) -> bool {
+    let mut fut = pin!(ingress.closed());
+    let mut cx = Context::from_waker(Waker::noop());
+    fut.as_mut().poll(&mut cx).is_ready()
+}
+
 /// Drives any Seam 1 [`confluence_core::channel::DatagramListener`] on `node` directly via
 /// `accept_link()` + `node.attach_datagram(link)`, janitor-tracking [`DatagramIngress`] handles
 /// on `runtime.clock` (rather than discarding them via `Node::serve_datagram_listener`).
 ///
 /// Supports two-phase graceful shutdown:
-/// - `stop_accepting()` halts admitting new links while keeping the janitor/links alive so Core's
+/// - `stop_accepting()` halts admitting new links while keeping active links alive so Core's
 ///   close frames flush during drain;
-/// - `stop()` detaches any remaining [`DatagramIngress`] handles and awaits `ingress.closed()`.
+/// - `stop()` (or dropping the final [`ListenerHandle`] clone) detaches all remaining
+///   [`DatagramIngress`] handles up front without blocking on shared ports carrying active
+///   outbound circuits, drops the listener, and exits cleanly.
 pub fn spawn_tracked_datagram_listener<L>(
     node: &Arc<Node>,
     listener: L,
     runtime: &Runtime,
     provisional_ttl: Duration,
+) -> ListenerHandle
+where
+    L: confluence_core::channel::DatagramListener,
+{
+    spawn_tracked_datagram_listener_inner(
+        node,
+        listener,
+        runtime,
+        provisional_ttl,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn spawn_tracked_datagram_listener_inner<L>(
+    node: &Arc<Node>,
+    listener: L,
+    runtime: &Runtime,
+    provisional_ttl: Duration,
+    #[cfg(test)] tracked_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> ListenerHandle
 where
     L: confluence_core::channel::DatagramListener,
@@ -783,6 +811,14 @@ where
     let task_stopped = Arc::clone(&stopped);
 
     runtime.spawner.spawn(Box::pin(async move {
+        struct StopGuard(Arc<SignalFlag>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.trigger();
+            }
+        }
+        let _stop_guard = StopGuard(task_stopped);
+
         struct Entry {
             _link_id: LinkId,
             ingress: DatagramIngress,
@@ -790,16 +826,81 @@ where
         }
 
         let mut tracked: Vec<Entry> = Vec::new();
-        let sweep_interval = Duration::from_millis(25);
+        let sweep_interval =
+            provisional_ttl.clamp(Duration::from_millis(1), Duration::from_millis(25));
+        let mut next_sweep = clock.now().saturating_add(sweep_interval);
+
+        let sweep_tracked = |tracked: &mut Vec<Entry>, now: MonotonicTime| {
+            let mut idx = 0usize;
+            while idx < tracked.len() {
+                if is_ingress_closed(&tracked[idx].ingress) {
+                    tracked.swap_remove(idx);
+                    continue;
+                }
+                let status = tracked[idx].ingress.admission();
+                let expired_provisional = matches!(
+                    status,
+                    DatagramAdmission::Idle | DatagramAdmission::Rejected
+                ) && now.saturating_duration_since(tracked[idx].created_at)
+                    >= provisional_ttl;
+
+                if expired_provisional {
+                    let entry = tracked.swap_remove(idx);
+                    entry.ingress.detach();
+                } else {
+                    idx += 1;
+                }
+            }
+            #[cfg(test)]
+            if let Some(ref counter) = tracked_count {
+                counter.store(tracked.len(), Ordering::Release);
+            }
+        };
 
         loop {
-            if task_stop_all.is_triggered() {
+            if task_stop_all.is_triggered() || weak_node.upgrade().is_none() {
                 break;
             }
 
+            let now = clock.now();
+            if now >= next_sweep {
+                sweep_tracked(&mut tracked, now);
+                next_sweep = now.saturating_add(sweep_interval);
+            }
+
             if task_stop_accepting.is_triggered() {
-                task_stop_all.wait().await;
-                break;
+                enum DrainEvent {
+                    StopAll,
+                    Sweep,
+                }
+
+                let evt = {
+                    let mut stop_all_fut = pin!(task_stop_all.wait());
+                    let mut sleep_fut = pin!(clock.sleep_until(next_sweep));
+                    poll_fn(|cx| {
+                        if stop_all_fut.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(DrainEvent::StopAll);
+                        }
+                        if sleep_fut.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(DrainEvent::Sweep);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+
+                match evt {
+                    DrainEvent::StopAll => break,
+                    DrainEvent::Sweep => {
+                        if weak_node.upgrade().is_none() {
+                            break;
+                        }
+                        let sweep_now = clock.now();
+                        sweep_tracked(&mut tracked, sweep_now);
+                        next_sweep = sweep_now.saturating_add(sweep_interval);
+                        continue;
+                    }
+                }
             }
 
             // Race accept_link against stop_accepting, stop_all, and periodic janitor sweep.
@@ -814,7 +915,7 @@ where
                 let mut accept_fut = pin!(listener.accept_link());
                 let mut stop_acc_fut = pin!(task_stop_accepting.wait());
                 let mut stop_all_fut = pin!(task_stop_all.wait());
-                let mut sleep_fut = pin!(clock.sleep(sweep_interval));
+                let mut sleep_fut = pin!(clock.sleep_until(next_sweep));
                 poll_fn(|cx| {
                     if stop_all_fut.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Event::StopAll);
@@ -835,10 +936,7 @@ where
 
             match evt {
                 Event::StopAll => break,
-                Event::StopAccept => {
-                    task_stop_all.wait().await;
-                    break;
-                }
+                Event::StopAccept => continue,
                 Event::Accepted(Ok(link)) => {
                     let link_id = link.link_id();
                     let Some(node) = weak_node.upgrade() else {
@@ -850,39 +948,37 @@ where
                             ingress,
                             created_at: clock.now(),
                         });
+                        #[cfg(test)]
+                        if let Some(ref counter) = tracked_count {
+                            counter.store(tracked.len(), Ordering::Release);
+                        }
                     }
                 }
                 Event::Accepted(Err(_)) => {
                     break;
                 }
-                Event::Sweep => {}
-            }
-
-            let now = clock.now();
-            let mut idx = 0usize;
-            while idx < tracked.len() {
-                let status = tracked[idx].ingress.admission();
-                let expired_provisional =
-                    matches!(
-                        status,
-                        DatagramAdmission::Idle | DatagramAdmission::Rejected
-                    ) && now.saturating_duration_since(tracked[idx].created_at) >= provisional_ttl;
-
-                if expired_provisional {
-                    let entry = tracked.swap_remove(idx);
-                    entry.ingress.detach();
-                    let _ = entry.ingress.closed().await;
-                } else {
-                    idx += 1;
+                Event::Sweep => {
+                    if weak_node.upgrade().is_none() {
+                        break;
+                    }
+                    let sweep_now = clock.now();
+                    sweep_tracked(&mut tracked, sweep_now);
+                    next_sweep = sweep_now.saturating_add(sweep_interval);
                 }
             }
         }
 
+        // Detach all remaining inbound attachments up front without blocking on `closed().await`,
+        // because shared `DatagramPort`s with active outbound circuits remain alive until those
+        // outbound sessions close.
         for entry in tracked {
             entry.ingress.detach();
-            let _ = entry.ingress.closed().await;
         }
-        task_stopped.trigger();
+        #[cfg(test)]
+        if let Some(ref counter) = tracked_count {
+            counter.store(0, Ordering::Release);
+        }
+        drop(listener);
     }));
 
     let sa = Arc::clone(&stop_accepting);
@@ -1071,17 +1167,33 @@ impl DatagramCarrier for SharedDatagramCarrier {
     }
 }
 
+struct ListenerInner {
+    stop_accepting_fn: Box<dyn Fn() + Send + Sync>,
+    stop_fn: Box<dyn Fn() + Send + Sync>,
+    wait_stopped_fn: Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+    is_stopped_fn: Box<dyn Fn() -> bool + Send + Sync>,
+    stop_invoked: AtomicBool,
+}
+
+impl Drop for ListenerInner {
+    fn drop(&mut self) {
+        if !self.stop_invoked.swap(true, Ordering::AcqRel) {
+            (self.stop_fn)();
+        }
+    }
+}
+
 /// Stoppable handle for a running Stream or Datagram listener loop.
 ///
 /// Separates [`Self::stop_accepting`] (keeping active UDP RX/TX pumps and links alive while
 /// `Node::begin_shutdown_all()` flushes `ST_FIN`/`DG_CLOSE` frames) from [`Self::stop`] (hard
 /// stop after drain or deadline).
+///
+/// Dropping the final clone of a [`ListenerHandle`] automatically invokes [`Self::stop`] if it has
+/// not already been called, preventing leaked background listener tasks and file descriptors.
 #[derive(Clone)]
 pub struct ListenerHandle {
-    stop_accepting_fn: Arc<dyn Fn() + Send + Sync>,
-    stop_fn: Arc<dyn Fn() + Send + Sync>,
-    wait_stopped_fn: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
-    is_stopped_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    inner: Arc<ListenerInner>,
 }
 
 impl ListenerHandle {
@@ -1100,10 +1212,13 @@ impl ListenerHandle {
         IS: Fn() -> bool + Send + Sync + 'static,
     {
         Self {
-            stop_accepting_fn: Arc::new(stop_accepting),
-            stop_fn: Arc::new(stop),
-            wait_stopped_fn: Arc::new(wait_stopped),
-            is_stopped_fn: Arc::new(is_stopped),
+            inner: Arc::new(ListenerInner {
+                stop_accepting_fn: Box::new(stop_accepting),
+                stop_fn: Box::new(stop),
+                wait_stopped_fn: Box::new(wait_stopped),
+                is_stopped_fn: Box::new(is_stopped),
+                stop_invoked: AtomicBool::new(false),
+            }),
         }
     }
 
@@ -1124,44 +1239,45 @@ impl ListenerHandle {
         let flag_stop = Arc::clone(&stopped_flag);
         let flag_query = Arc::clone(&stopped_flag);
 
-        Self {
-            stop_accepting_fn: Arc::new(move || serve_acc.stop_accepting()),
-            stop_fn: Arc::new(move || {
+        Self::from_callbacks(
+            move || serve_acc.stop_accepting(),
+            move || {
                 flag_stop.store(true, Ordering::Release);
                 serve_stop.stop();
                 mux_stop.shutdown();
-            }),
-            wait_stopped_fn: Arc::new(move || {
+            },
+            move || {
                 let s = serve_wait.clone();
                 let m = mux_wait.clone();
                 Box::pin(async move {
                     s.wait_stopped().await;
                     m.wait_stopped().await;
                 })
-            }),
-            is_stopped_fn: Arc::new(move || flag_query.load(Ordering::Acquire)),
-        }
+            },
+            move || flag_query.load(Ordering::Acquire),
+        )
     }
 
     /// Stops accepting new connections/peers while preserving active data pumps for drain.
     pub fn stop_accepting(&self) {
-        (self.stop_accepting_fn)();
+        (self.inner.stop_accepting_fn)();
     }
 
     /// Hard-stops the listener and any underlying socket pump.
     pub fn stop(&self) {
-        (self.stop_fn)();
+        self.inner.stop_invoked.store(true, Ordering::Release);
+        (self.inner.stop_fn)();
     }
 
     /// Waits until the listener loop has completely exited.
     pub async fn wait_stopped(&self) {
-        (self.wait_stopped_fn)().await;
+        (self.inner.wait_stopped_fn)().await;
     }
 
     /// Returns `true` once [`Self::stop`] has been requested.
     #[must_use]
     pub fn is_stop_requested(&self) -> bool {
-        (self.is_stopped_fn)()
+        (self.inner.is_stopped_fn)()
     }
 }
 
@@ -1943,15 +2059,11 @@ impl OriginForwardHandle {
         let bound = Arc::new(bound);
         let b_shut = Arc::clone(&bound);
         let b_wait = Arc::clone(&bound);
-        let b_stats = Arc::clone(&bound);
-        let shut_flag = Arc::new(AtomicBool::new(false));
-        let flag_shut = Arc::clone(&shut_flag);
-        let flag_drained = Arc::clone(&shut_flag);
+        let b_drained = Arc::clone(&bound);
         Self {
             name: name.into(),
             scope_name: scope_name.into(),
             shutdown_fn: Arc::new(move || {
-                flag_shut.store(true, Ordering::Release);
                 b_shut.shutdown();
             }),
             wait_drained_fn: Arc::new(move || {
@@ -1960,9 +2072,7 @@ impl OriginForwardHandle {
                     b.wait_drained().await;
                 })
             }),
-            is_drained_fn: Arc::new(move || {
-                flag_drained.load(Ordering::Acquire) && b_stats.stats().active_flows == 0
-            }),
+            is_drained_fn: Arc::new(move || b_drained.is_drained()),
         }
     }
 
@@ -3202,4 +3312,355 @@ pub(crate) fn check_unique_scope_identity(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use confluence_core::auth::{AuthDenied, AuthRequest, Authorizer, Lease};
+    use confluence_core::channel::{DatagramLinkExt, DatagramListener, MtuWatch};
+    use confluence_core::constants::DATAGRAM_MIN_MTU;
+    use confluence_core::path::ExplicitPath;
+    use confluence_core::testing::{
+        MemoryDatagramLink, MemoryDatagramPair, TestRuntime, memory_datagram_channel,
+    };
+    use confluence_core::{ScopeInstance, ScopeKeypair};
+
+    struct AllowAllAuth;
+    impl Authorizer for AllowAllAuth {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            Box::pin(async { Ok(Lease::new(Duration::from_secs(60))) })
+        }
+    }
+
+    struct EchoDgEndpoint {
+        runtime: Runtime,
+    }
+    impl DatagramEndpointHandler for EchoDgEndpoint {
+        fn open(
+            &self,
+            _auth: confluence_core::auth::SessionAuth,
+            _payload_mtu: MtuWatch,
+        ) -> BoxFuture<'_, Result<Arc<dyn DatagramLink>, CoreError>> {
+            Box::pin(async {
+                let pair = MemoryDatagramPair::pair(1500);
+                let b = Arc::clone(&pair.b);
+                self.runtime.spawner.spawn(Box::pin(async move {
+                    while let Ok(pkt) = b.recv().await {
+                        if b.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Ok(pair.a as Arc<dyn DatagramLink>)
+            })
+        }
+    }
+
+    struct FixedLinkCarrier {
+        link: Arc<MemoryDatagramLink>,
+    }
+    impl DatagramCarrier for FixedLinkCarrier {
+        type Link = Arc<MemoryDatagramLink>;
+
+        fn caps(&self) -> ChannelCaps {
+            ChannelCaps::fixed(1500, false)
+        }
+
+        fn open_link<'a>(
+            &'a self,
+            _locator: &'a [u8],
+        ) -> impl Future<Output = Result<Self::Link, CoreError>> + Send + 'a {
+            let link = Arc::clone(&self.link);
+            async move { Ok(link) }
+        }
+    }
+
+    struct ChannelDgListener {
+        rx: Mutex<tokio::sync::mpsc::UnboundedReceiver<Arc<MemoryDatagramLink>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for ChannelDgListener {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl DatagramListener for ChannelDgListener {
+        type Link = Arc<MemoryDatagramLink>;
+
+        async fn accept_link(&self) -> Result<Self::Link, CoreError> {
+            poll_fn(|cx| self.rx.lock().poll_recv(cx))
+                .await
+                .ok_or(CoreError::Closed)
+        }
+    }
+
+    #[test]
+    fn se03_tracked_datagram_listener_shared_port_no_deadlock_on_evict_or_stop() {
+        let tr = TestRuntime::new();
+
+        // Destination node hosting an echo datagram endpoint.
+        let dest_kp = ScopeKeypair::generate();
+        let dest_pk = dest_kp.public_key();
+        let dest_node = Node::builder(tr.runtime.clone()).build();
+        let dest_scope = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuth))
+            .build();
+        dest_node.add_scope(Arc::clone(&dest_scope)).unwrap();
+        let _dest_guard = dest_scope
+            .publish_datagram_endpoint(
+                "echo",
+                DATAGRAM_MIN_MTU,
+                Arc::new(EchoDgEndpoint {
+                    runtime: tr.runtime.clone(),
+                }),
+            )
+            .unwrap();
+
+        // Origin/shared node with an outbound circuit on `shared_pair.a`.
+        let shared_pair = MemoryDatagramPair::pair(1500);
+        let _dest_ingress = dest_node
+            .attach_datagram(Arc::clone(&shared_pair.b))
+            .unwrap();
+
+        let node = Node::builder(tr.runtime.clone()).build();
+        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuth))
+            .build();
+        scope
+            .register_datagram_carrier(
+                "shared",
+                FixedLinkCarrier {
+                    link: Arc::clone(&shared_pair.a),
+                },
+            )
+            .unwrap();
+        node.add_scope(Arc::clone(&scope)).unwrap();
+
+        let path = ExplicitPath::direct(1, "shared", b"dest".to_vec());
+        let session = tr
+            .spawner
+            .try_block_on(scope.dial_datagram_via(dest_pk, "echo", DATAGRAM_MIN_MTU, path))
+            .unwrap()
+            .unwrap();
+
+        // Verify the outbound session works on `shared_pair.a` (`outbound_refs > 0`).
+        tr.spawner
+            .try_block_on(session.send_wait(PacketBuf::from_payload(b"before-evict")))
+            .unwrap()
+            .unwrap();
+        let reply = tr.spawner.try_block_on(session.recv()).unwrap().unwrap();
+        assert_eq!(reply.payload(), b"before-evict");
+        assert_eq!(node.stats().active_datagram_ports, 1);
+
+        // Now attach the exact same `shared_pair.a` (same LinkId!) inbound via
+        // `spawn_tracked_datagram_listener`. Because no inbound setup arrives on it, its
+        // admission stays `Idle`, while Core keeps the port open for the outbound session.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener_dropped = Arc::new(AtomicBool::new(false));
+        let tracked_count = Arc::new(AtomicUsize::new(0));
+        let listener = ChannelDgListener {
+            rx: Mutex::new(rx),
+            dropped: Arc::clone(&listener_dropped),
+        };
+        let handle = spawn_tracked_datagram_listener_inner(
+            &node,
+            listener,
+            &tr.runtime,
+            Duration::from_secs(2),
+            Some(Arc::clone(&tracked_count)),
+        );
+
+        tx.send(Arc::clone(&shared_pair.a)).unwrap();
+        tr.drive_until_idle();
+        assert_eq!(tracked_count.load(Ordering::Acquire), 1);
+
+        // Advance virtual clock past `provisional_ttl`: eviction must detach inbound ownership
+        // WITHOUT blocking the accept loop on `closed().await`.
+        tr.advance_and_drive(Duration::from_secs(3));
+        assert_eq!(tracked_count.load(Ordering::Acquire), 0);
+        assert_eq!(node.stats().active_datagram_ports, 1);
+
+        // Accept loop MUST still be live and accept a brand-new link immediately!
+        let peer2 = MemoryDatagramPair::pair(1500);
+        tx.send(Arc::clone(&peer2.a)).unwrap();
+        tr.drive_until_idle();
+        assert_eq!(tracked_count.load(Ordering::Acquire), 1);
+        assert_eq!(node.stats().active_datagram_ports, 2);
+
+        // Also re-track the shared port so a shared port with `outbound_refs > 0` is present at
+        // shutdown time, then verify `stop()` + `wait_stopped()` completes immediately!
+        tx.send(Arc::clone(&shared_pair.a)).unwrap();
+        tr.drive_until_idle();
+        assert_eq!(tracked_count.load(Ordering::Acquire), 2);
+
+        handle.stop();
+        tr.drive_until_idle();
+        tr.spawner.try_block_on(handle.wait_stopped()).unwrap();
+        assert!(listener_dropped.load(Ordering::Acquire));
+        assert_eq!(tracked_count.load(Ordering::Acquire), 0);
+
+        // Active outbound session on the shared port MUST remain completely intact!
+        tr.spawner
+            .try_block_on(session.send_wait(PacketBuf::from_payload(b"after-stop")))
+            .unwrap()
+            .unwrap();
+        let reply2 = tr.spawner.try_block_on(session.recv()).unwrap().unwrap();
+        assert_eq!(reply2.payload(), b"after-stop");
+    }
+
+    #[test]
+    fn se03_tracked_datagram_listener_prunes_closed_admitted_entries_under_churn() {
+        let tr = TestRuntime::new();
+
+        let server_kp = ScopeKeypair::generate();
+        let server_pk = server_kp.public_key();
+        let server_node = Node::builder(tr.runtime.clone()).build();
+        let server_scope = ScopeInstance::builder(server_kp, tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAllAuth))
+            .build();
+        server_node.add_scope(Arc::clone(&server_scope)).unwrap();
+        let _guard = server_scope
+            .publish_datagram_endpoint(
+                "echo",
+                DATAGRAM_MIN_MTU,
+                Arc::new(EchoDgEndpoint {
+                    runtime: tr.runtime.clone(),
+                }),
+            )
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener_dropped = Arc::new(AtomicBool::new(false));
+        let tracked_count = Arc::new(AtomicUsize::new(0));
+        let handle = spawn_tracked_datagram_listener_inner(
+            &server_node,
+            ChannelDgListener {
+                rx: Mutex::new(rx),
+                dropped: Arc::clone(&listener_dropped),
+            },
+            &tr.runtime,
+            Duration::from_secs(30),
+            Some(Arc::clone(&tracked_count)),
+        );
+
+        // Churn 20 distinct `Admitted` links that establish sessions and then close their
+        // underlying link so each `DatagramPort` closes cleanly.
+        const CHURN_COUNT: usize = 20;
+        for i in 0..CHURN_COUNT {
+            let pair = MemoryDatagramPair::pair(1500);
+            tx.send(Arc::clone(&pair.b)).unwrap();
+
+            let client_scope =
+                ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+            client_scope
+                .register_datagram_carrier(
+                    "mem",
+                    FixedLinkCarrier {
+                        link: Arc::clone(&pair.a),
+                    },
+                )
+                .unwrap();
+
+            let path = ExplicitPath::direct(i as u64 + 1, "mem", b"srv".to_vec());
+            let sess = tr
+                .spawner
+                .try_block_on(client_scope.dial_datagram_via(
+                    server_pk,
+                    "echo",
+                    DATAGRAM_MIN_MTU,
+                    path,
+                ))
+                .unwrap()
+                .unwrap();
+            tr.spawner
+                .try_block_on(sess.send_wait(PacketBuf::from_payload(b"ping")))
+                .unwrap()
+                .unwrap();
+            let echoed = tr.spawner.try_block_on(sess.recv()).unwrap().unwrap();
+            assert_eq!(echoed.payload(), b"ping");
+
+            // Close client & break the link so the server's admitted DatagramPort stops.
+            drop(sess);
+            pair.a_faults.close();
+            pair.b_faults.close();
+            tr.advance_and_drive(Duration::from_millis(50));
+        }
+
+        // Sweep MUST have pruned all closed `Admitted` entries so `tracked` stays empty (O(1))!
+        assert_eq!(tracked_count.load(Ordering::Acquire), 0);
+        assert_eq!(server_node.stats().active_datagram_ports, 0);
+
+        handle.stop();
+        tr.drive_until_idle();
+        tr.spawner.try_block_on(handle.wait_stopped()).unwrap();
+        assert!(listener_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn se03_listener_handle_drop_stops_background_task_and_drops_listener() {
+        let tr = TestRuntime::new();
+        let node = Node::builder(tr.runtime.clone()).build();
+
+        // Case 1: Dropping a clone does NOT stop the listener; dropping the final handle DOES.
+        let (_tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
+        let dropped1 = Arc::new(AtomicBool::new(false));
+        let handle = spawn_tracked_datagram_listener(
+            &node,
+            ChannelDgListener {
+                rx: Mutex::new(rx1),
+                dropped: Arc::clone(&dropped1),
+            },
+            &tr.runtime,
+            Duration::from_secs(5),
+        );
+        tr.drive_until_idle();
+        assert!(!dropped1.load(Ordering::Acquire));
+
+        let clone = handle.clone();
+        drop(clone);
+        tr.drive_until_idle();
+        assert!(
+            !dropped1.load(Ordering::Acquire),
+            "dropping a non-final clone must not stop listener"
+        );
+        assert!(!handle.is_stop_requested());
+
+        // Drop the final handle WITHOUT calling `stop()`.
+        drop(handle);
+        tr.drive_until_idle();
+        assert!(
+            dropped1.load(Ordering::Acquire),
+            "dropping the final ListenerHandle must stop task and drop listener"
+        );
+
+        // Case 2: Dropping `Node` while keeping `ListenerHandle` alive exits on sweep tick.
+        let (_tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let (_carrier, _unused_listener, _mtu) = memory_datagram_channel(1500);
+        let handle2 = spawn_tracked_datagram_listener(
+            &node,
+            ChannelDgListener {
+                rx: Mutex::new(rx2),
+                dropped: Arc::clone(&dropped2),
+            },
+            &tr.runtime,
+            Duration::from_secs(5),
+        );
+        tr.drive_until_idle();
+        assert!(!dropped2.load(Ordering::Acquire));
+
+        drop(node);
+        tr.advance_and_drive(Duration::from_millis(30));
+        assert!(
+            dropped2.load(Ordering::Acquire),
+            "dropping Node must cause sweep loop to exit and drop listener"
+        );
+        tr.spawner.try_block_on(handle2.wait_stopped()).unwrap();
+    }
 }

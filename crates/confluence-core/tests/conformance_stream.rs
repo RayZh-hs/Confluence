@@ -3202,3 +3202,194 @@ fn stream_in_band_renewal_swaps_lease_guards_on_idle_session() {
     assert!(dest.is_drained());
     assert!(origin.is_drained());
 }
+
+/// CE-02: Establish a Stream session with `path.min_mtu = 1200`, drop Destination's `MtuSender`
+/// to `1000` while Destination's `StreamWriterHandle` processes queued `E2eBytes` (hitting the
+/// `mtu < floor` break path in `StreamWriterHandle::spawn`), and assert Origin's `read()` fails
+/// with `CoreError::MtuTooSmall(1000)` (NOT `UnexpectedEof`).
+#[test]
+fn regression_ce02_dest_mtu_drop_while_writing_surfaces_mtu_too_small_not_eof() {
+    struct CaptureDestAppEndpoint {
+        tx: async_channel::Sender<MemoryStream>,
+    }
+    impl StreamEndpointHandler for CaptureDestAppEndpoint {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(16_384);
+                let _ = tx.send(pair.b).await;
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let (app_tx, app_rx) = async_channel::unbounded();
+    let _ep = dest
+        .publish_stream_endpoint("cap", Arc::new(CaptureDestAppEndpoint { tx: app_tx }))
+        .unwrap();
+
+    let (carrier, listener, faults) = controllable_stream_channel(1_500);
+    origin.register_stream_carrier("c0", carrier).unwrap();
+
+    let dest_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_srv.serve_stream_listener(listener).await;
+    }));
+    tr.drive_until_idle();
+
+    let path = ExplicitPath::direct(42, "c0", b"dest".to_vec()).with_min_mtu(1_200);
+    let mut origin_e2e = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(dest.public_key(), "cap", path))
+        .expect("dial must resolve")
+        .expect("dial must succeed");
+    let (_dest_app_r, mut dest_app_w) = app_rx
+        .try_recv()
+        .expect("destination handler must open")
+        .into_halves();
+    tr.drive_until_idle();
+
+    let (_a_faults, b_faults) = faults.lock().unwrap()[0].clone();
+
+    // Inject 1 transient write error on Destination's carrier writer so Chunk 1 sleeps 10 ms at
+    // a clean frame boundary while Chunk 2 queues right behind it in `StreamWriterHandle::data_rx`.
+    b_faults.inject_retryable_write_errors(1);
+    assert_eq!(
+        tr.spawner.try_block_on(dest_app_w.write_all(b"chunk-one")),
+        Some(Ok(()))
+    );
+    tr.drive_until_idle();
+    assert_eq!(
+        tr.spawner.try_block_on(dest_app_w.write_all(b"chunk-two")),
+        Some(Ok(()))
+    );
+    tr.drive_until_idle();
+
+    // Advance virtual clock 10 ms FIRST (waking `StreamWriterHandle`'s backoff timer at the front
+    // of FIFO), THEN drop Destination's MTU to 1000 (below floor = 1200) so `StreamWriterHandle`
+    // finishes Chunk 1 and immediately hits `WriterDataCmd::E2eBytes` `mtu < floor` on Chunk 2!
+    tr.clock.advance(Duration::from_millis(10));
+    b_faults.set_mtu(1_000);
+    tr.drive_until_idle();
+
+    // Origin receives Chunk 1 (already written before Chunk 2 saw mtu < floor), followed by
+    // `Err(CoreError::MtuTooSmall(1000))` delivered via `hop::ST_CLOSE(MtuTooSmall(1000))`!
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    let terminal_err = loop {
+        match tr
+            .spawner
+            .try_block_on(origin_e2e.read(&mut buf))
+            .expect("origin read must resolve")
+        {
+            Ok(0) => panic!("CE-02: expected MtuTooSmall(1000), got clean EOF"),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(got, b"chunk-one");
+    assert_eq!(
+        terminal_err,
+        CoreError::MtuTooSmall(1_000),
+        "CE-02: Origin MUST surface CoreError::MtuTooSmall(1000) via hop::ST_CLOSE, not UnexpectedEof"
+    );
+
+    drop(origin_e2e);
+    drop(dest_app_w);
+    drop(_dest_app_r);
+    tr.drive_until_idle();
+    assert!(origin.is_drained());
+    assert!(dest.is_drained());
+}
+
+/// CE-03: Pause `StreamEndpointHandler::open` on a Stream session with `path.min_mtu = 1200`,
+/// drop Destination's `MtuSender` to `1000`, and assert Origin's `StagedStream::confirm()`
+/// returns `Err(CoreError::TargetUnreachable)` instead of `UnexpectedEof`.
+#[test]
+fn regression_ce03_dest_mtu_drop_during_open_surfaces_target_unreachable() {
+    struct PausedOpenEndpoint {
+        entered_tx: async_channel::Sender<()>,
+        release_rx: async_channel::Receiver<()>,
+    }
+    impl StreamEndpointHandler for PausedOpenEndpoint {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let entered_tx = self.entered_tx.clone();
+            let release_rx = self.release_rx.clone();
+            Box::pin(async move {
+                let _ = entered_tx.send(()).await;
+                let _ = release_rx.recv().await;
+                let pair = MemoryStreamPair::pair(16_384);
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (_release_tx, release_rx) = async_channel::bounded(1);
+    let _ep = dest
+        .publish_stream_endpoint(
+            "paused",
+            Arc::new(PausedOpenEndpoint {
+                entered_tx,
+                release_rx,
+            }),
+        )
+        .unwrap();
+
+    let (carrier, listener, faults) = controllable_stream_channel(1_500);
+    origin.register_stream_carrier("c0", carrier).unwrap();
+
+    let dest_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_srv.serve_stream_listener(listener).await;
+    }));
+    tr.drive_until_idle();
+
+    let path = ExplicitPath::direct(43, "c0", b"dest".to_vec()).with_min_mtu(1_200);
+    let staged = tr
+        .spawner
+        .try_block_on(origin.dial_stream_staged_via(dest.public_key(), "paused", path))
+        .expect("stage must resolve")
+        .expect("stage must succeed");
+    tr.drive_until_idle();
+
+    let (confirm_tx, confirm_rx) = async_channel::bounded(1);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let res = staged.confirm().await.map(|_| ());
+        let _ = confirm_tx.send(res).await;
+    }));
+    tr.drive_until_idle();
+
+    // Destination must now be paused inside `StreamEndpointHandler::open`.
+    assert_eq!(
+        entered_rx.try_recv(),
+        Ok(()),
+        "Destination must have entered StreamEndpointHandler::open"
+    );
+    assert!(confirm_rx.try_recv().is_err());
+
+    // Drop Destination's MTU below floor (1200 -> 1000) while `open()` is paused.
+    let (_a_faults, b_faults) = faults.lock().unwrap()[0].clone();
+    b_faults.set_mtu(1_000);
+    tr.drive_until_idle();
+
+    assert_eq!(
+        confirm_rx.try_recv(),
+        Ok(Err(CoreError::TargetUnreachable)),
+        "CE-03: Origin StagedStream::confirm() MUST receive Err(CoreError::TargetUnreachable)"
+    );
+    assert!(origin.is_drained());
+    assert!(dest.is_drained());
+}

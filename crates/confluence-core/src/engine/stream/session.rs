@@ -1133,6 +1133,7 @@ async fn run_stream_session(
                 AppReadDrained,
                 AppReadClosed,
                 AppWrite(Result<AppWriteMsg, async_channel::RecvError>),
+                DeferredFinReady,
                 CredFetched(RenewalSlot, Result<Credential, CoreError>),
                 DestAuthDone(u64, Result<Lease, CoreError>),
                 TimerFired,
@@ -1142,6 +1143,13 @@ async fn run_stream_session(
                 !carrier_eof && delayed_ingress.is_none() && pending_app_read.is_none();
             // Always observe app_write_rx until closed (even after ST_FIN / under backpressure, ST-06)!
             let can_poll_app_write = !app_write_closed;
+            // Wake immediately when the final in-flight permit (or Dekker rollback) releases
+            // `data_sem.in_use()` to `0` while awaiting deferred shutdown `e2e::ST_FIN` (CE-01).
+            let can_poll_deferred_fin = deferred_shutdown_fin
+                && !fin_queued
+                && pending_app_writes.is_empty()
+                && delayed_egress.is_none()
+                && outbound.is_data_idle();
 
             let event = {
                 let mut lease_fut = Box::pin(lease.cancelled());
@@ -1180,6 +1188,13 @@ async fn run_stream_session(
                         app_write_rx.recv().await
                     } else {
                         core::future::pending().await
+                    }
+                });
+                let mut deferred_fin_fut = Box::pin(async {
+                    if can_poll_deferred_fin {
+                        data_sem.wait_in_use_zero().await;
+                    } else {
+                        core::future::pending::<()>().await;
                     }
                 });
                 let mut timer_fut = Box::pin(sleep_optional(&*clock, next_timer));
@@ -1234,6 +1249,9 @@ async fn run_stream_session(
                     if let Poll::Ready(msg) = app_w_fut.as_mut().poll(cx) {
                         return Poll::Ready(StepEvent::AppWrite(msg));
                     }
+                    if let Poll::Ready(()) = deferred_fin_fut.as_mut().poll(cx) {
+                        return Poll::Ready(StepEvent::DeferredFinReady);
+                    }
                     Poll::Pending
                 })
                 .await
@@ -1286,6 +1304,7 @@ async fn run_stream_session(
                         deferred_shutdown_fin = true;
                     }
                 }
+                StepEvent::DeferredFinReady => {}
                 StepEvent::CtrlIn(Err(_)) => {
                     ctrl_in_closed = true;
                     // Reader exited; data_in_rx will deliver any trailing Eof or Fin.
@@ -2298,5 +2317,126 @@ where
         Either::Left(Either::Left(err)) => Err(err),
         Either::Left(Either::Right(mtu)) => Err(CoreError::MtuTooSmall(mtu)),
         Either::Right(res) => res,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use crate::crypto::identity::ScopeKeypair;
+    use crate::error::CoreError;
+    use crate::host::scope::ScopeInstance;
+    use crate::runtime::BoxFuture;
+    use crate::seam::auth::{AuthDenied, AuthRequest, Authorizer, Lease, SessionAuth};
+    use crate::seam::channel::{BoxedStream, IntoStreamHalves, StreamReadExt, StreamWriteExt};
+    use crate::seam::handler::StreamEndpointHandler;
+    use crate::seam::path::ExplicitPath;
+    use crate::testing::{MemoryStream, MemoryStreamPair, TestRuntime, memory_stream_channel};
+
+    struct AllowAll(Duration);
+    impl Authorizer for AllowAll {
+        fn authorize<'a>(&'a self, _req: AuthRequest<'a>) -> BoxFuture<'a, Result<Lease, AuthDenied>> {
+            let ttl = self.0;
+            Box::pin(async move { Ok(Lease::new(ttl)) })
+        }
+    }
+
+    struct CapturePeerEndpoint {
+        tx: async_channel::Sender<MemoryStream>,
+    }
+    impl StreamEndpointHandler for CapturePeerEndpoint {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(16_384);
+                let _ = tx.send(pair.b).await;
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+
+    /// CE-01: When `ScopeShutdown` closes `data_sem` while `in_use == 1` (e.g. a concurrent
+    /// `poll_write` Dekker rollback or dropped permit that never sends to `app_write_rx`),
+    /// `run_stream_session` MUST wake immediately once `in_use` returns to `0`, transmit
+    /// `e2e::ST_FIN` (`peer` observes `Ok(0)`), and drain cleanly without hanging until lease expiry.
+    #[test]
+    fn regression_ce01_deferred_shutdown_fin_wakes_when_in_use_returns_to_zero() {
+        let tr = TestRuntime::new();
+        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+            .build();
+
+        let (peer_tx, peer_rx) = async_channel::unbounded();
+        let _ep = dest
+            .publish_stream_endpoint("capture", Arc::new(CapturePeerEndpoint { tx: peer_tx }))
+            .unwrap();
+
+        let (carrier, listener, _mtu_tx) = memory_stream_channel(1_500);
+        origin.register_stream_carrier("c0", carrier).unwrap();
+
+        let dest_srv = Arc::clone(&dest);
+        tr.runtime.spawner.spawn(Box::pin(async move {
+            let _ = dest_srv.serve_stream_listener(listener).await;
+        }));
+        tr.drive_until_idle();
+
+        let mut e2e = tr
+            .spawner
+            .try_block_on(origin.dial_stream_via(
+                dest.public_key(),
+                "capture",
+                ExplicitPath::direct(1, "c0", b"dest".to_vec()),
+            ))
+            .expect("dial must resolve")
+            .expect("dial must succeed");
+        let (mut peer_r, mut peer_w) = peer_rx
+            .try_recv()
+            .expect("destination handler must open")
+            .into_halves();
+        tr.drive_until_idle();
+
+        // Hold one `data_sem` permit across `origin.begin_shutdown()` without ever sending a
+        // message into `app_write_rx` (modeling a Dekker rollback or cancelled/dropped permit).
+        let held_permit = e2e
+            .write
+            .data_sem
+            .try_acquire()
+            .expect("data_sem must grant initial permit");
+        assert_eq!(e2e.write.data_sem.in_use(), 1);
+
+        origin.begin_shutdown();
+        tr.drive_until_idle();
+        assert!(e2e.write.data_sem.is_closed());
+        assert_eq!(e2e.write.data_sem.in_use(), 1);
+        assert!(!origin.is_drained());
+
+        // Peer MUST NOT observe EOF yet while `in_use == 1`.
+        let mut buf = [0u8; 32];
+        assert_eq!(tr.spawner.try_block_on(peer_r.read(&mut buf)), None);
+
+        // Release permit without sending anything on `app_write_rx`: `run_stream_session` MUST
+        // wake immediately via `wait_in_use_zero()` and transmit `e2e::ST_FIN`!
+        drop(held_permit);
+        tr.drive_until_idle();
+
+        assert_eq!(
+            tr.spawner.try_block_on(peer_r.read(&mut buf)),
+            Some(Ok(0)),
+            "CE-01: peer MUST observe clean EOF Ok(0) immediately after in_use returns to 0"
+        );
+
+        // Once peer replies with `ST_FIN`, origin MUST drain cleanly at t = 0 (well before 60 s lease).
+        assert_eq!(tr.spawner.try_block_on(peer_w.shutdown()), Some(Ok(())));
+        tr.drive_until_idle();
+        assert_eq!(tr.spawner.try_block_on(e2e.read(&mut buf)), Some(Ok(0)));
+        tr.drive_until_idle();
+        assert!(
+            origin.is_drained(),
+            "CE-01: ScopeInstance::is_drained() MUST become true immediately without lease expiry"
+        );
     }
 }

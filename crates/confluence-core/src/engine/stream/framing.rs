@@ -713,7 +713,7 @@ impl StreamWriterHandle {
                     }
                     Either::Right(Ok(WriterDataCmd::E2eBytes(raw))) => {
                         let mtu = mtu_watch.current();
-                        if mtu < floor {
+                        if mtu < floor || mtu == 0 {
                             let err = CoreError::MtuTooSmall(mtu);
                             fatal_err = Some(err.clone());
                             err_tx.send(Some(err));
@@ -796,8 +796,29 @@ impl StreamWriterHandle {
                 }
             }
 
-            if fatal_err.is_none() && teardown_req.is_none() {
-                teardown_req = teardown_rx.borrow_cloned();
+            ctrl_rx.close();
+            data_rx.close();
+            // Drain any queued FlushAck/commands immediately so callers awaiting flush_fifo() or
+            // app Flush wake promptly with the exact terminal error even while handles remain alive
+            // (and before awaiting teardown on a clean-boundary `MtuTooSmall` exit, CE-02).
+            while ctrl_rx.try_recv().is_ok() {}
+            while let Ok(cmd) = data_rx.try_recv() {
+                if let WriterDataCmd::FlushAck(ack_tx) = cmd {
+                    if let Some(ref err) = fatal_err {
+                        let _ = ack_tx.try_send(Err(err.clone()));
+                    }
+                }
+            }
+
+            if teardown_req.is_none() {
+                if matches!(fatal_err, Some(CoreError::MtuTooSmall(_))) && !frame_dirty {
+                    // Carrier writer is still intact on a clean frame boundary; wait for the
+                    // session's `teardown(close_frames, true)` so `hop::ST_CLOSE(MtuTooSmall)`
+                    // is transmitted instead of dropping the carrier with bare EOF (CE-02).
+                    teardown_req = wait_teardown(&mut teardown_rx).await;
+                } else if fatal_err.is_none() {
+                    teardown_req = teardown_rx.borrow_cloned();
+                }
             }
 
             if let Some(req) = teardown_req {
@@ -831,18 +852,6 @@ impl StreamWriterHandle {
                 }
             }
 
-            ctrl_rx.close();
-            data_rx.close();
-            // Drain any queued FlushAck/commands immediately so callers awaiting flush_fifo() or
-            // app Flush wake promptly with the exact terminal error even while handles remain alive.
-            while ctrl_rx.try_recv().is_ok() {}
-            while let Ok(cmd) = data_rx.try_recv() {
-                if let WriterDataCmd::FlushAck(ack_tx) = cmd {
-                    if let Some(ref err) = fatal_err {
-                        let _ = ack_tx.try_send(Err(err.clone()));
-                    }
-                }
-            }
             drop(writer);
             done_tx.send(true);
         }));
@@ -1197,5 +1206,88 @@ mod tests {
         rt2.drive_until_idle();
         rt2.advance_and_drive(Duration::from_millis(10));
         assert_eq!(rx2.borrow_cloned(), Some(Err(CoreError::Timeout)));
+    }
+
+    #[test]
+    fn regression_ce02_stream_writer_handle_awaits_teardown_on_mtu_below_floor() {
+        let rt = TestRuntime::new();
+        let pair = MemoryStreamPair::pair(1_500);
+        let (mut r, w) = {
+            let (_ra, wa) = pair.a.into_halves();
+            let (rb, _wb) = pair.b.into_halves();
+            (rb, wa)
+        };
+        let (mtu_tx, mtu_rx) = MtuWatch::channel(1_500);
+
+        let handle = StreamWriterHandle::spawn(
+            Box::new(w),
+            mtu_rx,
+            1_200,
+            Arc::clone(&rt.runtime.clock),
+            &*rt.runtime.spawner,
+        );
+        rt.drive_until_idle();
+
+        // Drop MTU below floor, then enqueue E2eBytes + FlushAck.
+        mtu_tx.set(1_000);
+        assert!(matches!(
+            handle.try_send_data(WriterDataCmd::E2eBytes(vec![0xAA; 64])),
+            TryWriterSend::Sent
+        ));
+        let (ack_tx, ack_rx) = async_channel::bounded(1);
+        assert!(matches!(
+            handle.try_send_data(WriterDataCmd::FlushAck(ack_tx)),
+            TryWriterSend::Sent
+        ));
+        rt.drive_until_idle();
+
+        // Writer must report `MtuTooSmall(1000)` and wake queued `FlushAck` immediately,
+        // while keeping the intact carrier writer alive until `teardown()` runs!
+        assert_eq!(
+            rt.spawner.try_block_on(handle.failed()),
+            Some(CoreError::MtuTooSmall(1_000))
+        );
+        assert_eq!(
+            ack_rx.try_recv(),
+            Ok(Err(CoreError::MtuTooSmall(1_000))),
+            "CE-02: queued FlushAck must fail promptly with MtuTooSmall before teardown"
+        );
+        let mut probe = [0u8; 8];
+        assert_eq!(
+            rt.spawner.try_block_on(r.read(&mut probe)),
+            None,
+            "CE-02: carrier writer MUST NOT be dropped with bare EOF before teardown()"
+        );
+
+        // Now teardown with a `hop::ST_CLOSE` frame and verify peer receives it cleanly!
+        let close_body = [0xCCu8; 24];
+        let close_frame = PriorityCtrlFrame::from_slice(outer::ST_CLOSE, 0, &close_body).unwrap();
+        assert_eq!(
+            rt.spawner
+                .try_block_on(handle.teardown(vec![close_frame], true)),
+            Some(())
+        );
+        rt.drive_until_idle();
+
+        let hdr = rt
+            .spawner
+            .try_block_on(read_hop_header(&mut r))
+            .unwrap()
+            .unwrap()
+            .expect("CE-02: peer MUST receive hop::ST_CLOSE frame written during teardown");
+        assert_eq!(hdr.kind, outer::ST_CLOSE);
+        assert_eq!(hdr.ttl_or_dist, 0);
+        assert_eq!(usize::from(hdr.len), close_body.len());
+        let mut got_body = vec![0u8; close_body.len()];
+        assert_eq!(
+            rt.spawner.try_block_on(r.read_exact(&mut got_body)),
+            Some(Ok(()))
+        );
+        assert_eq!(got_body, close_body);
+        assert_eq!(
+            rt.spawner.try_block_on(r.read(&mut probe)),
+            Some(Ok(0)),
+            "carrier must cleanly reach EOF after close frame + shutdown"
+        );
     }
 }

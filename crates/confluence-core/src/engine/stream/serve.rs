@@ -392,13 +392,16 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
     if scope.is_shutting_down() {
         return;
     }
+    let cur_mtu = mtu_watch.current();
     // Map lease cancel / MTU floor / timeout / handler errors to TARGET_* (Spec §6.3 Step 4).
-    let status = if !lease.is_active() || mtu_watch.current() < floor {
+    let status = if !lease.is_active() || cur_mtu < floor {
         StreamOpenStatus::TargetUnreachable
     } else {
         StreamOpenStatus::from_handler_error(err)
     };
     let dl = clock.now().saturating_add(CLOSE_SEND_TIMEOUT);
+    // Pass `1` as floor so `TARGET_UNREACHABLE` remains transmittable when `cur_mtu < floor`
+    // (rejecting only `cur_mtu == 0`, CE-03).
     if matches!(
         race2(
             wait_shutdown(shutdown_rx),
@@ -410,8 +413,8 @@ async fn send_target_error_and_shutdown<W: StreamWrite + ?Sized>(
                     tx_cipher,
                     status.opcode(),
                     &[],
-                    mtu_watch.current(),
-                    floor,
+                    cur_mtu,
+                    1,
                     clock,
                     e2e_scratch,
                     chunk_scratch,

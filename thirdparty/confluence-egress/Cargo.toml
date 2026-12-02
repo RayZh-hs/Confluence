@@ -1,0 +1,33 @@
+[package]
+name = "confluence-egress"
+description = "Third-party Seam 4 dynamic TCP/UDP internet egress endpoints, SSRF-safe egress ACL, pre-warmed E2eStream pool, and TLS-padded SOCKS5 gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "confluence-core/serde"]
+
+[dependencies]
+confluence-core = { path = "../../crates/confluence-core", default-features = false }
+confluence-std-util = { path = "../../crates/confluence-std-util", default-features = false }
+confluence-tls-padder = { path = "../confluence-tls-padder", default-features = false, features = ["tokio"] }
+parking_lot = "0.12"
+serde = { version = "1", optional = true, features = ["derive"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+confluence-std-edge = { path = "../../crates/confluence-std-edge", default-features = false, features = ["tcp-forward"] }
+confluence-std-net = { path = "../../crates/confluence-std-net", default-features = false, features = ["full"] }
+confluence-std-policy = { path = "../../crates/confluence-std-policy", default-features = false, features = ["static-auth"] }
+confluence-std-relay = { path = "../../crates/confluence-std-relay", default-features = false, features = ["stream", "datagram", "net"] }
+confluence-std-routing = { path = "../../crates/confluence-std-routing", default-features = false, features = ["full"] }
+confluence-std-tokio = { path = "../../crates/confluence-std-tokio", default-features = false }
+confluence-std-transport = { path = "../../crates/confluence-std-transport", default-features = false, features = ["noise", "mux", "dgram-over-stream"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }

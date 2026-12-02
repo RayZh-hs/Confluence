@@ -188,6 +188,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "confluence-egress"
+version = "0.1.0"
+dependencies = [
+ "confluence-core",
+ "confluence-std-edge",
+ "confluence-std-net",
+ "confluence-std-policy",
+ "confluence-std-relay",
+ "confluence-std-routing",
+ "confluence-std-tokio",
+ "confluence-std-transport",
+ "confluence-std-util",
+ "confluence-tls-padder",
+ "parking_lot",
+ "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "confluence-examples"
 version = "0.1.0"
 dependencies = [

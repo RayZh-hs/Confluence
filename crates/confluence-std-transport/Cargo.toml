@@ -24,6 +24,7 @@ mux = ["dep:futures-io", "dep:yamux"]
 dgram-over-stream = ["dep:rand_core"]
 stream-over-dgram = ["dep:rand_core"]
 pmtu = ["dep:rand_core"]
+split-stream = ["dep:rand_core"]
 full = [
     "noise",
     "tls",
@@ -31,6 +32,7 @@ full = [
     "dgram-over-stream",
     "stream-over-dgram",
     "pmtu",
+    "split-stream",
 ]
 
 [dependencies]

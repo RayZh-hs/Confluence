@@ -19,6 +19,7 @@
 //! | `mux` | [`MUX_STREAM_EXTENSION`] | `MUX_ST_FRAME` (`0x01`) |
 //! | `stream_over_dgram` | [`STREAM_OVER_DGRAM_EXTENSION`] | `ST_OVER_DG_SYN` (`0x01`), `ST_OVER_DG_DATA` (`0x02`), `ST_OVER_DG_ACK` (`0x03`), `ST_OVER_DG_RST` (`0x04`) |
 //! | `pmtu` | [`PMTU_EXTENSION`] | `PMTU_DATA` (`0x01`), `PMTU_PROBE` (`0x02`), `PMTU_ACK` (`0x03`) |
+//! | `split` | [`SPLIT_STREAM_EXTENSION`] | `SPLIT_BIND` (`0x01`) |
 //!
 //! # Feature Flags
 //!
@@ -31,7 +32,8 @@
 //! - `stream-over-dgram`: cleanroom byte-offset ARQ `Datagram -> Stream` adapter
 //!   (`stream_over_dgram`).
 //! - `pmtu`: RFC 8899 DPLPMTUD datagram wrapper (`pmtu`).
-//! - `full`: enables all six transport modules.
+//! - `split-stream`: 0-RTT asymmetric uplink/downlink Seam 1 stream splitter (`split`).
+//! - `full`: enables all seven transport modules.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -45,7 +47,8 @@ pub mod error;
     feature = "mux",
     feature = "dgram-over-stream",
     feature = "stream-over-dgram",
-    feature = "pmtu"
+    feature = "pmtu",
+    feature = "split-stream"
 ))]
 mod sync;
 
@@ -66,6 +69,9 @@ pub mod stream_over_dgram;
 
 #[cfg(feature = "pmtu")]
 pub mod pmtu;
+
+#[cfg(feature = "split-stream")]
+pub mod split;
 
 // ---------------------------------------------------------------------------
 // Curated Crate-Root Re-Exports
@@ -114,4 +120,12 @@ pub use crate::stream_over_dgram::{
 pub use crate::pmtu::{
     PMTU_ACK, PMTU_DATA, PMTU_EXTENSION, PMTU_PROBE, PmtuCarrier, PmtuConfig, PmtuLink,
     PmtuListener, PmtuPhase, PmtuStats, strip_pmtu_data,
+};
+
+#[cfg(feature = "split-stream")]
+pub use crate::split::{
+    DualSplitStreamListener, SPLIT_BIND, SPLIT_BIND_HEADER_LEN, SPLIT_FLAG_HAS_EXT_PAD,
+    SPLIT_ROLE_DOWNLINK, SPLIT_ROLE_UPLINK, SPLIT_STREAM_EXTENSION, SplitStream,
+    SplitStreamCarrier, SplitStreamConfig, SplitStreamListener, SplitStreamRead, SplitStreamStats,
+    SplitStreamStatsSnapshot, SplitStreamWrite,
 };

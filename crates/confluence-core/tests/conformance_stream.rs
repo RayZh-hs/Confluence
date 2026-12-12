@@ -4662,3 +4662,169 @@ fn regression_ce03_dest_mtu_drop_during_open_surfaces_target_unreachable() {
     assert!(origin.is_drained());
     assert!(dest.is_drained());
 }
+
+/// PR-0013: `StagedStream::confirm_with_data` and `confirm_with_data_padded` deliver initial
+/// application payload inside the 1.0 RTT `e2e::ST_DATA(seq = 0)` confirmation frame (optionally
+/// coalesced atomically with `e2e::ST_PAD(seq = 1)`) to an unmodified Destination endpoint,
+/// preserve subsequent padded writes and clean `ST_FIN`, and never emit `e2e::ST_PAD` on empty
+/// confirmation.
+#[test]
+fn pr0013_confirm_with_data_and_padded_roundtrip() {
+    let tr = TestRuntime::new();
+    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+
+    let (ep_tx, ep_rx) = async_channel::bounded::<(Box<dyn StreamRead>, Box<dyn StreamWrite>)>(4);
+    struct CaptureEndpoint(
+        async_channel::Sender<(Box<dyn StreamRead>, Box<dyn StreamWrite>)>,
+    );
+    impl StreamEndpointHandler for CaptureEndpoint {
+        fn open(&self, _auth: SessionAuth) -> BoxFuture<'_, Result<BoxedStream, CoreError>> {
+            let tx = self.0.clone();
+            Box::pin(async move {
+                let pair = MemoryStreamPair::pair(16_384);
+                let (b_r, b_w) = pair.b.into_halves();
+                let _ = tx.send((Box::new(b_r), Box::new(b_w))).await;
+                Ok(BoxedStream::from_stream(pair.a))
+            })
+        }
+    }
+    let _ep = dest
+        .publish_stream_endpoint("capture", Arc::new(CaptureEndpoint(ep_tx)))
+        .unwrap();
+
+    let (carrier, listener, _mtu_tx) = memory_stream_channel(1_500);
+    origin.register_stream_carrier("c0", carrier).unwrap();
+    let dest_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = dest_srv.serve_stream_listener(listener).await;
+    }));
+    tr.drive_until_idle();
+
+    // Case 1: confirm_with_data_padded with non-empty data + e2e::ST_PAD(seq=1) + follow-up padded write.
+    let path1 = ExplicitPath::direct(101, "c0", b"dest".to_vec());
+    let staged1 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_staged_via(dest.public_key(), "capture", path1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        staged1.max_confirm_data_size(),
+        1_500 - confluence_core::constants::ST_OVERHEAD
+    );
+
+    let (mut e2e1, consumed1) = tr
+        .spawner
+        .try_block_on(staged1.confirm_with_data_padded(b"early-client-hello", 256))
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed1, b"early-client-hello".len());
+    assert_eq!(origin.stats().stream.bytes_sent, consumed1 as u64);
+
+    // Follow up immediately with another padded write + shutdown to verify consecutive_e2e_pad resets cleanly.
+    let follow_n = tr
+        .spawner
+        .try_block_on(e2e1.write_padded(b"-part2", 128))
+        .unwrap()
+        .unwrap();
+    assert_eq!(follow_n, b"-part2".len());
+    tr.spawner.try_block_on(e2e1.shutdown()).unwrap().unwrap();
+
+    let (mut dest_r1, mut dest_w1) = ep_rx.try_recv().unwrap();
+    let mut got1 = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = tr.spawner.try_block_on(dest_r1.read(&mut buf)).unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        got1.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got1, b"early-client-hello-part2");
+    tr.spawner.try_block_on(dest_w1.write_all(b"server-hello")).unwrap().unwrap();
+    tr.spawner.try_block_on(dest_w1.shutdown()).unwrap().unwrap();
+
+    let mut reply1 = Vec::new();
+    loop {
+        let n = tr.spawner.try_block_on(e2e1.read(&mut buf)).unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        reply1.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(reply1, b"server-hello");
+    drop(e2e1);
+    drop(dest_r1);
+    drop(dest_w1);
+    tr.drive_until_idle();
+
+    // Case 2: empty initial_data with non-zero pad_len must NEVER emit e2e::ST_PAD.
+    let path2 = ExplicitPath::direct(102, "c0", b"dest".to_vec());
+    let staged2 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_staged_via(dest.public_key(), "capture", path2))
+        .unwrap()
+        .unwrap();
+    let (mut e2e2, consumed2) = tr
+        .spawner
+        .try_block_on(staged2.confirm_with_data_padded(&[], 200))
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed2, 0);
+    tr.spawner.try_block_on(e2e2.write_all(b"after-empty")).unwrap().unwrap();
+    tr.spawner.try_block_on(e2e2.shutdown()).unwrap().unwrap();
+    let (mut dest_r2, mut dest_w2) = ep_rx.try_recv().unwrap();
+    let mut got2 = Vec::new();
+    loop {
+        let n = tr.spawner.try_block_on(dest_r2.read(&mut buf)).unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        got2.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got2, b"after-empty");
+    tr.spawner.try_block_on(dest_w2.shutdown()).unwrap().unwrap();
+    drop(e2e2);
+    drop(dest_r2);
+    drop(dest_w2);
+    tr.drive_until_idle();
+
+    // Case 3: oversized initial_data slices safely to single-record max_confirm_data_size.
+    let path3 = ExplicitPath::direct(103, "c0", b"dest".to_vec());
+    let staged3 = tr
+        .spawner
+        .try_block_on(origin.dial_stream_staged_via(dest.public_key(), "capture", path3))
+        .unwrap()
+        .unwrap();
+    let cap3 = staged3.max_confirm_data_size();
+    let big = vec![0x5Au8; cap3 + 500];
+    let (mut e2e3, consumed3) = tr
+        .spawner
+        .try_block_on(staged3.confirm_with_data(&big))
+        .unwrap()
+        .unwrap();
+    assert_eq!(consumed3, cap3);
+    tr.spawner.try_block_on(e2e3.write_all(&big[consumed3..])).unwrap().unwrap();
+    tr.spawner.try_block_on(e2e3.shutdown()).unwrap().unwrap();
+    let (mut dest_r3, mut dest_w3) = ep_rx.try_recv().unwrap();
+    let mut got3 = Vec::new();
+    let mut big_buf = [0u8; 2048];
+    loop {
+        let n = tr.spawner.try_block_on(dest_r3.read(&mut big_buf)).unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        got3.extend_from_slice(&big_buf[..n]);
+    }
+    assert_eq!(got3, big);
+    tr.spawner.try_block_on(dest_w3.shutdown()).unwrap().unwrap();
+    drop(e2e3);
+    drop(dest_r3);
+    drop(dest_w3);
+    tr.drive_until_idle();
+
+    assert!(origin.is_drained());
+    assert!(dest.is_drained());
+}

@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::constants::{
     COOKIE_LEN, CREDENTIAL_MAX, DATAGRAM_MIN_MTU, DG_OVERHEAD, MAX_HOPS, MAX_WIRE_LEASE_TTL,
-    STREAM_MIN_MTU,
+    ST_OVERHEAD, STREAM_CHUNK, STREAM_MIN_MTU,
 };
 use crate::crypto::cipher::{ControlCipher, DatagramRx, DatagramTx, StreamCipher};
 use crate::engine::context::{
@@ -26,11 +26,11 @@ use crate::engine::datagram::session::{
 };
 use crate::engine::stream::framing::{
     InboundStreamFrame, StreamFrameReader, StreamPadState, StreamSetupReply, read_setup_reply,
-    write_e2e_record_padded, write_frame_padded,
+    write_e2e_confirm_data_padded, write_frame_padded,
 };
 use crate::engine::stream::session::{
     E2eStream, OriginStreamMeta, StreamSessionParams, StreamSessionRole, abort_stream_hops,
-    race_session_guards, spawn_stream_session,
+    plan_e2e_stream_padded_write, race_session_guards, spawn_stream_session,
 };
 use crate::error::CoreError;
 use crate::protocol::mtu::OriginPathMtu;
@@ -44,7 +44,7 @@ use crate::seam::channel::{IntoStreamHalves, MtuWatch, PadFrameKind, StreamRead,
 use crate::seam::path::{ExplicitPath, PathOutcome};
 use crate::trust::lease::LeaseHandle;
 use crate::types::{Cid, Credential, Plane, PublicKey, Role, TargetRef, ValidatedName};
-use crate::wire::opcodes::{StreamOpenStatus, decode_wire_error_bytes, e2e_dg, e2e_st, outer};
+use crate::wire::opcodes::{StreamOpenStatus, decode_wire_error_bytes, e2e_dg, outer};
 use crate::wire::setup::{SetupCookieFrame, SetupErrFrame};
 
 // ---------------------------------------------------------------------------
@@ -101,9 +101,71 @@ impl StagedStream {
         self.inner.as_ref().map_or(0, |i| i.path_id)
     }
 
+    /// Returns the maximum single-record plaintext payload size that may be carried inside the
+    /// 1.0 RTT confirmation `e2e::ST_DATA(seq = 0)` record at the current path/live MTU.
+    #[must_use]
+    pub fn max_confirm_data_size(&self) -> usize {
+        let Some(inner) = self.inner.as_ref() else {
+            return 0;
+        };
+        let eff_mtu = inner
+            .path_mtu
+            .min(inner.mtu_watch.current())
+            .min(STREAM_CHUNK as u16);
+        usize::from(eff_mtu).saturating_sub(ST_OVERHEAD)
+    }
+
     /// Sends 1.0 RTT confirmation (`e2e::ST_DATA(seq = 0)`), awaits Destination `OPEN_OK` /
     /// `TARGET_*`, spawns the steady-state worker, and reports `PathOutcome::Established`.
-    pub async fn confirm(mut self) -> Result<E2eStream, CoreError> {
+    pub async fn confirm(self) -> Result<E2eStream, CoreError> {
+        self.confirm_boxed(&[], 0).await.map(|(stream, _)| stream)
+    }
+
+    /// Sends 1.0 RTT confirmation (`e2e::ST_DATA(seq = 0)`) carrying up to one record of
+    /// `initial_data` (PR-0013), awaits Destination `OPEN_OK` / `TARGET_*`, spawns the
+    /// steady-state worker, and returns `(stream, consumed_bytes)`.
+    ///
+    /// Destination `B` strictly validates `seq = 0` before invoking `StreamEndpointHandler::open`,
+    /// preserving Invariant #7's 1.0 RTT replay-safe admission while eliminating an extra RTT on
+    /// client-speaks-first protocols. When `initial_data` is empty, behaves identically to
+    /// [`Self::confirm`].
+    pub async fn confirm_with_data(
+        self,
+        initial_data: &[u8],
+    ) -> Result<(E2eStream, usize), CoreError> {
+        self.confirm_boxed(initial_data, 0).await
+    }
+
+    /// Sends 1.0 RTT confirmation (`e2e::ST_DATA(seq = 0)`) carrying up to one record of
+    /// `initial_data`, optionally coalesced atomically with a trailing encrypted
+    /// `e2e::ST_PAD(seq = 1)` record when `!initial_data.is_empty()` and `pad_len > 0`
+    /// (PR-0012 + PR-0013), awaits Destination `OPEN_OK` / `TARGET_*`, and returns
+    /// `(stream, consumed_bytes)`.
+    ///
+    /// Uses the same single-chunk budget rule as [`E2eStreamWrite::poll_write_padded`]: when
+    /// `initial_data` is empty, `pad_len` is ignored and no `e2e::ST_PAD` record is emitted.
+    pub async fn confirm_with_data_padded(
+        self,
+        initial_data: &[u8],
+        pad_len: usize,
+    ) -> Result<(E2eStream, usize), CoreError> {
+        self.confirm_boxed(initial_data, pad_len).await
+    }
+
+    #[inline(never)]
+    fn confirm_boxed<'a>(
+        self,
+        initial_data: &'a [u8],
+        pad_len: usize,
+    ) -> crate::runtime::BoxFuture<'a, Result<(E2eStream, usize), CoreError>> {
+        Box::pin(self.confirm_inner(initial_data, pad_len))
+    }
+
+    async fn confirm_inner(
+        mut self,
+        initial_data: &[u8],
+        pad_len: usize,
+    ) -> Result<(E2eStream, usize), CoreError> {
         let Some(inner) = self.inner.take() else {
             return Err(CoreError::Closed);
         };
@@ -134,10 +196,10 @@ impl StagedStream {
         let mut chunk_scratch = Vec::with_capacity(64);
         let mut shutdown_rx = scope.subscribe_shutdown();
 
-        let confirm_res: Result<(), CoreError> = async {
+        let confirm_res: Result<usize, CoreError> = async {
             // Pre-flight guard check BEFORE transmitting confirmation (R2-ST-03):
             // an already-shutting-down scope, revoked/expired lease, or below-floor MTU
-            // must never emit empty e2e::ST_DATA and trigger Destination's handler.
+            // must never emit e2e::ST_DATA and trigger Destination's handler.
             if scope.is_shutting_down() {
                 return Err(CoreError::Closed);
             }
@@ -147,23 +209,37 @@ impl StagedStream {
                 return Err(CoreError::MtuTooSmall(live_mtu));
             }
 
-            // Transmit empty e2e::ST_DATA (seq = 0), prioritizing cancellation guards ahead of send.
+            let eff_mtu = path_mtu.min(live_mtu).min(STREAM_CHUNK as u16);
+            let max_confirm_write = usize::from(eff_mtu).saturating_sub(ST_OVERHEAD);
+            let (sent_len, e2e_pad_body_len) = if initial_data.is_empty() {
+                (0, None)
+            } else {
+                plan_e2e_stream_padded_write(initial_data.len(), pad_len, max_confirm_write)
+            };
+            let pad_kind = if sent_len > 0 {
+                PadFrameKind::Data
+            } else {
+                PadFrameKind::E2eControl
+            };
+
+            // Transmit 1.0 RTT e2e::ST_DATA (seq = 0) [+ optional e2e::ST_PAD (seq = 1)],
+            // prioritizing cancellation guards ahead of send.
             with_deadline(
                 &*clock,
                 confirm_deadline,
                 race_confirm_guards(
-                    write_e2e_record_padded(
+                    write_e2e_confirm_data_padded(
                         &mut *writer,
                         &mut tx_cipher,
-                        e2e_st::ST_DATA,
-                        &[],
+                        &initial_data[..sent_len],
+                        e2e_pad_body_len,
                         live_mtu,
                         floor,
                         &*clock,
                         &mut e2e_scratch,
                         &mut chunk_scratch,
                         &mut pad_state,
-                        PadFrameKind::E2eControl,
+                        pad_kind,
                     ),
                     &scope,
                     &mut shutdown_rx,
@@ -217,56 +293,65 @@ impl StagedStream {
                     }
                     StreamOpenStatus::from_opcode(opcode)?.into_result()?;
                     lease.remaining()?;
-                    Ok(())
+                    Ok(sent_len)
                 }
             }
         }
         .await;
 
-        if let Err(err) = confirm_res {
-            scope
-                .path_source
-                .report_outcome(path_id, PathOutcome::Failed(err.clone()));
-            scope
-                .metrics
-                .record_setup_failure(Plane::Stream, Role::Origin, err.failure_class());
-            let hop_ctrls = hops.into_iter().map(|(_, _, c)| c).collect();
-            let cur_mtu = mtu_watch.current();
-            scope.runtime.spawner.spawn(Box::pin(abort_stream_hops(
-                writer, hop_ctrls, clock, pad_state, cur_mtu,
-            )));
-            return Err(err);
-        }
+        let sent_len = match confirm_res {
+            Ok(n) => n,
+            Err(err) => {
+                scope
+                    .path_source
+                    .report_outcome(path_id, PathOutcome::Failed(err.clone()));
+                scope
+                    .metrics
+                    .record_setup_failure(Plane::Stream, Role::Origin, err.failure_class());
+                let hop_ctrls = hops.into_iter().map(|(_, _, c)| c).collect();
+                let cur_mtu = mtu_watch.current();
+                scope.runtime.spawner.spawn(Box::pin(abort_stream_hops(
+                    writer, hop_ctrls, clock, pad_state, cur_mtu,
+                )));
+                return Err(err);
+            }
+        };
 
         scope
             .metrics
             .record_setup_established(Plane::Stream, Role::Origin);
+        if sent_len > 0 {
+            scope.metrics.record_tx(Plane::Stream, sent_len as u64, false);
+        }
         scope
             .path_source
             .report_outcome(path_id, PathOutcome::Established { mtu: path_mtu });
 
-        Ok(spawn_stream_session(StreamSessionParams {
-            scope,
-            peer,
-            negotiated_mtu: path_mtu,
-            floor,
-            reader,
-            frame_reader,
-            writer,
-            mtu_watch,
-            tx_cipher,
-            rx_cipher,
-            lease,
-            session_permit,
-            pad_state,
-            role: StreamSessionRole::Origin(OriginStreamMeta {
-                path_id,
-                endpoint,
-                hops,
-                terminal_ctrl,
-                renewals,
+        Ok((
+            spawn_stream_session(StreamSessionParams {
+                scope,
+                peer,
+                negotiated_mtu: path_mtu,
+                floor,
+                reader,
+                frame_reader,
+                writer,
+                mtu_watch,
+                tx_cipher,
+                rx_cipher,
+                lease,
+                session_permit,
+                pad_state,
+                role: StreamSessionRole::Origin(OriginStreamMeta {
+                    path_id,
+                    endpoint,
+                    hops,
+                    terminal_ctrl,
+                    renewals,
+                }),
             }),
-        }))
+            sent_len,
+        ))
     }
 }
 

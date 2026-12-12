@@ -1020,3 +1020,162 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
     passive_node.begin_shutdown_all();
     exit_node.begin_shutdown_all();
 }
+
+/// PR-0013 (2a): With pre-warm pool disabled (`target_idle = 0`) and `early_data = true`,
+/// cold SOCKS5 connects use `StagedStream::confirm_with_data_padded` + `StagedTlsPadder`:
+/// - TLS ClientHello gets native `e2e::ST_PAD` on `seq = 1` AND preserves detector state into
+///   steady state (`tls_padded_streams >= 1`, `tls_pad_bytes > 0`);
+/// - Server-speaks-first banner protocols flush cleanly after `early_data_wait`;
+/// - Non-TLS client-speaks-first streams record `non_tls_passthrough_streams >= 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_miss_confirm_with_data_padded_tls_and_banner() {
+    let rt = tokio_runtime(tokio::runtime::Handle::current());
+    let echo_addr = spawn_tcp_echo().await;
+    let banner_addr = spawn_tcp_banner_server().await;
+
+    let exit_kp = ScopeKeypair::generate();
+    let exit_pk = exit_kp.public_key();
+    let client_kp = ScopeKeypair::generate();
+    let client_pk = client_kp.public_key();
+
+    let exit_cred = Credential::from_slice(b"cold-cred").unwrap();
+    let local_acl =
+        EgressAcl::public_internet_only().with_allow_v4(Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 32));
+    let exit_auth = Arc::new(StaticAuthorizer::new());
+    exit_auth
+        .add_rule(
+            StaticRule::new(
+                PeerMatch::Exact(client_pk),
+                TargetMatch::endpoint("egress/tcp", None),
+            )
+            .with_credential(exit_cred.clone()),
+        )
+        .unwrap();
+    let exit_node = Node::builder(rt.clone()).build();
+    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+        .with_authorizer(exit_auth)
+        .build();
+    exit_node.add_scope(Arc::clone(&exit_scope)).unwrap();
+    let egress_cfg = EgressConfig::default().with_acl(local_acl.clone());
+    let egress_stats = EgressEndpointStats::new();
+    let _eg_guard = exit_scope
+        .publish_stream_endpoint(
+            "egress/tcp",
+            Arc::new(EgressStreamEndpoint::new(
+                rt.clone(),
+                egress_cfg,
+                Arc::clone(&egress_stats),
+            )),
+        )
+        .unwrap();
+
+    let tcp_listener = TcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        TcpConfig::default(),
+        Arc::clone(&rt.clock),
+    )
+    .await
+    .unwrap();
+    let exit_addr = tcp_listener.local_addr();
+    let exit_srv = Arc::clone(&exit_node);
+    rt.spawner.spawn(Box::pin(async move {
+        let _ = exit_srv.serve_stream_listener(tcp_listener).await;
+    }));
+
+    let client_creds = Arc::new(StaticCredentials::new());
+    client_creds.set_default(exit_pk, exit_cred).unwrap();
+    let paths = Arc::new(StaticPathTable::new());
+    paths
+        .set_candidates(
+            exit_pk,
+            None,
+            Plane::Stream,
+            vec![RouteCandidate::new(ExplicitPath::direct(
+                1,
+                "tcp",
+                exit_addr.to_string().into_bytes(),
+            ))],
+        )
+        .unwrap();
+    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+        .with_credentials(client_creds)
+        .with_path_source(paths)
+        .build();
+    client_scope
+        .register_stream_carrier("tcp", TcpCarrier::with_defaults(Arc::clone(&rt.clock)))
+        .unwrap();
+
+    let socks_cfg = Socks5EgressConfig::new("127.0.0.1:0".parse().unwrap(), exit_pk)
+        .with_tls_padder(true)
+        .with_early_data(true)
+        .with_client_acl(Some(local_acl))
+        .with_stream_pool(
+            StreamPoolConfig::default()
+                .with_target_idle(0)
+                .with_max_concurrent_dials(4),
+        );
+    let socks = Socks5EgressProxy::bind(socks_cfg, Arc::clone(&client_scope), rt.clone())
+        .await
+        .unwrap();
+
+    // 1. Cold-miss TLS ClientHello + follow-up TLS record.
+    {
+        let (rep, mut s) = socks5_connect_v4(socks.local_addr(), echo_addr).await;
+        assert_eq!(rep, 0x00);
+        // Synthetic valid TLS 1.2/1.3 ClientHello record (content_type=0x16, version=0x0301, len=512).
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x02, 0x00];
+        client_hello.extend(vec![0x42u8; 512]);
+        s.write_all(&client_hello).await.unwrap();
+        let mut echo1 = vec![0u8; client_hello.len()];
+        s.read_exact(&mut echo1).await.unwrap();
+        assert_eq!(echo1, client_hello);
+
+        // Second record after confirmation completes (ChangeCipherSpec + AppData).
+        let follow = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+        s.write_all(&follow).await.unwrap();
+        let mut echo2 = [0u8; 6];
+        s.read_exact(&mut echo2).await.unwrap();
+        assert_eq!(echo2, follow);
+        s.shutdown().await.unwrap();
+    }
+
+    // 2. Cold-miss server-speaks-first banner (no client bytes before server sends banner).
+    {
+        let (rep, mut s) = socks5_connect_v4(socks.local_addr(), banner_addr).await;
+        assert_eq!(rep, 0x00);
+        let mut banner = [0u8; 24];
+        s.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-ConfluenceTest\r\n");
+        s.shutdown().await.unwrap();
+    }
+
+    // 3. Cold-miss plain non-TLS client-speaks-first.
+    {
+        let (rep, mut s) = socks5_connect_v4(socks.local_addr(), echo_addr).await;
+        assert_eq!(rep, 0x00);
+        let msg = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        s.write_all(msg).await.unwrap();
+        let mut echo = vec![0u8; msg.len()];
+        s.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, msg);
+        s.shutdown().await.unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pstats = socks.stats().snapshot();
+    assert_eq!(pstats.tcp_succeeded, 3);
+    assert_eq!(pstats.tcp_early_data_flows, 3);
+    assert_eq!(
+        pstats.tls_padded_streams, 1,
+        "cold-miss TLS flow must trigger StagedTlsPadder and emit e2e::ST_PAD"
+    );
+    assert!(
+        pstats.tls_pad_bytes > 0,
+        "cold-miss TLS flow must record non-zero e2e::ST_PAD bytes"
+    );
+    assert_eq!(pstats.non_tls_passthrough_streams, 1);
+
+    socks.shutdown();
+    client_scope.begin_shutdown();
+    exit_node.begin_shutdown_all();
+}

@@ -33,7 +33,7 @@ use confluence_tls_padder::{core_error_from_io, core_error_to_io};
 use confluence_tls_padder::{
     DetectionState, EndpointMode, FLAG_DATA, FLAG_END_PADDING, FRAMED_HEADER_LEN,
     FramedTlsPadder, FramedTlsRead, FramedTlsWrite, PaddedWriteSink, PaddedWriteSinkExt,
-    PadderConfig, PadderMode, SeededPadRng, SeededPadRngFactory, TlsDetectConfig,
+    PadderConfig, PadderMode, SeededPadRng, SeededPadRngFactory, StagedTlsPadder, TlsDetectConfig,
     TlsPaddedEndpoint, TlsPaddedRead, TlsPaddedStream, TlsPaddedWrite,
 };
 
@@ -2561,4 +2561,165 @@ fn serde_config_modes_round_trip() {
         assert_eq!(cfg, back);
         assert!(back.validate().is_ok());
     }
+}
+
+#[test]
+fn native_e2e_staged_tls_padder_confirm_with_data_padded() {
+    let tr = TestRuntime::new();
+    let raw_dest = Arc::new(EchoEndpoint { rt: tr.clone() });
+    let fx = setup_native_core_pair(&tr, "staged-pad", raw_dest);
+    let (origin, dest, wire_tx, gate) = (&fx.origin, &fx.dest, &fx.wire_tx, &fx.gate);
+
+    let ch = tls13_client_hello(300);
+    let app1 = tls_app_data(120, 1);
+    let app2 = tls_app_data(120, 2);
+    let app3 = tls_app_data(120, 3);
+    let steady = tls_app_data(400, 4);
+    let short_tls_prefix = &[0x16u8, 0x03, 0x01];
+    let plain_http = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+    let res = tr.spawner.try_block_on(async {
+        // 1. Staged TLS ClientHello -> atomic e2e::ST_DATA(seq=0) + e2e::ST_PAD(seq=1)
+        let staged = origin
+            .dial_stream_staged_via(
+                dest.public_key(),
+                "staged-pad",
+                ExplicitPath::direct(1, "mem", b"dest".to_vec()),
+            )
+            .await?;
+        let sp = StagedTlsPadder::plan_initial_with_rng(
+            PadderConfig::tls_detect(),
+            SeededPadRng::new(91),
+            &ch,
+            staged.max_confirm_data_size(),
+            ST_OVERHEAD,
+        );
+        let take = sp.initial_slice_len();
+        let pad_len = sp.pad_len();
+        assert_eq!(take, ch.len());
+        assert!(pad_len >= 64);
+
+        let before = wire_tx.lock().unwrap().len();
+        let (e2e, consumed) = staged.confirm_with_data_padded(&ch[..take], pad_len).await?;
+        assert_eq!(consumed, take);
+        let confirm_body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before..]);
+        assert_eq!(
+            confirm_body,
+            ST_OVERHEAD + take + pad_len,
+            "confirm flight must coalesce e2e::ST_DATA(seq=0) + e2e::ST_PAD(seq=1)"
+        );
+
+        let (mut r, raw_w) = e2e.split();
+        let (mut w, handled) = sp.commit_into_write(raw_w, &ch[..consumed]);
+        assert_eq!(handled, ch.len());
+        assert!(w.stats().tls_detected);
+        assert_eq!(w.stats().padded_writes, 1);
+        assert_eq!(w.stats().pad_bytes, pad_len as u64);
+
+        let mut echo_ch = vec![0u8; ch.len()];
+        r.read_exact(&mut echo_ch).await?;
+        assert_eq!(echo_ch, ch);
+
+        for msg in [&app1, &app2, &app3] {
+            let b = wire_tx.lock().unwrap().len();
+            w.write_all(msg).await?;
+            w.flush().await?;
+            let mut echo = vec![0u8; msg.len()];
+            r.read_exact(&mut echo).await?;
+            assert_eq!(echo, *msg);
+            let body = parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[b..]);
+            assert!(body - (ST_OVERHEAD + msg.len()) >= 64);
+        }
+        assert!(w.is_passthrough());
+
+        let b = wire_tx.lock().unwrap().len();
+        w.write_all(&steady).await?;
+        w.flush().await?;
+        let mut echo_st = vec![0u8; steady.len()];
+        r.read_exact(&mut echo_st).await?;
+        assert_eq!(echo_st, steady);
+        assert_eq!(
+            parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[b..]),
+            ST_OVERHEAD + steady.len()
+        );
+        w.shutdown().await?;
+        assert_eq!(r.read(&mut [0u8; 4]).await?, 0);
+
+        // 2. `< 5 B` valid TLS prefix buffered in StagedTlsPadder and flushed cleanly after confirm.
+        let staged2 = origin
+            .dial_stream_staged_via(
+                dest.public_key(),
+                "staged-pad",
+                ExplicitPath::direct(2, "mem", b"dest".to_vec()),
+            )
+            .await?;
+        let sp2 = StagedTlsPadder::plan_initial_with_rng(
+            PadderConfig::tls_detect(),
+            SeededPadRng::new(92),
+            short_tls_prefix,
+            staged2.max_confirm_data_size(),
+            ST_OVERHEAD,
+        );
+        assert_eq!(sp2.initial_slice_len(), 0);
+        assert_eq!(sp2.pad_len(), 0);
+        let (e2e2, consumed2) = staged2.confirm_with_data_padded(&[], 0).await?;
+        assert_eq!(consumed2, 0);
+        let (mut r2, raw_w2) = e2e2.split();
+        let (mut w2, handled2) = sp2.commit_into_write(raw_w2, &[]);
+        assert_eq!(handled2, short_tls_prefix.len());
+        w2.flush().await?;
+        let mut echo_short = [0u8; 3];
+        r2.read_exact(&mut echo_short).await?;
+        assert_eq!(&echo_short, short_tls_prefix);
+        assert!(!w2.stats().tls_detected);
+        assert_eq!(w2.stats().pad_bytes, 0);
+        w2.shutdown().await?;
+        assert_eq!(r2.read(&mut [0u8; 4]).await?, 0);
+
+        // 3. Plain non-TLS opening -> 0 pad on confirm flight and immediate passthrough.
+        let staged3 = origin
+            .dial_stream_staged_via(
+                dest.public_key(),
+                "staged-pad",
+                ExplicitPath::direct(3, "mem", b"dest".to_vec()),
+            )
+            .await?;
+        let sp3 = StagedTlsPadder::plan_initial_with_rng(
+            PadderConfig::tls_detect(),
+            SeededPadRng::new(93),
+            plain_http,
+            staged3.max_confirm_data_size(),
+            ST_OVERHEAD,
+        );
+        assert_eq!(sp3.initial_slice_len(), plain_http.len());
+        assert_eq!(sp3.pad_len(), 0);
+        let before3 = wire_tx.lock().unwrap().len();
+        let (e2e3, consumed3) = staged3.confirm_with_data_padded(plain_http, 0).await?;
+        assert_eq!(consumed3, plain_http.len());
+        assert_eq!(
+            parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before3..]),
+            ST_OVERHEAD + plain_http.len()
+        );
+        let (mut r3, raw_w3) = e2e3.split();
+        let (mut w3, handled3) = sp3.commit_into_write(raw_w3, plain_http);
+        assert_eq!(handled3, plain_http.len());
+        assert!(w3.is_passthrough());
+        let mut echo_http = vec![0u8; plain_http.len()];
+        r3.read_exact(&mut echo_http).await?;
+        assert_eq!(echo_http, plain_http);
+        w3.shutdown().await?;
+        assert_eq!(r3.read(&mut [0u8; 4]).await?, 0);
+
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
+    tr.spawner.drive_until_idle();
+    let expected = (ch.len()
+        + app1.len()
+        + app2.len()
+        + app3.len()
+        + steady.len()
+        + short_tls_prefix.len()
+        + plain_http.len()) as u64;
+    assert_eq!(gate.ingress(), expected);
 }

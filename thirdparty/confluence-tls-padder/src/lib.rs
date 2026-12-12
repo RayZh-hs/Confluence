@@ -61,4 +61,4 @@ pub use crate::policy::{
 };
 pub use crate::rng::{OsPadRng, OsPadRngFactory, PadRng, PadRngFactory, SeededPadRng, SeededPadRngFactory};
 pub use crate::sink::{PaddedWriteSink, PaddedWriteSinkExt, UnpaddedSink};
-pub use crate::stream::{TlsPaddedRead, TlsPaddedStream, TlsPaddedWrite};
+pub use crate::stream::{StagedTlsPadder, TlsPaddedRead, TlsPaddedStream, TlsPaddedWrite};

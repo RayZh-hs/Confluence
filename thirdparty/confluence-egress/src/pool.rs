@@ -86,6 +86,13 @@ impl StreamPoolConfig {
         self
     }
 
+    /// Overrides the maximum concurrent background warm-up dials (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_max_concurrent_dials(mut self, max_dials: usize) -> Self {
+        self.max_concurrent_dials = max_dials.max(1);
+        self
+    }
+
     /// Overrides the per-dial warm-up timeout.
     #[must_use]
     pub const fn with_dial_timeout(mut self, timeout: Duration) -> Self {

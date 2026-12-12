@@ -24,14 +24,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use confluence_core::constants::DATAGRAM_MIN_MTU;
+use confluence_core::constants::{DATAGRAM_MIN_MTU, ST_OVERHEAD};
 use confluence_core::runtime::Runtime;
 use confluence_core::{
-    CoreError, E2eDatagram, E2eStream, FailureClass, PacketBuf, PublicKey, ScopeInstance,
+    CoreError, E2eDatagram, E2eStream, E2eStreamRead, E2eStreamWrite, FailureClass, PacketBuf,
+    PublicKey, ScopeInstance, StagedStream,
 };
 use confluence_std_util::tag::{canonicalize_addr, canonicalize_ip};
 use confluence_std_util::time::with_clock_timeout;
-use confluence_tls_padder::{PadderConfig, TlsPaddedRead, TlsPaddedWrite};
+use confluence_tls_padder::{PadderConfig, StagedTlsPadder, TlsPaddedRead, TlsPaddedWrite};
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -42,7 +43,7 @@ use crate::acl::EgressAcl;
 use crate::pool::{E2eStreamPool, StreamPoolConfig, StreamPoolStatsSnapshot};
 use crate::proto::{
     ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, EgressReplyStatus, EgressTarget, decode_egress_datagram,
-    encode_egress_datagram, read_egress_reply, write_egress_request,
+    encode_egress_datagram, encode_egress_request_v2, read_egress_reply, write_egress_request,
     write_egress_request_v2_unflushed,
 };
 
@@ -611,6 +612,85 @@ async fn dial_stream_with_failover(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn dial_stream_staged_with_failover(
+    scope: &ScopeInstance,
+    runtime: &Runtime,
+    peer: PublicKey,
+    endpoint: &str,
+    max_attempts: usize,
+    dial_timeout: Duration,
+    stats: &EgressProxyStats,
+    pool_to_invalidate: Option<&E2eStreamPool>,
+) -> Result<StagedStream, CoreError> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = CoreError::NoPath;
+    for attempt in 0..attempts {
+        match with_clock_timeout(
+            runtime.clock.as_ref(),
+            dial_timeout,
+            scope.dial_stream_staged(peer, endpoint),
+        )
+        .await
+        {
+            Ok(Ok(staged)) => return Ok(staged),
+            Ok(Err(err)) => {
+                let is_path = err.failure_class() == FailureClass::PathFailure;
+                last_err = err;
+                if is_path {
+                    if let Some(pool) = pool_to_invalidate {
+                        pool.invalidate();
+                    }
+                    if attempt + 1 < attempts {
+                        stats.failover_retries.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            attempt = attempt + 1,
+                            error_code = last_err.static_code(),
+                            "retrying staged stream dial on alternate path after PathFailure"
+                        );
+                        continue;
+                    }
+                }
+                return Err(last_err);
+            }
+            Err(_) => {
+                last_err = CoreError::Timeout;
+                if let Some(pool) = pool_to_invalidate {
+                    pool.invalidate();
+                }
+                if attempt + 1 < attempts {
+                    stats.failover_retries.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+enum InitialEarlyRead {
+    Data(Vec<u8>),
+    Timeout,
+    Closed,
+}
+
+async fn read_initial_early_data(
+    tcp_r: &mut OwnedReadHalf,
+    runtime: &Runtime,
+    wait: Duration,
+) -> InitialEarlyRead {
+    let mut first_buf = vec![0u8; COPY_BUF_BYTES];
+    match with_clock_timeout(runtime.clock.as_ref(), wait, tcp_r.read(&mut first_buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => InitialEarlyRead::Closed,
+        Ok(Ok(n)) => {
+            first_buf.truncate(n);
+            InitialEarlyRead::Data(first_buf)
+        }
+        Err(_) => InitialEarlyRead::Timeout,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dial_datagram_with_failover(
     scope: &ScopeInstance,
     runtime: &Runtime,
@@ -745,7 +825,99 @@ async fn handle_socks5_client(
                 return;
             }
 
-            // 3. Checkout a pre-warmed E2eStream (0 RTTs) or fall back to on-demand failover dial.
+            // 3. Checkout a pre-warmed E2eStream (0 RTTs) or use staged 1.0 RTT confirmation
+            //    with early data on cold misses (PR-0013: cuts cold TLS setup from 3 RTT -> 2 RTT).
+            if config.early_data {
+                if let Some(mut active_e2e) = pool.try_checkout() {
+                    if send_socks5_reply(&mut tcp, REP_SUCCEEDED, zero_addr)
+                        .await
+                        .is_err()
+                    {
+                        let _ = active_e2e.shutdown().await;
+                        return;
+                    }
+                    let (mut tcp_r, tcp_w) = tcp.into_split();
+                    let initial_data = match read_initial_early_data(
+                        &mut tcp_r,
+                        &runtime,
+                        config.early_data_wait,
+                    )
+                    .await
+                    {
+                        InitialEarlyRead::Closed => {
+                            let _ = active_e2e.shutdown().await;
+                            return;
+                        }
+                        InitialEarlyRead::Data(buf) => Some(buf),
+                        InitialEarlyRead::Timeout => None,
+                    };
+
+                    // Send v2 early-data header; if a pooled stream died silently in the meantime,
+                    // transparently invalidate the pool and dial a fresh failover stream before
+                    // the local app ever sees an error!
+                    let hdr_res =
+                        write_egress_request_v2_unflushed(&mut active_e2e, &dst, false).await;
+                    let active_e2e = match hdr_res {
+                        Ok(()) => active_e2e,
+                        Err(_) => {
+                            pool.invalidate();
+                            stats.failover_retries.fetch_add(1, Ordering::Relaxed);
+                            let Ok(mut fresh) = dial_stream_with_failover(
+                                &scope,
+                                &runtime,
+                                config.exit_peer,
+                                &config.tcp_endpoint,
+                                config.max_dial_attempts,
+                                config.dial_timeout,
+                                &stats,
+                                Some(&pool),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if write_egress_request_v2_unflushed(&mut fresh, &dst, false)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            fresh
+                        }
+                    };
+
+                    stats.tcp_succeeded.fetch_add(1, Ordering::Relaxed);
+                    stats.tcp_early_data_flows.fetch_add(1, Ordering::Relaxed);
+                    pump_stream_with_optional_tls_padder(
+                        tcp_r,
+                        tcp_w,
+                        active_e2e,
+                        initial_data,
+                        config.enable_tls_padder,
+                        stats,
+                        shutdown_rx,
+                    )
+                    .await;
+                    return;
+                }
+
+                // Cold pool miss with early_data enabled (PR-0013):
+                handle_cold_early_data_connect_boxed(
+                    tcp,
+                    dst,
+                    zero_addr,
+                    config,
+                    scope,
+                    runtime,
+                    stats,
+                    pool,
+                    shutdown_rx,
+                )
+                .await;
+                return;
+            }
+
+            // 4b. Classic v1 explicit-reply path (awaits exit-node 1-byte status before REP).
             let (e2e, from_pool) = match pool.try_checkout() {
                 Some(stream) => (stream, true),
                 None => match dial_stream_with_failover(
@@ -769,93 +941,6 @@ async fn handle_socks5_client(
                     }
                 },
             };
-
-            // 4a. 0-RTT v2 Early-Data Pipelining path (eliminates egress-handshake RTT!).
-            if config.early_data {
-                if send_socks5_reply(&mut tcp, REP_SUCCEEDED, zero_addr)
-                    .await
-                    .is_err()
-                {
-                    let mut retire = e2e;
-                    let _ = retire.shutdown().await;
-                    return;
-                }
-                let (mut tcp_r, tcp_w) = tcp.into_split();
-
-                // Brief bounded wait for client-speaks-first bytes (TLS ClientHello / HTTP GET)
-                // so egress header + first application flight coalesce in one send, while
-                // server-speaks-first protocols (SSH/SMTP) flush cleanly after `early_data_wait`.
-                let mut first_buf = vec![0u8; COPY_BUF_BYTES];
-                let initial_data: Option<Vec<u8>> = match with_clock_timeout(
-                    runtime.clock.as_ref(),
-                    config.early_data_wait,
-                    tcp_r.read(&mut first_buf),
-                )
-                .await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) => {
-                        let mut retire = e2e;
-                        let _ = retire.shutdown().await;
-                        return;
-                    }
-                    Ok(Ok(n)) => {
-                        first_buf.truncate(n);
-                        Some(first_buf)
-                    }
-                    Err(_) => None,
-                };
-
-                // Send v2 early-data header; if a pooled stream died silently in the meantime,
-                // transparently invalidate the pool and dial a fresh failover stream before the
-                // local app ever sees an error!
-                let mut active_e2e = e2e;
-                let hdr_res = write_egress_request_v2_unflushed(&mut active_e2e, &dst, false).await;
-                let active_e2e = match hdr_res {
-                    Ok(()) => active_e2e,
-                    Err(_) if from_pool => {
-                        pool.invalidate();
-                        stats.failover_retries.fetch_add(1, Ordering::Relaxed);
-                        let Ok(mut fresh) = dial_stream_with_failover(
-                            &scope,
-                            &runtime,
-                            config.exit_peer,
-                            &config.tcp_endpoint,
-                            config.max_dial_attempts,
-                            config.dial_timeout,
-                            &stats,
-                            Some(&pool),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        if write_egress_request_v2_unflushed(&mut fresh, &dst, false)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        fresh
-                    }
-                    Err(_) => return,
-                };
-
-                stats.tcp_succeeded.fetch_add(1, Ordering::Relaxed);
-                stats.tcp_early_data_flows.fetch_add(1, Ordering::Relaxed);
-                pump_stream_with_optional_tls_padder(
-                    tcp_r,
-                    tcp_w,
-                    active_e2e,
-                    initial_data,
-                    config.enable_tls_padder,
-                    stats,
-                    shutdown_rx,
-                )
-                .await;
-                return;
-            }
-
-            // 4b. Classic v1 explicit-reply path (awaits exit-node 1-byte status before REP).
             let mut active_e2e = e2e;
             let egress_res =
                 with_clock_timeout(runtime.clock.as_ref(), config.dial_timeout, async {
@@ -1005,161 +1090,508 @@ async fn handle_socks5_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_cold_early_data_connect_boxed(
+    tcp: TcpStream,
+    dst: EgressTarget,
+    zero_addr: SocketAddr,
+    config: Arc<Socks5EgressConfig>,
+    scope: Arc<ScopeInstance>,
+    runtime: Runtime,
+    stats: Arc<EgressProxyStats>,
+    pool: Arc<E2eStreamPool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
+    Box::pin(handle_cold_early_data_connect(
+        tcp,
+        dst,
+        zero_addr,
+        config,
+        scope,
+        runtime,
+        stats,
+        pool,
+        shutdown_rx,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_cold_early_data_connect(
+    mut tcp: TcpStream,
+    dst: EgressTarget,
+    zero_addr: SocketAddr,
+    config: Arc<Socks5EgressConfig>,
+    scope: Arc<ScopeInstance>,
+    runtime: Runtime,
+    stats: Arc<EgressProxyStats>,
+    pool: Arc<E2eStreamPool>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let Ok(v2_hdr) = encode_egress_request_v2(&dst, false) else {
+        let _ = send_socks5_reply(&mut tcp, REP_GENERAL_FAILURE, zero_addr).await;
+        return;
+    };
+    if send_socks5_reply(&mut tcp, REP_SUCCEEDED, zero_addr)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let (mut tcp_r, tcp_w) = tcp.into_split();
+
+    let (stage_res, init_read) = tokio::join!(
+        dial_stream_staged_with_failover(
+            &scope,
+            &runtime,
+            config.exit_peer,
+            &config.tcp_endpoint,
+            config.max_dial_attempts,
+            config.dial_timeout,
+            &stats,
+            Some(&pool),
+        ),
+        read_initial_early_data(&mut tcp_r, &runtime, config.early_data_wait),
+    );
+    let initial_data = match init_read {
+        InitialEarlyRead::Closed => return,
+        InitialEarlyRead::Data(buf) => Some(buf),
+        InitialEarlyRead::Timeout => None,
+    };
+    let mut staged_opt = match stage_res {
+        Ok(s) => Some(s),
+        Err(_) => return,
+    };
+
+    enum ColdReady {
+        Padded {
+            e2e_r: TlsPaddedRead<E2eStreamRead>,
+            e2e_w: Box<TlsPaddedWrite<E2eStreamWrite>>,
+            rem: Option<Vec<u8>>,
+            needs_flush: bool,
+        },
+        Raw {
+            e2e_r: E2eStreamRead,
+            e2e_w: E2eStreamWrite,
+            rem: Option<Vec<u8>>,
+            needs_flush: bool,
+        },
+    }
+
+    let attempts = config.max_dial_attempts.max(1);
+    let mut attempt = 0;
+    let ready: ColdReady = loop {
+        let staged = match staged_opt.take() {
+            Some(s) => s,
+            None => match dial_stream_staged_with_failover(
+                &scope,
+                &runtime,
+                config.exit_peer,
+                &config.tcp_endpoint,
+                attempts - attempt,
+                config.dial_timeout,
+                &stats,
+                Some(&pool),
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => return,
+            },
+        };
+
+        let cap = staged.max_confirm_data_size();
+        let app_slice = initial_data.as_deref().unwrap_or(&[]);
+        let tiny_mtu = cap < v2_hdr.len();
+
+        let (first_flight, pad_len, take, staged_padder) = if tiny_mtu {
+            (Vec::new(), 0, 0, None)
+        } else {
+            let app_max = cap.saturating_sub(v2_hdr.len());
+            if config.enable_tls_padder {
+                let sp = StagedTlsPadder::plan_initial(
+                    PadderConfig::tls_detect(),
+                    app_slice,
+                    app_max,
+                    ST_OVERHEAD,
+                );
+                let take = sp.initial_slice_len();
+                let pad_len = sp.pad_len();
+                let mut flight = Vec::with_capacity(v2_hdr.len() + take);
+                flight.extend_from_slice(&v2_hdr);
+                flight.extend_from_slice(&app_slice[..take]);
+                (flight, pad_len, take, Some(sp))
+            } else {
+                let take = app_slice.len().min(app_max);
+                let mut flight = Vec::with_capacity(v2_hdr.len() + take);
+                flight.extend_from_slice(&v2_hdr);
+                flight.extend_from_slice(&app_slice[..take]);
+                (flight, 0, take, None)
+            }
+        };
+
+        let confirm_res = with_clock_timeout(
+            runtime.clock.as_ref(),
+            config.dial_timeout,
+            staged.confirm_with_data_padded(&first_flight, pad_len),
+        )
+        .await;
+
+        match confirm_res {
+            Ok(Ok((e2e, consumed))) => {
+                let (raw_r, mut raw_w) = e2e.split();
+                let app_sent_len = if tiny_mtu {
+                    if raw_w.write_all(&v2_hdr).await.is_err() {
+                        return;
+                    }
+                    0
+                } else if consumed < v2_hdr.len() {
+                    if raw_w.write_all(&v2_hdr[consumed..]).await.is_err() {
+                        return;
+                    }
+                    0
+                } else {
+                    (consumed - v2_hdr.len()).min(take)
+                };
+
+                if app_sent_len > 0 {
+                    stats
+                        .tcp_bytes_tx
+                        .fetch_add(app_sent_len as u64, Ordering::Relaxed);
+                }
+
+                if config.enable_tls_padder {
+                    let (e2e_w, handled_offset) = match staged_padder {
+                        Some(sp) => sp.commit_into_write(raw_w, &app_slice[..app_sent_len]),
+                        None => (TlsPaddedWrite::new(raw_w, PadderConfig::tls_detect()), 0),
+                    };
+                    let rem = (handled_offset < app_slice.len())
+                        .then(|| app_slice[handled_offset..].to_vec());
+                    let needs_flush = tiny_mtu
+                        || rem.is_some()
+                        || handled_offset > app_sent_len
+                        || consumed < v2_hdr.len();
+                    break ColdReady::Padded {
+                        e2e_r: TlsPaddedRead::new(raw_r),
+                        e2e_w: Box::new(e2e_w),
+                        rem,
+                        needs_flush,
+                    };
+                }
+
+                let rem = (app_sent_len < app_slice.len())
+                    .then(|| app_slice[app_sent_len..].to_vec());
+                let needs_flush = tiny_mtu || rem.is_some() || consumed < v2_hdr.len();
+                break ColdReady::Raw {
+                    e2e_r: raw_r,
+                    e2e_w: raw_w,
+                    rem,
+                    needs_flush,
+                };
+            }
+            Ok(Err(err))
+                if err.failure_class() == FailureClass::PathFailure && attempt + 1 < attempts =>
+            {
+                pool.invalidate();
+                stats.failover_retries.fetch_add(1, Ordering::Relaxed);
+                attempt += 1;
+                continue;
+            }
+            _ => return,
+        }
+    };
+
+    stats.tcp_succeeded.fetch_add(1, Ordering::Relaxed);
+    stats.tcp_early_data_flows.fetch_add(1, Ordering::Relaxed);
+    match ready {
+        ColdReady::Padded {
+            e2e_r,
+            e2e_w,
+            rem,
+            needs_flush,
+        } => {
+            pump_tls_padded_stream_boxed(
+                tcp_r,
+                tcp_w,
+                e2e_r,
+                *e2e_w,
+                rem,
+                needs_flush,
+                stats,
+                shutdown_rx,
+            )
+            .await;
+        }
+        ColdReady::Raw {
+            e2e_r,
+            e2e_w,
+            rem,
+            needs_flush,
+        } => {
+            pump_raw_stream_boxed(
+                tcp_r,
+                tcp_w,
+                e2e_r,
+                e2e_w,
+                rem,
+                needs_flush,
+                stats,
+                shutdown_rx,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn pump_tls_padded_stream_boxed(
+    tcp_r: OwnedReadHalf,
+    tcp_w: OwnedWriteHalf,
+    e2e_r: TlsPaddedRead<E2eStreamRead>,
+    e2e_w: TlsPaddedWrite<E2eStreamWrite>,
+    initial_data: Option<Vec<u8>>,
+    flush_initial: bool,
+    stats: Arc<EgressProxyStats>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
+    Box::pin(pump_tls_padded_stream(
+        tcp_r,
+        tcp_w,
+        e2e_r,
+        e2e_w,
+        initial_data,
+        flush_initial,
+        stats,
+        shutdown_rx,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn pump_raw_stream_boxed(
+    tcp_r: OwnedReadHalf,
+    tcp_w: OwnedWriteHalf,
+    e2e_r: E2eStreamRead,
+    e2e_w: E2eStreamWrite,
+    initial_data: Option<Vec<u8>>,
+    flush_initial: bool,
+    stats: Arc<EgressProxyStats>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
+    Box::pin(pump_raw_stream(
+        tcp_r,
+        tcp_w,
+        e2e_r,
+        e2e_w,
+        initial_data,
+        flush_initial,
+        stats,
+        shutdown_rx,
+    ))
+}
+
 async fn pump_stream_with_optional_tls_padder(
-    mut tcp_r: OwnedReadHalf,
-    mut tcp_w: OwnedWriteHalf,
+    tcp_r: OwnedReadHalf,
+    tcp_w: OwnedWriteHalf,
     e2e: E2eStream,
     initial_data: Option<Vec<u8>>,
     enable_tls_padder: bool,
+    stats: Arc<EgressProxyStats>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    if enable_tls_padder {
+        let (raw_r, raw_w) = e2e.split();
+        pump_tls_padded_stream_boxed(
+            tcp_r,
+            tcp_w,
+            TlsPaddedRead::new(raw_r),
+            TlsPaddedWrite::new(raw_w, PadderConfig::tls_detect()),
+            initial_data,
+            true,
+            stats,
+            shutdown_rx,
+        )
+        .await;
+    } else {
+        let (e2e_r, e2e_w) = e2e.split();
+        pump_raw_stream_boxed(
+            tcp_r,
+            tcp_w,
+            e2e_r,
+            e2e_w,
+            initial_data,
+            true,
+            stats,
+            shutdown_rx,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_tls_padded_stream(
+    mut tcp_r: OwnedReadHalf,
+    mut tcp_w: OwnedWriteHalf,
+    mut e2e_r: TlsPaddedRead<E2eStreamRead>,
+    mut e2e_w: TlsPaddedWrite<E2eStreamWrite>,
+    initial_data: Option<Vec<u8>>,
+    flush_initial: bool,
     stats: Arc<EgressProxyStats>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     stats.tcp_active.fetch_add(1, Ordering::Relaxed);
 
-    if enable_tls_padder {
-        let (raw_r, raw_w) = e2e.split();
-        let mut e2e_r = TlsPaddedRead::new(raw_r);
-        let mut e2e_w = TlsPaddedWrite::new(raw_w, PadderConfig::tls_detect());
+    let tx_stats = Arc::clone(&stats);
+    let rx_stats = Arc::clone(&stats);
 
-        let tx_stats = Arc::clone(&stats);
-        let rx_stats = Arc::clone(&stats);
-
-        let c2s = async move {
-            // Immediately write any early-data initial bytes (e.g. TLS ClientHello) so
-            // TlsPaddedWrite emits `0x12 e2e::ST_PAD`, or flush the pending v2 egress header
-            // alone for server-speaks-first protocols.
-            if let Some(first) = initial_data {
-                if AsyncWriteExt::write_all(&mut e2e_w, &first).await.is_err()
-                    || AsyncWriteExt::flush(&mut e2e_w).await.is_err()
-                {
-                    return;
-                }
-                tx_stats
-                    .tcp_bytes_tx
-                    .fetch_add(first.len() as u64, Ordering::Relaxed);
-            } else if AsyncWriteExt::flush(&mut e2e_w).await.is_err() {
+    let c2s = async move {
+        if let Some(first) = initial_data {
+            if AsyncWriteExt::write_all(&mut e2e_w, &first).await.is_err()
+                || AsyncWriteExt::flush(&mut e2e_w).await.is_err()
+            {
                 return;
             }
-
-            let mut buf = vec![0u8; COPY_BUF_BYTES];
-            loop {
-                match tcp_r.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = AsyncWriteExt::shutdown(&mut e2e_w).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if AsyncWriteExt::write_all(&mut e2e_w, &buf[..n])
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        tx_stats.tcp_bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(_) => break,
-                }
-            }
-            let pstats = e2e_w.stats();
-            if pstats.tls_detected {
-                tx_stats.tls_padded_streams.fetch_add(1, Ordering::Relaxed);
-                tx_stats
-                    .tls_pad_bytes
-                    .fetch_add(pstats.pad_bytes, Ordering::Relaxed);
-            } else if pstats.app_bytes > 0 {
-                tx_stats
-                    .non_tls_passthrough_streams
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        };
-
-        let s2c = async move {
-            let mut buf = vec![0u8; COPY_BUF_BYTES];
-            loop {
-                match AsyncReadExt::read(&mut e2e_r, &mut buf).await {
-                    Ok(0) => {
-                        let _ = tcp_w.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if tcp_w.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        rx_stats.tcp_bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        let _ = tcp_w.shutdown().await;
-                        break;
-                    }
-                }
-            }
-        };
-
-        tokio::select! {
-            _ = async { tokio::join!(c2s, s2c); } => {}
-            _ = wait_shutdown(&mut shutdown_rx) => {}
+            tx_stats
+                .tcp_bytes_tx
+                .fetch_add(first.len() as u64, Ordering::Relaxed);
+        } else if flush_initial && AsyncWriteExt::flush(&mut e2e_w).await.is_err() {
+            return;
         }
-    } else {
-        let (mut e2e_r, mut e2e_w) = e2e.split();
-        let tx_stats = Arc::clone(&stats);
-        let rx_stats = Arc::clone(&stats);
 
-        let c2s = async move {
-            if let Some(first) = initial_data {
-                if e2e_w.write_all(&first).await.is_err() || e2e_w.flush().await.is_err() {
-                    return;
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            match tcp_r.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = AsyncWriteExt::shutdown(&mut e2e_w).await;
+                    break;
                 }
-                tx_stats
-                    .tcp_bytes_tx
-                    .fetch_add(first.len() as u64, Ordering::Relaxed);
-            } else if e2e_w.flush().await.is_err() {
+                Ok(n) => {
+                    if AsyncWriteExt::write_all(&mut e2e_w, &buf[..n])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tx_stats.tcp_bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        let pstats = e2e_w.stats();
+        if pstats.tls_detected {
+            tx_stats.tls_padded_streams.fetch_add(1, Ordering::Relaxed);
+            tx_stats
+                .tls_pad_bytes
+                .fetch_add(pstats.pad_bytes, Ordering::Relaxed);
+        } else if pstats.app_bytes > 0 {
+            tx_stats
+                .non_tls_passthrough_streams
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    };
+
+    let s2c = async move {
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            match AsyncReadExt::read(&mut e2e_r, &mut buf).await {
+                Ok(0) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    if tcp_w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    rx_stats.tcp_bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(c2s, s2c); } => {}
+        _ = wait_shutdown(&mut shutdown_rx) => {}
+    }
+
+    stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_raw_stream(
+    mut tcp_r: OwnedReadHalf,
+    mut tcp_w: OwnedWriteHalf,
+    mut e2e_r: E2eStreamRead,
+    mut e2e_w: E2eStreamWrite,
+    initial_data: Option<Vec<u8>>,
+    flush_initial: bool,
+    stats: Arc<EgressProxyStats>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    stats.tcp_active.fetch_add(1, Ordering::Relaxed);
+
+    let tx_stats = Arc::clone(&stats);
+    let rx_stats = Arc::clone(&stats);
+
+    let c2s = async move {
+        if let Some(first) = initial_data {
+            if e2e_w.write_all(&first).await.is_err() || e2e_w.flush().await.is_err() {
                 return;
             }
-
-            let mut buf = vec![0u8; COPY_BUF_BYTES];
-            loop {
-                match tcp_r.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = e2e_w.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if e2e_w.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        tx_stats.tcp_bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(_) => break,
-                }
-            }
-        };
-
-        let s2c = async move {
-            let mut buf = vec![0u8; COPY_BUF_BYTES];
-            loop {
-                match e2e_r.read(&mut buf).await {
-                    Ok(0) => {
-                        let _ = tcp_w.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        if tcp_w.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        rx_stats.tcp_bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        let _ = tcp_w.shutdown().await;
-                        break;
-                    }
-                }
-            }
-        };
-
-        tokio::select! {
-            _ = async { tokio::join!(c2s, s2c); } => {}
-            _ = wait_shutdown(&mut shutdown_rx) => {}
+            tx_stats
+                .tcp_bytes_tx
+                .fetch_add(first.len() as u64, Ordering::Relaxed);
+        } else if flush_initial && e2e_w.flush().await.is_err() {
+            return;
         }
+
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            match tcp_r.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = e2e_w.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    if e2e_w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    tx_stats.tcp_bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+    };
+
+    let s2c = async move {
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            match e2e_r.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    if tcp_w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    rx_stats.tcp_bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(c2s, s2c); } => {}
+        _ = wait_shutdown(&mut shutdown_rx) => {}
     }
 
     stats.tcp_active.fetch_sub(1, Ordering::Relaxed);

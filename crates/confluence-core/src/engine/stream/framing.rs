@@ -590,6 +590,53 @@ pub(crate) async fn write_e2e_record_padded<W: StreamWrite + ?Sized>(
     .await
 }
 
+/// Seals the 1.0 RTT confirmation `e2e::ST_DATA(seq = 0)` record — optionally coalesced
+/// atomically with a trailing `e2e::ST_PAD(seq = 1)` record when `body` is non-empty and
+/// `e2e_pad_body_len` is `Some` — and transmits it respecting `current_mtu`, `floor`, and
+/// optional hop-local `pad_state` (PR-0013).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_e2e_confirm_data_padded<W: StreamWrite + ?Sized>(
+    writer: &mut W,
+    tx_cipher: &mut StreamCipher,
+    body: &[u8],
+    e2e_pad_body_len: Option<usize>,
+    current_mtu: u16,
+    floor: u16,
+    clock: &dyn Clock,
+    e2e_scratch: &mut Vec<u8>,
+    chunk_scratch: &mut Vec<u8>,
+    pad_state: &mut StreamPadState,
+    pad_kind: PadFrameKind,
+) -> Result<(), CoreError> {
+    let chunk_cap = usize::from(current_mtu).min(STREAM_CHUNK);
+    if current_mtu < floor || chunk_cap == 0 {
+        return Err(CoreError::MtuTooSmall(current_mtu));
+    }
+    if let Some(pad_len) = e2e_pad_body_len {
+        debug_assert!(!body.is_empty());
+        if !tx_cipher.has_capacity(2) {
+            return Err(CoreError::Closed);
+        }
+        tx_cipher.seal_into(e2e_st::ST_DATA, body, e2e_scratch)?;
+        tx_cipher.seal_zero_pad_append(pad_len, e2e_scratch)?;
+    } else {
+        tx_cipher.seal_into(e2e_st::ST_DATA, body, e2e_scratch)?;
+    }
+    let mut dirty = false;
+    write_st_data_chunks_tracked(
+        writer,
+        e2e_scratch,
+        chunk_cap,
+        current_mtu,
+        clock,
+        chunk_scratch,
+        &mut dirty,
+        pad_state,
+        pad_kind,
+    )
+    .await
+}
+
 /// Writes raw bytes sliced into `ST_DATA` hop chunks of at most `chunk_cap` bytes each.
 #[allow(dead_code)]
 pub(crate) async fn write_st_data_chunks<W: StreamWrite + ?Sized>(

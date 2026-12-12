@@ -158,6 +158,128 @@ pub struct TlsPaddedWrite<W, G: PadRng = OsPadRng> {
     coalesce_scratch: Vec<u8>,
 }
 
+/// Staged 1.0 RTT confirmation planner for [`TlsPaddedWrite`] (paired with Confluence Core's
+/// `StagedStream::confirm_with_data_padded`, PR-0013).
+///
+/// Inspects the opening application bytes (e.g., TLS `ClientHello`) before confirmation,
+/// plans an atomic `(initial_slice_len, pad_len)` budget fitting within `max_app_write`, and
+/// preserves the exact TLS detection / handshake-chunk state when converted into a
+/// [`TlsPaddedWrite`] after confirmation completes.
+pub struct StagedTlsPadder<G: PadRng = OsPadRng> {
+    engine: PadderEngine<G>,
+    planned_app_len: usize,
+    planned_pad_len: usize,
+    buffered_probe_len: usize,
+    commit: Option<CommitAction>,
+}
+
+impl StagedTlsPadder<OsPadRng> {
+    /// Plans an opening 1.0 RTT confirmation flight using [`OsPadRng`].
+    #[must_use]
+    pub fn plan_initial(
+        config: PadderConfig,
+        app_initial: &[u8],
+        max_app_write: usize,
+        pad_overhead: usize,
+    ) -> Self {
+        Self::plan_initial_with_rng(config, OsPadRng, app_initial, max_app_write, pad_overhead)
+    }
+}
+
+impl<G: PadRng> StagedTlsPadder<G> {
+    /// Plans an opening 1.0 RTT confirmation flight with an explicit [`PadRng`].
+    #[must_use]
+    pub fn plan_initial_with_rng(
+        config: PadderConfig,
+        rng: G,
+        app_initial: &[u8],
+        max_app_write: usize,
+        pad_overhead: usize,
+    ) -> Self {
+        let mut engine = PadderEngine::new(&config, rng);
+        if app_initial.is_empty() || max_app_write == 0 {
+            return Self {
+                engine,
+                planned_app_len: 0,
+                planned_pad_len: 0,
+                buffered_probe_len: 0,
+                commit: None,
+            };
+        }
+        match engine.plan_write(app_initial, max_app_write, pad_overhead, false, true) {
+            WritePlan::BufferProbe { take } => {
+                engine.push_probe_bytes(&app_initial[..take]);
+                Self {
+                    engine,
+                    planned_app_len: 0,
+                    planned_pad_len: 0,
+                    buffered_probe_len: take,
+                    commit: None,
+                }
+            }
+            WritePlan::Emit {
+                from_buf,
+                pad_len,
+                commit,
+                ..
+            } => Self {
+                engine,
+                planned_app_len: from_buf,
+                planned_pad_len: pad_len,
+                buffered_probe_len: 0,
+                commit: Some(commit),
+            },
+        }
+    }
+
+    /// Number of leading bytes from `app_initial` to include in the confirmation flight.
+    #[must_use]
+    pub const fn initial_slice_len(&self) -> usize {
+        self.planned_app_len
+    }
+
+    /// Padding byte budget (`pad_len`) to pass to `StagedStream::confirm_with_data_padded`.
+    #[must_use]
+    pub const fn pad_len(&self) -> usize {
+        self.planned_pad_len
+    }
+
+    /// Commits the confirmed opening flight (`app_sent` bytes actually accepted out of
+    /// `&app_initial[..initial_slice_len()]`) and converts this planner into a steady-state
+    /// [`TlsPaddedWrite`] along with the total prefix offset in `app_initial` already handled
+    /// (transmitted or buffered for probing).
+    #[must_use]
+    pub fn commit_into_write<W: PaddedWriteSink>(
+        mut self,
+        sink: W,
+        app_sent: &[u8],
+    ) -> (TlsPaddedWrite<W, G>, usize) {
+        let handled = if let Some(commit) = self.commit {
+            let n = app_sent.len().min(self.planned_app_len);
+            if n > 0 {
+                let partial = (n < self.planned_app_len).then_some(&app_sent[..n]);
+                self.engine
+                    .commit_emit(n, self.planned_pad_len, commit, partial);
+            }
+            n
+        } else {
+            self.buffered_probe_len
+        };
+        (
+            TlsPaddedWrite {
+                sink,
+                engine: self.engine,
+                probe_drain: [0u8; TLS_RECORD_HEADER_LEN],
+                probe_drain_pos: 0,
+                probe_drain_len: 0,
+                probe_drain_is_tls: false,
+                coalesce_scratch: Vec::new(),
+            },
+            handled,
+        )
+    }
+}
+
 impl<W: PaddedWriteSink> TlsPaddedWrite<W, OsPadRng> {
     /// Creates a new `TlsPaddedWrite` backed by the OS CSPRNG ([`OsPadRng`]).
     #[must_use]

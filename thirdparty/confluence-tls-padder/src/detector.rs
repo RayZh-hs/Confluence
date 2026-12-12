@@ -521,6 +521,40 @@ impl<G: PadRng> PadderEngine<G> {
         always_reserve_overhead: bool,
         emit_padding: bool,
     ) -> WritePlan {
+        self.plan_write_inner(
+            buf,
+            max_write_size,
+            pad_overhead,
+            always_reserve_overhead,
+            emit_padding,
+            true,
+        )
+    }
+
+    /// Plans the single opening 1.0 RTT confirmation flight (`StagedTlsPadder`).
+    ///
+    /// Disables artificial chunk splitting (`handshake_split_threshold`) on this single flight so
+    /// modern post-quantum TLS 1.3 `ClientHello` records (e.g. `X25519MLKEM768`, ~1.6–1.9 KB)
+    /// transmit intact inside `confirm_with_data_padded(seq = 0)` + `e2e::ST_PAD(seq = 1)`
+    /// instead of stalling a full extra RTT waiting for `OPEN_OK` to deliver the trailing fragment.
+    pub(crate) fn plan_write_staged(
+        &mut self,
+        buf: &[u8],
+        max_write_size: usize,
+        pad_overhead: usize,
+    ) -> WritePlan {
+        self.plan_write_inner(buf, max_write_size, pad_overhead, false, true, false)
+    }
+
+    fn plan_write_inner(
+        &mut self,
+        buf: &[u8],
+        max_write_size: usize,
+        pad_overhead: usize,
+        always_reserve_overhead: bool,
+        emit_padding: bool,
+        allow_split: bool,
+    ) -> WritePlan {
         debug_assert!(!buf.is_empty());
         let max_write = max_write_size.max(1);
         let no_pad_limit = if always_reserve_overhead {
@@ -586,6 +620,7 @@ impl<G: PadRng> PadderEngine<G> {
                     pad_overhead,
                     no_pad_limit,
                     emit_padding,
+                    allow_split,
                 )
             }
             DetectionState::TlsHandshake => {
@@ -647,6 +682,7 @@ impl<G: PadRng> PadderEngine<G> {
         pad_overhead: usize,
         no_pad_limit: usize,
         emit_padding: bool,
+        allow_split: bool,
     ) -> WritePlan {
         let total_avail = self.probe_len + buf.len();
         let check_len = total_avail.min(TLS_RECORD_HEADER_LEN);
@@ -674,7 +710,11 @@ impl<G: PadRng> PadderEngine<G> {
         }
 
         // Valid 5-byte TLS Handshake header detected!
-        let (desired_chunk, split_applied) = self.choose_tls_chunk_len(cfg, total_avail);
+        let (desired_chunk, split_applied) = if allow_split {
+            self.choose_tls_chunk_len(cfg, total_avail)
+        } else {
+            (total_avail, false)
+        };
         let desired_pad = if emit_padding {
             self.choose_handshake_pad(cfg, desired_chunk)
         } else {

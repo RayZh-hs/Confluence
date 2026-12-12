@@ -2710,16 +2710,65 @@ fn native_e2e_staged_tls_padder_confirm_with_data_padded() {
         w3.shutdown().await?;
         assert_eq!(r3.read(&mut [0u8; 4]).await?, 0);
 
+        // 4. Post-quantum TLS 1.3 ClientHello (~1,750 B > handshake_split_threshold 1400 B)
+        // must NOT split across OPEN_OK; the entire ClientHello + random e2e::ST_PAD must
+        // fit in the single 1.0 RTT confirmation flight!
+        let pq_ch = tls13_client_hello(1750);
+        let staged4 = origin
+            .dial_stream_staged_via(
+                dest.public_key(),
+                "staged-pad",
+                ExplicitPath::direct(4, "mem", b"dest".to_vec()),
+            )
+            .await?;
+        let sp4 = StagedTlsPadder::plan_initial_with_rng(
+            PadderConfig::tls_detect(),
+            SeededPadRng::new(94),
+            &pq_ch,
+            staged4.max_confirm_data_size(),
+            ST_OVERHEAD,
+        );
+        assert_eq!(
+            sp4.initial_slice_len(),
+            pq_ch.len(),
+            "PQ ClientHello must not be split across OPEN_OK on staged confirmation"
+        );
+        assert!(
+            sp4.pad_len() >= 64,
+            "PQ ClientHello must still emit random e2e::ST_PAD on seq=1"
+        );
+        let before4 = wire_tx.lock().unwrap().len();
+        let (e2e4, consumed4) = staged4
+            .confirm_with_data_padded(&pq_ch[..sp4.initial_slice_len()], sp4.pad_len())
+            .await?;
+        assert_eq!(consumed4, pq_ch.len());
+        assert_eq!(
+            parse_single_outer_st_data_len(&wire_tx.lock().unwrap()[before4..]),
+            ST_OVERHEAD + pq_ch.len() + sp4.pad_len()
+        );
+        let (mut r4, raw_w4) = e2e4.split();
+        let (mut w4, handled4) = sp4.commit_into_write(raw_w4, &pq_ch[..consumed4]);
+        assert_eq!(handled4, pq_ch.len());
+        assert!(w4.stats().tls_detected);
+        assert_eq!(w4.stats().burst_splits, 0);
+        let mut echo_pq = vec![0u8; pq_ch.len()];
+        r4.read_exact(&mut echo_pq).await?;
+        assert_eq!(echo_pq, pq_ch);
+        w4.shutdown().await?;
+        assert_eq!(r4.read(&mut [0u8; 4]).await?, 0);
+
         Ok::<(), CoreError>(())
     });
     assert_eq!(res, Some(Ok(())));
     tr.spawner.drive_until_idle();
+    let pq_len = tls13_client_hello(1750).len();
     let expected = (ch.len()
         + app1.len()
         + app2.len()
         + app3.len()
         + steady.len()
         + short_tls_prefix.len()
-        + plain_http.len()) as u64;
+        + plain_http.len()
+        + pq_len) as u64;
     assert_eq!(gate.ingress(), expected);
 }

@@ -1118,13 +1118,14 @@ async fn cold_miss_confirm_with_data_padded_tls_and_banner() {
         .await
         .unwrap();
 
-    // 1. Cold-miss TLS ClientHello + follow-up TLS record.
+    // 1. Cold-miss post-quantum TLS 1.3 ClientHello (~1,750 B > 1400 B split threshold)
+    // + follow-up TLS record.
     {
         let (rep, mut s) = socks5_connect_v4(socks.local_addr(), echo_addr).await;
         assert_eq!(rep, 0x00);
-        // Synthetic valid TLS 1.2/1.3 ClientHello record (content_type=0x16, version=0x0301, len=512).
-        let mut client_hello = vec![0x16, 0x03, 0x01, 0x02, 0x00];
-        client_hello.extend(vec![0x42u8; 512]);
+        // Synthetic post-quantum TLS 1.3 ClientHello record (content_type=0x16, version=0x0301, len=1750).
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x06, 0xd6];
+        client_hello.extend(vec![0x42u8; 1750]);
         s.write_all(&client_hello).await.unwrap();
         let mut echo1 = vec![0u8; client_hello.len()];
         s.read_exact(&mut echo1).await.unwrap();
@@ -1176,6 +1177,129 @@ async fn cold_miss_confirm_with_data_padded_tls_and_banner() {
     assert_eq!(pstats.non_tls_passthrough_streams, 1);
 
     socks.shutdown();
+    client_scope.begin_shutdown();
+    exit_node.begin_shutdown_all();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_pool_adaptive_idle_scale_down_and_burst_recovery() {
+    let rt = tokio_runtime(tokio::runtime::Handle::current());
+    let exit_kp = ScopeKeypair::generate();
+    let exit_pk = exit_kp.public_key();
+    let client_kp = ScopeKeypair::generate();
+    let client_pk = client_kp.public_key();
+
+    let exit_cred = Credential::from_slice(b"pool-cred").unwrap();
+    let local_acl =
+        EgressAcl::public_internet_only().with_allow_v4(Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 32));
+    let exit_auth = Arc::new(StaticAuthorizer::new());
+    exit_auth
+        .add_rule(
+            StaticRule::new(
+                PeerMatch::Exact(client_pk),
+                TargetMatch::endpoint("egress/tcp", None),
+            )
+            .with_credential(exit_cred.clone()),
+        )
+        .unwrap();
+    let exit_node = Node::builder(rt.clone()).build();
+    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+        .with_authorizer(exit_auth)
+        .build();
+    exit_node.add_scope(Arc::clone(&exit_scope)).unwrap();
+    let egress_cfg = EgressConfig::default().with_acl(local_acl.clone());
+    let egress_stats = EgressEndpointStats::new();
+    let _eg_guard = exit_scope
+        .publish_stream_endpoint(
+            "egress/tcp",
+            Arc::new(EgressStreamEndpoint::new(
+                rt.clone(),
+                egress_cfg,
+                Arc::clone(&egress_stats),
+            )),
+        )
+        .unwrap();
+
+    let tcp_listener = TcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        TcpConfig::default(),
+        Arc::clone(&rt.clock),
+    )
+    .await
+    .unwrap();
+    let exit_addr = tcp_listener.local_addr();
+    let exit_srv = Arc::clone(&exit_node);
+    rt.spawner.spawn(Box::pin(async move {
+        let _ = exit_srv.serve_stream_listener(tcp_listener).await;
+    }));
+
+    let client_creds = Arc::new(StaticCredentials::new());
+    client_creds.set_default(exit_pk, exit_cred).unwrap();
+    let paths = Arc::new(StaticPathTable::new());
+    paths
+        .set_candidates(
+            exit_pk,
+            None,
+            Plane::Stream,
+            vec![RouteCandidate::new(ExplicitPath::direct(
+                1,
+                "tcp",
+                exit_addr.to_string().into_bytes(),
+            ))],
+        )
+        .unwrap();
+    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+        .with_credentials(client_creds)
+        .with_path_source(paths)
+        .build();
+    client_scope
+        .register_stream_carrier("tcp", TcpCarrier::with_defaults(Arc::clone(&rt.clock)))
+        .unwrap();
+
+    let mut pool_cfg = StreamPoolConfig::default()
+        .with_target_idle(6)
+        .with_max_concurrent_dials(4)
+        .with_max_idle_age(Duration::from_millis(120))
+        .with_idle_scale_down(2, Duration::from_millis(100));
+    pool_cfg.sweep_interval = Duration::from_millis(30);
+
+    let pool = confluence_egress::E2eStreamPool::start(
+        Arc::clone(&client_scope),
+        rt.clone(),
+        exit_pk,
+        "egress/tcp",
+        pool_cfg,
+    );
+
+    // 1. Starts active: warms to target_idle = 6.
+    for _ in 0..40 {
+        if pool.stats().snapshot().idle_current >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pool.stats().snapshot().idle_current, 6);
+
+    // 2. After idle_scale_down_after + max_idle_age, expires down and holds at min_idle = 2.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let idle_snap = pool.stats().snapshot();
+    assert_eq!(idle_snap.target_idle, 2);
+    assert_eq!(idle_snap.idle_current, 2);
+
+    // 3. A single checkout immediately reactivates and refills back to target_idle = 6.
+    let s = pool.try_checkout().expect("must serve from min_idle floor");
+    drop(s);
+    for _ in 0..40 {
+        if pool.stats().snapshot().idle_current >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let active_snap = pool.stats().snapshot();
+    assert_eq!(active_snap.target_idle, 6);
+    assert_eq!(active_snap.idle_current, 6);
+
+    pool.shutdown();
     client_scope.begin_shutdown();
     exit_node.begin_shutdown_all();
 }

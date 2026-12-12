@@ -35,8 +35,14 @@ pub const DEFAULT_POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Configuration for [`E2eStreamPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPoolConfig {
-    /// Target number of warm idle streams maintained in the background (`0` disables pooling).
+    /// Target number of warm idle streams maintained while active (`0` disables pooling).
     pub target_idle: usize,
+    /// Lower target idle floor used when no checkouts occur for [`Self::idle_scale_down_after`].
+    /// Defaults to `target_idle` (no scale-down).
+    pub min_idle: usize,
+    /// Inactivity window after which the pool stops replenishing above [`Self::min_idle`]
+    /// (`Duration::ZERO` disables idle scale-down).
+    pub idle_scale_down_after: Duration,
     /// Upper cap on idle streams stored in the pool.
     pub max_idle: usize,
     /// Maximum time an unused stream may remain parked before clean `ST_FIN` retirement.
@@ -57,6 +63,8 @@ impl Default for StreamPoolConfig {
     fn default() -> Self {
         Self {
             target_idle: DEFAULT_POOL_TARGET_IDLE,
+            min_idle: DEFAULT_POOL_TARGET_IDLE,
+            idle_scale_down_after: Duration::ZERO,
             max_idle: DEFAULT_POOL_MAX_IDLE,
             max_idle_age: DEFAULT_POOL_MAX_IDLE_AGE,
             max_concurrent_dials: DEFAULT_POOL_MAX_CONCURRENT_DIALS,
@@ -73,9 +81,24 @@ impl StreamPoolConfig {
     #[must_use]
     pub fn with_target_idle(mut self, target_idle: usize) -> Self {
         self.target_idle = target_idle;
+        if self.idle_scale_down_after.is_zero() {
+            self.min_idle = target_idle;
+        } else {
+            self.min_idle = self.min_idle.min(target_idle);
+        }
         if self.max_idle < target_idle {
             self.max_idle = target_idle;
         }
+        self
+    }
+
+    /// Enables adaptive idle scale-down: after `idle_after` with no checkouts, the background
+    /// driver stops replenishing above `min_idle` (letting excess warm streams expire cleanly via
+    /// `ST_FIN`) and immediately bursts back up to `target_idle` on the next checkout.
+    #[must_use]
+    pub fn with_idle_scale_down(mut self, min_idle: usize, idle_after: Duration) -> Self {
+        self.min_idle = min_idle.min(self.target_idle);
+        self.idle_scale_down_after = idle_after;
         self
     }
 
@@ -194,12 +217,35 @@ struct PoolInner {
     peer: PublicKey,
     endpoint: String,
     config: StreamPoolConfig,
+    started_at: MonotonicTime,
+    last_checkout_ns: AtomicU64,
     idle: Mutex<VecDeque<PooledStream>>,
     generation: AtomicU64,
     shutdown_flag: AtomicBool,
     wake_replenish: Notify,
     dial_sem: Arc<Semaphore>,
     stats: Arc<StreamPoolStats>,
+}
+
+fn elapsed_ns_since(start: MonotonicTime, now: MonotonicTime) -> u64 {
+    let ns = now.saturating_duration_since(start).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+fn effective_target_idle(inner: &PoolInner, now: MonotonicTime) -> usize {
+    if inner.config.idle_scale_down_after.is_zero()
+        || inner.config.min_idle >= inner.config.target_idle
+    {
+        return inner.config.target_idle;
+    }
+    let now_ns = elapsed_ns_since(inner.started_at, now);
+    let last_ns = inner.last_checkout_ns.load(Ordering::Relaxed);
+    let since_checkout = Duration::from_nanos(now_ns.saturating_sub(last_ns));
+    if since_checkout >= inner.config.idle_scale_down_after {
+        inner.config.min_idle
+    } else {
+        inner.config.target_idle
+    }
 }
 
 /// Client-side pool of pre-warmed [`E2eStream`]s targeting one `(peer, endpoint)` egress service.
@@ -238,12 +284,15 @@ impl E2eStreamPool {
         let max_dials = config.max_concurrent_dials.max(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let started_at = runtime.clock.now();
         let inner = Arc::new(PoolInner {
             scope,
             runtime: runtime.clone(),
             peer,
             endpoint: endpoint.into(),
             config,
+            started_at,
+            last_checkout_ns: AtomicU64::new(0),
             idle: Mutex::new(VecDeque::new()),
             generation: AtomicU64::new(1),
             shutdown_flag: AtomicBool::new(false),
@@ -274,6 +323,10 @@ impl E2eStreamPool {
         }
 
         let now = self.inner.runtime.clock.now();
+        let now_ns = elapsed_ns_since(self.inner.started_at, now);
+        self.inner
+            .last_checkout_ns
+            .fetch_max(now_ns, Ordering::Relaxed);
         let cur_gen = self.inner.generation.load(Ordering::Acquire);
         let mut chosen: Option<E2eStream> = None;
         let mut need_replenish = false;
@@ -423,12 +476,11 @@ async fn run_pool_driver(inner: Arc<PoolInner>, mut shutdown_rx: watch::Receiver
 
         sweep_idle(&inner);
 
+        let target = effective_target_idle(&inner, inner.runtime.clock.now());
+        inner.stats.target_idle.store(target, Ordering::Relaxed);
         let idle_now = inner.idle.lock().len();
         let in_flight = inner.stats.warming_in_flight.load(Ordering::Acquire);
-        let deficit = inner
-            .config
-            .target_idle
-            .saturating_sub(idle_now.saturating_add(in_flight));
+        let deficit = target.saturating_sub(idle_now.saturating_add(in_flight));
 
         if deficit > 0 {
             let fails = consecutive_fail.load(Ordering::Acquire);
@@ -513,13 +565,24 @@ async fn run_pool_driver(inner: Arc<PoolInner>, mut shutdown_rx: watch::Receiver
                             task_fails.fetch_add(1, Ordering::AcqRel);
                             task_inner.stats.warm_failed.fetch_add(1, Ordering::Relaxed);
                             if err.failure_class() == FailureClass::PathFailure {
-                                // Bump generation so stale idle streams on the degraded path
-                                // are retired and next warm-up picks the failover path.
-                                task_inner.generation.fetch_add(1, Ordering::AcqRel);
-                                task_inner
-                                    .stats
-                                    .invalidations
-                                    .fetch_add(1, Ordering::Relaxed);
+                                // Bump generation at most once per generation so concurrent failed
+                                // warm-up dials do not cascade-invalidate streams already warmed on
+                                // the newly selected failover path.
+                                if task_inner
+                                    .generation
+                                    .compare_exchange(
+                                        dial_gen,
+                                        dial_gen.wrapping_add(1),
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    task_inner
+                                        .stats
+                                        .invalidations
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             tracing::debug!(
                                 error_code = err.static_code(),

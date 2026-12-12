@@ -206,7 +206,7 @@ impl<G: PadRng> StagedTlsPadder<G> {
                 commit: None,
             };
         }
-        match engine.plan_write(app_initial, max_app_write, pad_overhead, false, true) {
+        match engine.plan_write_staged(app_initial, max_app_write, pad_overhead) {
             WritePlan::BufferProbe { take } => {
                 engine.push_probe_bytes(&app_initial[..take]);
                 Self {

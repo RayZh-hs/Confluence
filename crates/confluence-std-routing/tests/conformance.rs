@@ -19,8 +19,8 @@ use confluence_core::testing::{
 };
 use confluence_core::{CoreError, Node, Plane, PublicKey, ScopeInstance, ScopeKeypair};
 use confluence_std_routing::{
-    DnsPolicy, DnsResolvingPathSource, FailoverConfig, FailoverPathSource, HostResolver, PathRacer,
-    RouteCandidate, RoutingError, StaticPathTable,
+    DnsPolicy, DnsResolvingPathSource, FailoverConfig, FailoverPathSource, HostResolver,
+    LatencyConfig, LatencyPathSource, PathRacer, RouteCandidate, RoutingError, StaticPathTable,
 };
 use parking_lot::Mutex;
 
@@ -1276,4 +1276,387 @@ fn su08_sync_from_static_table_is_atomic_prunes_removed_preserves_health_and_app
         .unwrap()
         .unwrap();
     assert_eq!(p_c.first_channel, "c1-clean");
+}
+
+#[test]
+fn latency_passive_ewma_hysteresis_min_dwell_and_bias() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA1; 32]);
+
+    let p_split = ExplicitPath::direct(0, "la-v6-split", b"a".to_vec());
+    let p_stream = ExplicitPath::direct(0, "la-v6-stream", b"b".to_vec());
+    let p_hk = ExplicitPath::direct(0, "hk-split", b"c".to_vec());
+
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p_split.clone()),
+                RouteCandidate::new(p_stream.clone()),
+                RouteCandidate::new(p_hk.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            ewma_alpha_permille: 500,
+            hysteresis_abs: Duration::from_millis(20),
+            hysteresis_rel_permille: 150,
+            min_dwell: Duration::from_secs(30),
+            sample_max_age: Duration::from_secs(180),
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+    assert!(latency.set_candidate_bias(peer, None, Plane::Stream, &p_split, -15));
+    assert!(latency.set_candidate_bias(peer, None, Plane::Stream, &p_hk, -15));
+
+    // 1. Initial unmeasured selection follows static order (la-v6-split).
+    let d1 = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.first_channel, "la-v6-split");
+
+    // Passive setup completes after 200ms -> EWMA=200ms, bias=-15ms => effective score=185ms.
+    tr.clock.advance(Duration::from_millis(200));
+    latency.report_outcome(d1.id, PathOutcome::Established { mtu: 1400 });
+
+    // 2. Probing la-v6-stream at 190ms (bias 0 -> score 190ms) keeps la-v6-split (185ms) active.
+    let u_stream = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_stream,
+        Duration::from_millis(190),
+    );
+    assert!(!u_stream.switched);
+    assert_eq!(u_stream.active_carrier.as_deref(), Some("la-v6-split"));
+
+    // 3. Initial probe finds hk-split at 130ms (bias -15ms -> score 115ms, 37.8% faster than 185ms).
+    // First deliberate switch succeeds immediately without waiting min_dwell.
+    let u_hk = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_hk,
+        Duration::from_millis(130),
+    );
+    assert!(u_hk.switched);
+    assert!(!u_hk.severe_degradation);
+    assert_eq!(u_hk.previous_carrier.as_deref(), Some("la-v6-split"));
+    assert_eq!(u_hk.active_carrier.as_deref(), Some("hk-split"));
+
+    // Next resolve_path MUST return hk-split (inner StaticPathTable index 0 must NOT override!).
+    let d2 = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2.first_channel, "hk-split");
+    tr.clock.advance(Duration::from_millis(130));
+    latency.report_outcome(d2.id, PathOutcome::Established { mtu: 1400 });
+
+    // 4. Within min_dwell (10s < 30s), even a much faster challenger must NOT cause flapping.
+    tr.clock.advance(Duration::from_secs(10));
+    let u_blocked_dwell = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_split,
+        Duration::from_millis(60), // EWMA blends 200/60 -> 130ms, score 115ms
+    );
+    assert!(!u_blocked_dwell.switched);
+    let u_blocked_dwell2 = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_split,
+        Duration::from_millis(50), // EWMA blends 130/50 -> 90ms, score 75ms (much faster!)
+    );
+    assert!(!u_blocked_dwell2.switched);
+    assert_eq!(u_blocked_dwell2.active_carrier.as_deref(), Some("hk-split"));
+
+    // 5. After min_dwell passes (total +31s since switch), hysteresis is enforced cleanly:
+    // First nudge la-v6-split to ~120ms (score 105ms vs hk-split 115ms -> diff 10ms < 20ms abs).
+    tr.clock.advance(Duration::from_secs(21));
+    let u_small_diff = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_split,
+        Duration::from_millis(150), // EWMA blends 90/150 -> 120ms, score 105ms
+    );
+    assert!(!u_small_diff.switched);
+
+    // Now drop la-v6-split so score beats hk-split by >=20ms AND >=15% (e.g. score 90ms vs 115ms).
+    let u_switch_back = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_split,
+        Duration::from_millis(90), // EWMA blends 120/90 -> 105ms, score 90ms (diff 25ms, 21.7%)
+    );
+    assert!(u_switch_back.switched);
+    assert_eq!(u_switch_back.active_carrier.as_deref(), Some("la-v6-split"));
+
+    let snaps = latency.snapshot();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].switches_total, 2);
+    assert_eq!(snaps[0].active_index, Some(0));
+    assert_eq!(snaps[0].candidates[0].passive_samples, 1);
+    assert_eq!(snaps[0].candidates[0].probe_samples, 4);
+}
+
+#[test]
+fn latency_failover_bypasses_dwell_flags_severe_degradation_and_recovers() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA2; 32]);
+    let peer_other = PublicKey::from_bytes([0xA3; 32]);
+    let shared_hop = HopSpec::new(PublicKey::from_bytes([0x55; 32]), "transit/la");
+
+    let p0 = ExplicitPath::direct(0, "la-v6-split", b"0".to_vec());
+    let p1 = ExplicitPath::direct(0, "hk-split", b"1".to_vec()).with_hops(vec![shared_hop.clone()]);
+    let p_other_hop =
+        ExplicitPath::direct(0, "hk-other", b"2".to_vec()).with_hops(vec![shared_hop]);
+    let p_other_direct = ExplicitPath::direct(0, "direct-other", b"3".to_vec());
+
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p0.clone()),
+                RouteCandidate::new(p1.clone()),
+            ],
+        )
+        .unwrap();
+    table
+        .set_candidates(
+            peer_other,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p_other_hop),
+                RouteCandidate::new(p_other_direct),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            failover: FailoverConfig {
+                initial_cooldown: Duration::from_secs(5),
+                max_cooldown: Duration::from_secs(30),
+                ..FailoverConfig::default()
+            },
+            ewma_alpha_permille: 1000, // immediate update for deterministic threshold check
+            min_dwell: Duration::from_secs(60),
+            severe_degradation_abs: Duration::from_millis(150),
+            severe_degradation_ratio_permille: 2000,
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    // Establish initial winner p0 at 150ms and backup p1 at 160ms.
+    let d0 = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d0.first_channel, "la-v6-split");
+    tr.clock.advance(Duration::from_millis(150));
+    latency.report_outcome(d0.id, PathOutcome::Established { mtu: 1400 });
+    latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(160));
+
+    // DestinationApp failure must NOT penalize p0 or put it in cooldown.
+    let u_app = latency.record_probe_failure(
+        peer,
+        None,
+        Plane::Stream,
+        &p0,
+        &CoreError::TargetRefused,
+    );
+    assert!(!u_app.switched);
+    assert!(!u_app.severe_degradation);
+
+    // PathFailure on active p0 immediately fails over to p1 (bypassing 60s min_dwell) and flags severe!
+    let u_fail =
+        latency.record_probe_failure(peer, None, Plane::Stream, &p0, &CoreError::Timeout);
+    assert!(u_fail.switched);
+    assert!(u_fail.severe_degradation);
+    assert_eq!(u_fail.active_carrier.as_deref(), Some("hk-split"));
+    assert_eq!(latency.severe_degradations_total(peer, None, Plane::Stream), 1);
+
+    // HopRejected on p1 cools down shared_hop across peer_other too!
+    let u_hop = latency.record_probe_failure(
+        peer,
+        None,
+        Plane::Stream,
+        &p1,
+        &CoreError::hop_rejected(0, CoreError::Busy),
+    );
+    assert!(u_hop.severe_degradation || !u_hop.switched); // both p0 and p1 are now cooling!
+
+    // peer_other immediately skips p_other_hop due to cross-route hop penalty.
+    let d_other = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer_other, "svc", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_other.first_channel, "direct-other");
+
+    // All-in-cooldown on peer still returns earliest-expiry candidate (p0) rather than NoPath.
+    let d_probe = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_probe.first_channel, "la-v6-split");
+
+    // Advance past cooldown & dwell: p0 recovers first at 150ms while p1 still carries its
+    // failure penalty (660ms), so p0 immediately reclaims active status (severe_degradations -> 2).
+    tr.clock.advance(Duration::from_secs(70));
+    let u_p0_rec =
+        latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(150));
+    assert!(u_p0_rec.switched);
+    assert_eq!(u_p0_rec.active_carrier.as_deref(), Some("la-v6-split"));
+    latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(160));
+    let d_recover = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_recover.first_channel, "la-v6-split");
+
+    // Advance past min_dwell, keep p1 fresh at 160ms, and severely degrade active p0 to 400ms
+    // (400 - 160 = 240ms >= 150ms, 400 / 160 = 2.5x >= 2.0x) -> switches to hk-split + severe!
+    tr.clock.advance(Duration::from_secs(70));
+    latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(160));
+    let u_severe =
+        latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(400));
+    assert!(u_severe.switched);
+    assert!(u_severe.severe_degradation);
+    assert_eq!(u_severe.active_carrier.as_deref(), Some("hk-split"));
+    assert_eq!(latency.severe_degradations_total(peer, None, Plane::Stream), 3);
+}
+
+#[test]
+fn latency_staleness_mark_all_stale_and_probe_targets() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA4; 32]);
+
+    let p0 = ExplicitPath::direct(0, "c0", b"0".to_vec());
+    let p1 = ExplicitPath::direct(0, "c1", b"1".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p0.clone()),
+                RouteCandidate::new(p1.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            ewma_alpha_permille: 300,
+            min_dwell: Duration::from_secs(60),
+            sample_max_age: Duration::from_secs(120),
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    // Elect c0 via passive dial at 100ms, probe c1 at 300ms.
+    let d0 = tr
+        .spawner
+        .try_block_on(latency.resolve_path(peer, "ep", Plane::Stream))
+        .unwrap()
+        .unwrap();
+    tr.clock.advance(Duration::from_millis(100));
+    latency.report_outcome(d0.id, PathOutcome::Established { mtu: 1400 });
+    latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(300));
+
+    // Active c0 is fresh (<20s) -> probe_targets skips active c0, probes backup c1.
+    tr.clock.advance(Duration::from_secs(10));
+    let targets = latency.probe_targets(peer, None, Plane::Stream, Duration::from_secs(20));
+    assert_eq!(targets.len(), 2);
+    assert!(targets[0].is_active);
+    assert!(!targets[0].needs_probe);
+    assert_eq!(targets[0].path.id, 0);
+    assert!(!targets[1].is_active);
+    assert!(targets[1].needs_probe);
+
+    // Simulate laptop wake-up: mark_all_stale clears dwell lock and forces EWMA reset on next sample.
+    latency.mark_all_stale();
+    let targets_wake = latency.probe_targets(peer, None, Plane::Stream, Duration::from_secs(20));
+    assert!(targets_wake[0].needs_probe);
+    assert!(targets_wake[1].needs_probe);
+
+    // Post-wake probes: c0 is now 400ms (reset directly to 400ms, NOT blended with 100ms!),
+    // c1 is now 120ms (reset directly to 120ms) -> switches immediately without waiting 60s dwell!
+    latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(400));
+    let u_wake =
+        latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(120));
+    assert!(u_wake.switched);
+    assert_eq!(u_wake.active_carrier.as_deref(), Some("c1"));
+
+    let snap = &latency.snapshot()[0];
+    assert_eq!(snap.candidates[0].ewma_us, Some(400_000));
+    assert_eq!(snap.candidates[1].ewma_us, Some(120_000));
+}
+
+#[test]
+fn latency_min_mtu_and_resolve_candidates_ordering() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA5; 32]);
+
+    let p_low = ExplicitPath::direct(0, "low-mtu", b"0".to_vec());
+    let p_slow = ExplicitPath::direct(0, "high-slow", b"1".to_vec());
+    let p_fast = ExplicitPath::direct(0, "high-fast", b"2".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Datagram,
+            vec![
+                RouteCandidate::new(p_low.clone()).with_max_mtu(1200),
+                RouteCandidate::new(p_slow.clone()).with_max_mtu(1450),
+                RouteCandidate::new(p_fast.clone()).with_max_mtu(1450),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::new(Arc::clone(&table), Arc::clone(&tr.runtime.clock));
+    latency.sync_from_static_table(&table).unwrap();
+    latency.record_probe_success(peer, None, Plane::Datagram, &p_low, Duration::from_millis(20));
+    latency.record_probe_success(peer, None, Plane::Datagram, &p_slow, Duration::from_millis(250));
+    latency.record_probe_success(peer, None, Plane::Datagram, &p_fast, Duration::from_millis(80));
+
+    // Requesting min_mtu=1400 strictly excludes low-mtu (1200) and orders high-fast before high-slow.
+    let cands = latency
+        .resolve_candidates(peer, "egress/udp", Plane::Datagram, 1400)
+        .unwrap();
+    assert_eq!(cands.len(), 2);
+    assert_eq!(cands[0].first_channel, "high-fast");
+    assert_eq!(cands[1].first_channel, "high-slow");
 }

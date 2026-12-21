@@ -1306,6 +1306,7 @@ fn latency_passive_ewma_hysteresis_min_dwell_and_bias() {
         Arc::clone(&tr.runtime.clock),
         LatencyConfig {
             ewma_alpha_permille: 500,
+            rttvar_weight_permille: 0,
             hysteresis_abs: Duration::from_millis(20),
             hysteresis_rel_permille: 150,
             min_dwell: Duration::from_secs(30),
@@ -1659,4 +1660,428 @@ fn latency_min_mtu_and_resolve_candidates_ordering() {
     assert_eq!(cands.len(), 2);
     assert_eq!(cands[0].first_channel, "high-fast");
     assert_eq!(cands[1].first_channel, "high-slow");
+}
+
+#[test]
+fn latency_probation_requires_consecutive_clean_successes_before_preempting_healthy_winner() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA6; 32]);
+
+    let p_fast = ExplicitPath::direct(0, "la-stream", b"0".to_vec());
+    let p_steady = ExplicitPath::direct(0, "la-v6-stream", b"1".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p_fast.clone()),
+                RouteCandidate::new(p_steady.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            failover: FailoverConfig {
+                initial_cooldown: Duration::from_secs(5),
+                max_cooldown: Duration::from_secs(30),
+                ..FailoverConfig::default()
+            },
+            min_dwell: Duration::from_secs(10),
+            recovery_successes: 3,
+            loss_penalty: Duration::from_millis(500),
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    // Establish baseline: fast=200ms (2 samples so min_rtt & spike detection are active), steady=400ms.
+    latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(200));
+    latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(200));
+    latency.record_probe_success(peer, None, Plane::Stream, &p_steady, Duration::from_millis(400));
+
+    // Active fast path fails -> immediate failover to steady backup, fast enters probation.
+    let u_fail =
+        latency.record_probe_failure(peer, None, Plane::Stream, &p_fast, &CoreError::Timeout);
+    assert!(u_fail.switched);
+    assert!(u_fail.severe_degradation);
+    assert_eq!(u_fail.active_carrier.as_deref(), Some("la-v6-stream"));
+
+    // Advance past cooldown and min_dwell.
+    tr.clock.advance(Duration::from_secs(20));
+
+    // 1st clean probe on fast path must NOT immediately preempt healthy steady winner!
+    let u1 =
+        latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(200));
+    assert!(!u1.switched);
+    assert_eq!(u1.active_carrier.as_deref(), Some("la-v6-stream"));
+    let snap1 = &latency.snapshot()[0].candidates[0];
+    assert!(snap1.healthy);
+    assert!(snap1.in_probation);
+    assert_eq!(snap1.consecutive_successes, 1);
+
+    // ProbeTarget exposes probation state so the prober can schedule confirmation probes.
+    let targets = latency.probe_targets(peer, None, Plane::Stream, Duration::from_secs(60));
+    assert!(targets[0].healthy);
+    assert!(targets[0].in_probation);
+
+    // 2nd clean probe still stays in probation (< 3).
+    tr.clock.advance(Duration::from_secs(20));
+    let u2 =
+        latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(200));
+    assert!(!u2.switched);
+    assert!(latency.snapshot()[0].candidates[0].in_probation);
+    assert_eq!(latency.snapshot()[0].candidates[0].consecutive_successes, 2);
+
+    // A retransmission-spiky probe (500ms vs 200ms baseline) must NOT clear probation!
+    tr.clock.advance(Duration::from_secs(20));
+    let u_spike =
+        latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(500));
+    assert!(!u_spike.switched);
+    let snap_spike = &latency.snapshot()[0].candidates[0];
+    assert!(snap_spike.in_probation);
+    assert_eq!(snap_spike.consecutive_successes, 2);
+    assert_eq!(snap_spike.rtt_spikes, 1);
+
+    // 3rd clean probe clears probation; because of the recent 500ms spike, jitter + soft-loss
+    // still keep the score close to steady until a couple more clean probes settle it down.
+    tr.clock.advance(Duration::from_secs(20));
+    latency.record_probe_success(peer, None, Plane::Stream, &p_steady, Duration::from_millis(400));
+    let u3 =
+        latency.record_probe_success(peer, None, Plane::Stream, &p_fast, Duration::from_millis(200));
+    assert!(!latency.snapshot()[0].candidates[0].in_probation);
+    assert_eq!(latency.snapshot()[0].candidates[0].consecutive_successes, 3);
+    let mut reclaimed = u3.switched;
+    for _ in 0..3 {
+        if reclaimed {
+            break;
+        }
+        tr.clock.advance(Duration::from_secs(20));
+        latency.record_probe_success(peer, None, Plane::Stream, &p_steady, Duration::from_millis(400));
+        let u = latency.record_probe_success(
+            peer,
+            None,
+            Plane::Stream,
+            &p_fast,
+            Duration::from_millis(200),
+        );
+        if u.switched {
+            assert_eq!(u.active_carrier.as_deref(), Some("la-stream"));
+            reclaimed = true;
+        }
+    }
+    assert!(reclaimed, "fast path should reclaim active once probation exits and jitter settles");
+
+    // Emergency bypass: if both paths fail (leaving unhealthy p_steady as active), a single clean
+    // recovery on p_fast takes over immediately even while p_fast is still in probation.
+    latency.record_probe_failure(peer, None, Plane::Stream, &p_fast, &CoreError::Timeout);
+    latency.record_probe_failure(peer, None, Plane::Stream, &p_steady, &CoreError::Timeout);
+    assert_eq!(latency.snapshot()[0].active_index, Some(1));
+    tr.clock.advance(Duration::from_secs(20));
+    let u_emerg = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_fast,
+        Duration::from_millis(200),
+    );
+    assert!(u_emerg.switched);
+    assert!(u_emerg.severe_degradation);
+    assert_eq!(u_emerg.active_carrier.as_deref(), Some("la-stream"));
+    assert!(latency.snapshot()[0].candidates[0].in_probation);
+}
+
+#[test]
+fn latency_loss_ewma_penalizes_flaky_fast_path_with_coalescing_and_time_decay() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA7; 32]);
+
+    let p_flaky = ExplicitPath::direct(0, "la-split", b"0".to_vec());
+    let p_steady = ExplicitPath::direct(0, "la-v6-stream", b"1".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p_flaky.clone()),
+                RouteCandidate::new(p_steady.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            failover: FailoverConfig {
+                initial_cooldown: Duration::from_secs(2),
+                max_cooldown: Duration::from_secs(10),
+                ..FailoverConfig::default()
+            },
+            min_dwell: Duration::from_secs(10),
+            loss_alpha_permille: 200,
+            loss_penalty: Duration::from_secs(5),
+            loss_decay_half_life: Duration::from_secs(100),
+            loss_coalesce_window: Duration::from_secs(2),
+            recovery_successes: 2,
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    latency.record_probe_success(peer, None, Plane::Stream, &p_flaky, Duration::from_millis(300));
+    latency.record_probe_success(peer, None, Plane::Stream, &p_steady, Duration::from_millis(520));
+
+    // Flaky path suffers 3 probe failures -> loss_rate_ppm rises sharply (~48.8%).
+    for _ in 0..3 {
+        latency.record_probe_failure(peer, None, Plane::Stream, &p_flaky, &CoreError::Timeout);
+        tr.clock.advance(Duration::from_secs(12));
+    }
+    let loss_after_fails = latency.snapshot()[0].candidates[0].loss_rate_ppm;
+    assert!(loss_after_fails > 350_000, "loss_after_fails={loss_after_fails}");
+
+    // Even after 2 clean probes exit probation, residual loss penalty keeps steady backup active!
+    latency.record_probe_success(peer, None, Plane::Stream, &p_flaky, Duration::from_millis(300));
+    tr.clock.advance(Duration::from_secs(5));
+    let u_exit_prob = latency.record_probe_success(
+        peer,
+        None,
+        Plane::Stream,
+        &p_flaky,
+        Duration::from_millis(300),
+    );
+    let flaky_snap = &latency.snapshot()[0].candidates[0];
+    assert!(!flaky_snap.in_probation);
+    assert!(!u_exit_prob.switched, "high residual loss must prevent rushing back");
+    assert!(flaky_snap.effective_score_us.unwrap() > 520_000);
+
+    // Passive burst coalescing: 8 simultaneous failures on p_steady within 100ms only count once
+    // toward loss_ewma_ppm (~20%), not 8 times (~83%).
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        let d = tr
+            .spawner
+            .try_block_on(latency.resolve_path(peer, "egress/tcp", Plane::Stream))
+            .unwrap()
+            .unwrap();
+        if d.first_channel == "la-v6-stream" {
+            ids.push(d.id);
+        }
+    }
+    assert_eq!(ids.len(), 8);
+    tr.clock.advance(Duration::from_millis(50));
+    for id in ids {
+        latency.report_outcome(id, PathOutcome::Failed(CoreError::Timeout));
+    }
+    let steady_snap = &latency.snapshot()[0].candidates[1];
+    assert_eq!(steady_snap.passive_failures, 8);
+    assert!(
+        steady_snap.loss_rate_ppm <= 210_000,
+        "burst failures must coalesce, got {}",
+        steady_snap.loss_rate_ppm
+    );
+
+    // Time-based half-life decay: advancing by 100s halves p_flaky's loss rate.
+    let before_decay = latency.snapshot()[0].candidates[0].loss_rate_ppm;
+    tr.clock.advance(Duration::from_secs(100));
+    let after_decay = latency.snapshot()[0].candidates[0].loss_rate_ppm;
+    let ratio = (u64::from(after_decay) * 100) / u64::from(before_decay.max(1));
+    assert!(
+        (48..=52).contains(&ratio),
+        "expected ~50% decay over 1 half-life, got {ratio}% ({before_decay} -> {after_decay})"
+    );
+}
+
+#[test]
+fn latency_jitter_and_retransmission_spikes_detect_implicit_packet_loss() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA8; 32]);
+
+    let p_spiky = ExplicitPath::direct(0, "la-stream", b"0".to_vec());
+    let p_clean = ExplicitPath::direct(0, "la-v6-stream", b"1".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p_spiky.clone()),
+                RouteCandidate::new(p_clean.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            ewma_alpha_permille: 120,
+            ewma_worsen_alpha_permille: 350,
+            rttvar_alpha_permille: 250,
+            rttvar_weight_permille: 1_000,
+            min_dwell: Duration::from_secs(10),
+            sample_max_age: Duration::from_secs(600),
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    // Establish clean baselines: spiky=250ms (active), clean=480ms.
+    for _ in 0..3 {
+        latency.record_probe_success(peer, None, Plane::Stream, &p_spiky, Duration::from_millis(250));
+        latency.record_probe_success(peer, None, Plane::Stream, &p_clean, Duration::from_millis(480));
+        tr.clock.advance(Duration::from_secs(5));
+    }
+    assert_eq!(latency.snapshot()[0].active_index, Some(0));
+
+    // Now p_spiky experiences TCP retransmission spikes (0 hard failures!), while p_clean stays steady.
+    let mut switched_to_clean = false;
+    for rtt_ms in [650u64, 270, 720, 260, 680] {
+        tr.clock.advance(Duration::from_secs(15));
+        latency.record_probe_success(peer, None, Plane::Stream, &p_clean, Duration::from_millis(480));
+        let u = latency.record_probe_success(
+            peer,
+            None,
+            Plane::Stream,
+            &p_spiky,
+            Duration::from_millis(rtt_ms),
+        );
+        if u.switched && u.active_carrier.as_deref() == Some("la-v6-stream") {
+            switched_to_clean = true;
+        }
+    }
+
+    let snap = &latency.snapshot()[0];
+    let spiky = &snap.candidates[0];
+    let clean = &snap.candidates[1];
+    assert_eq!(spiky.probe_failures, 0);
+    assert_eq!(spiky.rtt_spikes, 3);
+    assert!(spiky.rttvar_us.unwrap() > 100_000);
+    assert!(spiky.loss_rate_ppm > 50_000);
+    assert_eq!(clean.rtt_spikes, 0);
+    assert_eq!(clean.loss_rate_ppm, 0);
+    assert!(switched_to_clean, "router should proactively leave spiky TCP path");
+    assert_eq!(snap.active_index, Some(1));
+}
+
+#[test]
+fn latency_dead_peer_penalty_capped_and_no_dead_to_dead_flapping() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xA9; 32]);
+
+    let p0 = ExplicitPath::direct(0, "la-stream", b"0".to_vec());
+    let p1 = ExplicitPath::direct(0, "hk-stream", b"1".to_vec());
+    let p2 = ExplicitPath::direct(0, "la-split", b"2".to_vec());
+    table
+        .set_candidates(
+            peer,
+            None,
+            Plane::Stream,
+            vec![
+                RouteCandidate::new(p0.clone()),
+                RouteCandidate::new(p1.clone()),
+                RouteCandidate::new(p2.clone()),
+            ],
+        )
+        .unwrap();
+
+    let latency = LatencyPathSource::with_config(
+        Arc::clone(&table),
+        Arc::clone(&tr.runtime.clock),
+        LatencyConfig {
+            failover: FailoverConfig {
+                initial_cooldown: Duration::from_secs(5),
+                max_cooldown: Duration::from_secs(30),
+                ..FailoverConfig::default()
+            },
+            failure_penalty: Duration::from_millis(500),
+            max_failure_penalty_count: 4,
+            loss_penalty: Duration::from_secs(5),
+            ..LatencyConfig::default()
+        },
+    );
+    latency.sync_from_static_table(&table).unwrap();
+
+    // All 3 paths start alive.
+    latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(600));
+    latency.record_probe_success(peer, None, Plane::Stream, &p1, Duration::from_millis(900));
+    latency.record_probe_success(peer, None, Plane::Stream, &p2, Duration::from_millis(650));
+
+    // Peer dies completely: 50 staggered probe sweeps spaced 240s apart (well past 30s max_cooldown).
+    for _ in 0..50 {
+        tr.clock.advance(Duration::from_secs(240));
+        for p in [&p0, &p1, &p2] {
+            latency.record_probe_failure(peer, None, Plane::Stream, p, &CoreError::Timeout);
+            tr.clock.advance(Duration::from_secs(1));
+        }
+    }
+
+    let snap = &latency.snapshot()[0];
+    // At most 2 initial outage switches (p0 -> p2 -> p1) before all 3 are dead; NEVER 100+ flaps!
+    assert!(
+        snap.switches_total <= 2,
+        "expected <= 2 switches during dead-peer outage, got {}",
+        snap.switches_total
+    );
+    assert!(
+        snap.severe_degradations_total <= 2,
+        "expected <= 2 severe degradations during dead-peer outage, got {}",
+        snap.severe_degradations_total
+    );
+    for c in &snap.candidates {
+        assert_eq!(c.consecutive_failures, 50);
+        // Score must remain strictly capped (< 10s), NOT 50 * 500ms = 25s+ or 350s!
+        let score_ms = c.effective_score_us.unwrap() / 1_000;
+        assert!(score_ms < 10_000, "score must stay capped, got {score_ms}ms");
+    }
+
+    // When peer comes back on p0, it immediately recovers active status (severe=true to flush pool).
+    tr.clock.advance(Duration::from_secs(60));
+    let u_rec =
+        latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(600));
+    if snap.active_index != Some(0) {
+        assert!(u_rec.switched);
+        assert!(u_rec.severe_degradation);
+    }
+    assert_eq!(latency.snapshot()[0].active_index, Some(0));
+    assert!(latency.snapshot()[0].candidates[0].healthy);
+}
+
+#[test]
+fn latency_mark_all_stale_resets_pre_roam_loss_jitter_and_probation() {
+    let tr = TestRuntime::new();
+    let table = Arc::new(StaticPathTable::new());
+    let peer = PublicKey::from_bytes([0xAA; 32]);
+
+    let p0 = ExplicitPath::direct(0, "c0", b"0".to_vec());
+    table
+        .set_candidates(peer, None, Plane::Stream, vec![RouteCandidate::new(p0.clone())])
+        .unwrap();
+
+    let latency = LatencyPathSource::new(Arc::clone(&table), Arc::clone(&tr.runtime.clock));
+    latency.sync_from_static_table(&table).unwrap();
+
+    latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(100));
+    latency.record_probe_success(peer, None, Plane::Stream, &p0, Duration::from_millis(300));
+    latency.record_probe_failure(peer, None, Plane::Stream, &p0, &CoreError::Timeout);
+    let before = &latency.snapshot()[0].candidates[0];
+    assert!(before.in_probation);
+    assert!(before.loss_rate_ppm > 0);
+    assert!(before.rttvar_us.unwrap() > 0);
+
+    latency.mark_all_stale();
+    let after = &latency.snapshot()[0].candidates[0];
+    assert!(!after.in_probation);
+    assert_eq!(after.loss_rate_ppm, 0);
+    assert_eq!(after.rttvar_us, Some(0));
+    assert_eq!(after.min_rtt_us, None);
+    assert!(after.stale);
 }

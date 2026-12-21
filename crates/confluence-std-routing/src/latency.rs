@@ -1,6 +1,9 @@
-//! Latency-aware dynamic [`PathSource`] combinator (`LatencyPathSource<P>`) combining
-//! MTU-aware failover, passive setup-latency EWMA, active probe ingestion, anti-flapping
-//! hysteresis + minimum dwell time, and cross-route per-hop cooldowns.
+//! Latency-, jitter-, and loss-aware dynamic [`PathSource`] combinator
+//! (`LatencyPathSource<P>`) combining MTU-aware failover, asymmetric setup-latency EWMA,
+//! RFC 6298 `RTTVAR` jitter tracking, retransmission-spike soft-loss detection, bounded EWMA
+//! loss-rate penalties with burst coalescing and time decay, probation recovery gating,
+//! active probe ingestion, anti-flapping hysteresis + minimum dwell time, and cross-route
+//! per-hop cooldowns.
 
 use core::fmt;
 use core::time::Duration;
@@ -19,6 +22,57 @@ use crate::table::{RouteKey, StaticPathTable};
 
 /// Default EWMA smoothing factor in permille (`300` = `0.30`).
 pub const DEFAULT_EWMA_ALPHA_PERMILLE: u16 = 300;
+
+/// Default worsening EWMA smoothing factor in permille (`350` = `0.35`).
+/// When `0`, symmetric `ewma_alpha_permille` is used; otherwise clamped to
+/// `>= ewma_alpha_permille` so latency degradation is reflected faster than recovery.
+pub const DEFAULT_EWMA_WORSEN_ALPHA_PERMILLE: u16 = 350;
+
+/// Default RTT variation (jitter / MAD) EWMA smoothing factor in permille (`250` = `0.25`,
+/// matching RFC 6298).
+pub const DEFAULT_RTTVAR_ALPHA_PERMILLE: u16 = 250;
+
+/// Default weight applied to `rttvar` in permille when computing effective score
+/// (`1000` = `1.0 * rttvar`; `0` disables jitter penalty).
+pub const DEFAULT_RTTVAR_WEIGHT_PERMILLE: u16 = 1_000;
+
+/// Default EWMA smoothing factor for loss/failure rate in permille (`150` = `0.15`).
+pub const DEFAULT_LOSS_ALPHA_PERMILLE: u16 = 150;
+
+/// Default effective-score penalty at 100% loss rate (`5 s`, i.e., `+50 ms` per `1%` loss).
+pub const DEFAULT_LOSS_PENALTY: Duration = Duration::from_secs(5);
+
+/// Default time-based half-life for decaying stored loss rate during quiet periods (`300 s`).
+pub const DEFAULT_LOSS_DECAY_HALF_LIFE: Duration = Duration::from_secs(300);
+
+/// Default minimum spacing between passive loss-EWMA updates of the same kind (`2 s`),
+/// preventing a burst of concurrent sockets from instantaneously inflating or washing out loss.
+pub const DEFAULT_LOSS_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Default upper cap on consecutive failures counted toward linear `failure_penalty` (`4`),
+/// preventing unbounded score inflation on permanently unreachable peers.
+pub const DEFAULT_MAX_FAILURE_PENALTY_COUNT: u32 = 4;
+
+/// Default consecutive clean successes required after a `PathFailure` before a recovering
+/// candidate may preempt a healthy active winner (`3`; `1` disables probation).
+pub const DEFAULT_RECOVERY_SUCCESSES: u32 = 3;
+
+/// Default relative RTT jump ratio in permille over rolling `min_rtt` required (alongside
+/// `spike_abs`) to classify a successful sample as a potential-loss / retransmission spike
+/// (`1800` = `1.8x`).
+pub const DEFAULT_SPIKE_RATIO_PERMILLE: u16 = 1_800;
+
+/// Default minimum absolute RTT jump above rolling `min_rtt` required to classify a sample as
+/// a potential-loss / retransmission spike (`150 ms`).
+pub const DEFAULT_SPIKE_ABS: Duration = Duration::from_millis(150);
+
+/// Default soft-loss weight in permille fed into `loss_ewma` when an RTT retransmission spike
+/// is detected (`350` = `0.35` of a hard failure; `0` disables spike soft-loss).
+pub const DEFAULT_SPIKE_LOSS_WEIGHT_PERMILLE: u16 = 350;
+
+/// Default rolling window half-duration for baseline `min_rtt` tracking (`300 s`; two-slot
+/// rolling filter covers `300..600 s`).
+pub const DEFAULT_MIN_RTT_WINDOW: Duration = Duration::from_secs(300);
 
 /// Default minimum absolute latency advantage required to switch away from the active winner
 /// (`20 ms`).
@@ -65,32 +119,107 @@ fn duration_to_ms(dur: Duration) -> u64 {
     u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Configuration controlling latency EWMA, hysteresis, dwell, staleness, and failover bounds
-/// for [`LatencyPathSource`].
+const LOSS_PPM_SCALE: u64 = 1_000_000;
+
+/// Decays `val` by `0.5^(elapsed / half_life)` using exact whole-half-life shifts and a
+/// quadratic approximation for the fractional remainder `f in [0, 1)`:
+/// `2^(-f) ≈ 1 - 0.6931*f + 0.1931*f^2` (exact at endpoints, max error < 0.7%).
+fn decay_half_life(val: u64, elapsed: Duration, half_life: Duration) -> u64 {
+    if val == 0 || half_life.is_zero() || elapsed.is_zero() {
+        return val;
+    }
+    let elapsed_ms = duration_to_ms(elapsed);
+    let hl_ms = duration_to_ms(half_life).max(1);
+    let whole = elapsed_ms / hl_ms;
+    if whole >= 64 {
+        return 0;
+    }
+    let shifted = val >> whole;
+    if shifted == 0 {
+        return 0;
+    }
+    let rem_ms = elapsed_ms % hl_ms;
+    if rem_ms == 0 {
+        return shifted;
+    }
+    let f = (u128::from(rem_ms) * 10_000) / u128::from(hl_ms);
+    let linear = (6_931 * f) / 10_000;
+    let quad = (1_931 * f * f) / 100_000_000;
+    let factor = 10_000u128
+        .saturating_sub(linear)
+        .saturating_add(quad)
+        .min(10_000);
+    let out = (u128::from(shifted) * factor + 5_000) / 10_000;
+    u64::try_from(out).unwrap_or(shifted)
+}
+
+/// Configuration controlling latency EWMA, jitter, loss estimation, probation recovery,
+/// hysteresis, dwell, staleness, and failover bounds for [`LatencyPathSource`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct LatencyConfig {
     /// Underlying failover backoff and capacity settings.
     pub failover: FailoverConfig,
-    /// EWMA smoothing factor in permille `[1, 1000]` (default: `300`, i.e., `alpha = 0.30`).
+    /// Base (improving / symmetric) EWMA smoothing factor in permille `[1, 1000]`
+    /// (default: `300`, i.e., `alpha = 0.30`).
     pub ewma_alpha_permille: u16,
+    /// Worsening EWMA smoothing factor in permille applied when `sample > ewma`
+    /// (`0` = symmetric with `ewma_alpha_permille`; otherwise clamped to
+    /// `[ewma_alpha_permille, 1000]`; default: `350`).
+    pub ewma_worsen_alpha_permille: u16,
+    /// RTT variation (jitter / MAD) EWMA smoothing factor in permille `[1, 1000]`
+    /// (default: `250`).
+    pub rttvar_alpha_permille: u16,
+    /// Weight applied to `rttvar` in permille when computing effective score
+    /// (`0` disables jitter penalty; default: `1000` = `1.0x`).
+    pub rttvar_weight_permille: u16,
+    /// EWMA smoothing factor for loss/failure rate in permille `[1, 1000]` (default: `150`).
+    pub loss_alpha_permille: u16,
+    /// Effective-score penalty at 100% decayed loss rate (`Duration::ZERO` disables loss-rate
+    /// scoring; default: `5 s` = `+50 ms` per `1%` loss).
+    pub loss_penalty: Duration,
+    /// Half-life for time-based decay of stored loss rate (`Duration::ZERO` disables time
+    /// decay; default: `300 s`).
+    pub loss_decay_half_life: Duration,
+    /// Minimum spacing between passive loss-EWMA updates of the same kind (`Duration::ZERO`
+    /// disables coalescing; default: `2 s`). Active probes always update immediately.
+    pub loss_coalesce_window: Duration,
     /// Minimum absolute score advantage required to switch from an active winner (default: `20 ms`).
     pub hysteresis_abs: Duration,
     /// Minimum relative score advantage in permille `[0, 1000]` required alongside
     /// `hysteresis_abs` to switch from an active winner (default: `150`, i.e., `15%`).
     pub hysteresis_rel_permille: u16,
     /// Minimum duration an active winner is retained before switching for latency improvement
-    /// (default: `30 s`). Failover on cooldown or `min_mtu` violation bypasses `min_dwell`.
+    /// (default: `30 s`). Failover on cooldown, `min_mtu` violation, or strictly better
+    /// reliability tier bypasses `min_dwell`.
     pub min_dwell: Duration,
     /// Age after which a candidate's latency sample is treated as stale (`Duration::ZERO`
     /// disables age-based expiry; default: `180 s`).
     pub sample_max_age: Duration,
     /// Upper clamp for recorded latency samples (default: `15 s`).
     pub max_sample_duration: Duration,
-    /// Extra score penalty applied per consecutive failure when comparing candidates
-    /// (default: `500 ms`).
+    /// Extra score penalty applied per consecutive failure (up to `max_failure_penalty_count`)
+    /// when comparing candidates (default: `500 ms`).
     pub failure_penalty: Duration,
+    /// Upper cap on consecutive failures multiplied by `failure_penalty` (clamped `>= 1`;
+    /// default: `4`).
+    pub max_failure_penalty_count: u32,
+    /// Consecutive clean successes required after a `PathFailure` before a recovering candidate
+    /// exits probation and may preempt a healthy active winner (`1` disables probation;
+    /// default: `3`).
+    pub recovery_successes: u32,
+    /// Relative RTT jump ratio in permille over rolling `min_rtt` required alongside
+    /// `spike_abs` to treat a successful sample as a potential-loss spike (default: `1800` = `1.8x`).
+    pub spike_ratio_permille: u16,
+    /// Minimum absolute RTT jump above rolling `min_rtt` required to treat a successful sample
+    /// as a potential-loss spike (default: `150 ms`).
+    pub spike_abs: Duration,
+    /// Soft-loss observation weight in permille `[0, 1000]` fed into `loss_ewma` on an RTT
+    /// spike (`0` disables spike soft-loss detection; default: `350`).
+    pub spike_loss_weight_permille: u16,
+    /// Half-window duration for two-slot rolling baseline `min_rtt` tracking (default: `300 s`).
+    pub min_rtt_window: Duration,
     /// Minimum absolute score delta (`prev - new`) required to mark a latency-driven switch as
     /// severe degradation (default: `150 ms`).
     pub severe_degradation_abs: Duration,
@@ -104,19 +233,32 @@ impl Default for LatencyConfig {
         Self {
             failover: FailoverConfig::default(),
             ewma_alpha_permille: DEFAULT_EWMA_ALPHA_PERMILLE,
+            ewma_worsen_alpha_permille: DEFAULT_EWMA_WORSEN_ALPHA_PERMILLE,
+            rttvar_alpha_permille: DEFAULT_RTTVAR_ALPHA_PERMILLE,
+            rttvar_weight_permille: DEFAULT_RTTVAR_WEIGHT_PERMILLE,
+            loss_alpha_permille: DEFAULT_LOSS_ALPHA_PERMILLE,
+            loss_penalty: DEFAULT_LOSS_PENALTY,
+            loss_decay_half_life: DEFAULT_LOSS_DECAY_HALF_LIFE,
+            loss_coalesce_window: DEFAULT_LOSS_COALESCE_WINDOW,
             hysteresis_abs: DEFAULT_HYSTERESIS_ABS,
             hysteresis_rel_permille: DEFAULT_HYSTERESIS_REL_PERMILLE,
             min_dwell: DEFAULT_MIN_DWELL,
             sample_max_age: DEFAULT_SAMPLE_MAX_AGE,
             max_sample_duration: DEFAULT_MAX_SAMPLE_DURATION,
             failure_penalty: DEFAULT_FAILURE_PENALTY,
+            max_failure_penalty_count: DEFAULT_MAX_FAILURE_PENALTY_COUNT,
+            recovery_successes: DEFAULT_RECOVERY_SUCCESSES,
+            spike_ratio_permille: DEFAULT_SPIKE_RATIO_PERMILLE,
+            spike_abs: DEFAULT_SPIKE_ABS,
+            spike_loss_weight_permille: DEFAULT_SPIKE_LOSS_WEIGHT_PERMILLE,
+            min_rtt_window: DEFAULT_MIN_RTT_WINDOW,
             severe_degradation_abs: DEFAULT_SEVERE_DEGRADATION_ABS,
             severe_degradation_ratio_permille: DEFAULT_SEVERE_DEGRADATION_RATIO_PERMILLE,
         }
     }
 }
 
-/// Point-in-time latency and health telemetry for a single candidate route.
+/// Point-in-time latency, jitter, loss, and health telemetry for a single candidate route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CandidateLatencySnapshot {
@@ -128,16 +270,28 @@ pub struct CandidateLatencySnapshot {
     pub active: bool,
     /// Whether this candidate has not suffered an unrecovered `PathFailure`.
     pub healthy: bool,
+    /// Whether this candidate is in post-failure recovery probation waiting for consecutive
+    /// clean successes before preempting a healthy incumbent.
+    pub in_probation: bool,
     /// Whether this candidate (or one of its hops) is currently in cooldown.
     pub in_cooldown: bool,
     /// Remaining effective cooldown duration in milliseconds (`0` if ready).
     pub cooldown_remaining_ms: u64,
     /// Number of consecutive `PathFailure` outcomes observed.
     pub consecutive_failures: u32,
+    /// Number of consecutive clean (non-spiky) successes observed since the last failure.
+    pub consecutive_successes: u32,
     /// Configured signed static preference offset in milliseconds (negative = preferred).
     pub bias_ms: i64,
     /// Smoothed EWMA setup latency in microseconds, if measured.
     pub ewma_us: Option<u64>,
+    /// Smoothed RTT mean absolute deviation (jitter / `RTTVAR`) in microseconds, if measured.
+    pub rttvar_us: Option<u64>,
+    /// Rolling baseline minimum RTT in microseconds used for retransmission-spike detection.
+    pub min_rtt_us: Option<u64>,
+    /// Time-decayed EWMA loss/failure rate in parts per million (`0..=1_000_000`;
+    /// `10_000` = `1.0%`).
+    pub loss_rate_ppm: u32,
     /// Most recent recorded latency sample (passive or probe) in microseconds.
     pub last_sample_us: Option<u64>,
     /// Most recent active probe RTT in microseconds, if probed.
@@ -146,14 +300,19 @@ pub struct CandidateLatencySnapshot {
     pub sample_age_ms: Option<u64>,
     /// Whether the latency measurement is missing or stale.
     pub stale: bool,
-    /// Effective selection score in microseconds (EWMA + failure penalty + bias, clamped `>= 1`).
+    /// Effective selection score in microseconds (EWMA + jitter + loss + capped failure
+    /// penalty + bias, clamped `>= 1`).
     pub effective_score_us: Option<u64>,
     /// Cumulative passive setup latency samples recorded from `PathOutcome::Established`.
     pub passive_samples: u64,
+    /// Cumulative passive `PathFailure` outcomes recorded via `report_outcome`.
+    pub passive_failures: u64,
     /// Cumulative active probe latency samples recorded via `record_probe_success`.
     pub probe_samples: u64,
     /// Cumulative active probe failures recorded via `record_probe_failure`.
     pub probe_failures: u64,
+    /// Cumulative successful samples classified as potential-loss RTT retransmission spikes.
+    pub rtt_spikes: u64,
     /// Most recent observed live wire MTU ceiling, if any.
     pub last_mtu: Option<u16>,
 }
@@ -193,6 +352,10 @@ pub struct ProbeTarget {
     pub candidate_index: usize,
     /// Whether this candidate is currently the elected active winner.
     pub is_active: bool,
+    /// Whether this candidate has not suffered an unrecovered `PathFailure`.
+    pub healthy: bool,
+    /// Whether this candidate is currently in post-failure recovery probation.
+    pub in_probation: bool,
     /// Explicit path template stamped with `id = 0` so `dial_*_via` does not collide with
     /// tracked passive `path_id`s.
     pub path: ExplicitPath,
@@ -255,13 +418,26 @@ impl RouteSignature {
 #[derive(Debug, Clone, Copy, Default)]
 struct CandidateLatency {
     ewma_us: Option<u64>,
+    rttvar_us: u64,
+    min_rtt_cur_us: Option<u64>,
+    min_rtt_prev_us: Option<u64>,
+    min_rtt_window_start: Option<MonotonicTime>,
+    loss_ewma_ppm: u32,
+    loss_updated_at: Option<MonotonicTime>,
+    last_passive_success_loss_at: Option<MonotonicTime>,
+    last_passive_spike_loss_at: Option<MonotonicTime>,
+    last_passive_failure_loss_at: Option<MonotonicTime>,
+    in_probation: bool,
+    consecutive_successes: u32,
     last_sample_us: Option<u64>,
     last_sample_at: Option<MonotonicTime>,
     last_probe_us: Option<u64>,
     stale_forced: bool,
     passive_samples: u64,
+    passive_failures: u64,
     probe_samples: u64,
     probe_failures: u64,
+    rtt_spikes: u64,
     bias_ms: i64,
 }
 
@@ -279,6 +455,87 @@ impl CandidateLatency {
         now.saturating_duration_since(ts) >= max_age
     }
 
+    fn baseline_min_rtt_us(&self) -> Option<u64> {
+        match (self.min_rtt_cur_us, self.min_rtt_prev_us) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn update_min_rtt(&mut self, sample_us: u64, now: MonotonicTime, window: Duration) {
+        if window.is_zero() {
+            self.min_rtt_cur_us = Some(
+                self.min_rtt_cur_us
+                    .map_or(sample_us, |cur| cur.min(sample_us)),
+            );
+            self.min_rtt_prev_us = None;
+            self.min_rtt_window_start = Some(now);
+            return;
+        }
+        match self.min_rtt_window_start {
+            Some(start) if now.saturating_duration_since(start) >= window => {
+                let elapsed = now.saturating_duration_since(start);
+                let two_windows = window.saturating_mul(2);
+                self.min_rtt_prev_us = if elapsed >= two_windows {
+                    None
+                } else {
+                    self.min_rtt_cur_us
+                };
+                self.min_rtt_cur_us = Some(sample_us);
+                self.min_rtt_window_start = Some(now);
+            }
+            Some(_) => {
+                self.min_rtt_cur_us = Some(
+                    self.min_rtt_cur_us
+                        .map_or(sample_us, |cur| cur.min(sample_us)),
+                );
+            }
+            None => {
+                self.min_rtt_cur_us = Some(sample_us);
+                self.min_rtt_prev_us = None;
+                self.min_rtt_window_start = Some(now);
+            }
+        }
+    }
+
+    fn decayed_loss_ppm(&self, now: MonotonicTime, half_life: Duration) -> u32 {
+        let current = u64::from(self.loss_ewma_ppm);
+        if current == 0 {
+            return 0;
+        }
+        let Some(updated_at) = self.loss_updated_at else {
+            return self.loss_ewma_ppm;
+        };
+        let elapsed = now.saturating_duration_since(updated_at);
+        let decayed = decay_half_life(current, elapsed, half_life);
+        u32::try_from(decayed.min(LOSS_PPM_SCALE)).unwrap_or(1_000_000)
+    }
+
+    fn blend_loss_observation(
+        &mut self,
+        obs_ppm: u32,
+        now: MonotonicTime,
+        config: &LatencyConfig,
+    ) {
+        let prev = u64::from(self.decayed_loss_ppm(now, config.loss_decay_half_life));
+        let alpha = u128::from(config.loss_alpha_permille);
+        let obs = u128::from(obs_ppm.min(1_000_000));
+        let blended = (alpha
+            .saturating_mul(obs)
+            .saturating_add(
+                1_000u128
+                    .saturating_sub(alpha)
+                    .saturating_mul(u128::from(prev)),
+            )
+            .saturating_add(500))
+            / 1_000;
+        self.loss_ewma_ppm =
+            u32::try_from(blended.min(u128::from(LOSS_PPM_SCALE))).unwrap_or(1_000_000);
+        self.loss_updated_at = Some(now);
+    }
+
     fn record_sample(
         &mut self,
         sample: Duration,
@@ -289,11 +546,54 @@ impl CandidateLatency {
         let clamped = sample.min(config.max_sample_duration);
         let sample_us = duration_to_us(clamped);
         let reset = self.ewma_us.is_none() || self.is_stale(now, config.sample_max_age);
+        let prior_samples = self.passive_samples.saturating_add(self.probe_samples);
+
+        let is_spike = if !reset
+            && config.spike_loss_weight_permille > 0
+            && prior_samples >= 2
+        {
+            self.baseline_min_rtt_us().is_some_and(|base| {
+                let abs_us = duration_to_us(config.spike_abs);
+                sample_us > base
+                    && sample_us.saturating_sub(base) >= abs_us
+                    && u128::from(sample_us).saturating_mul(1_000)
+                        >= u128::from(base)
+                            .saturating_mul(u128::from(config.spike_ratio_permille))
+            })
+        } else {
+            false
+        };
+
         let next_ewma = if reset {
+            self.rttvar_us = 0;
+            self.min_rtt_cur_us = Some(sample_us);
+            self.min_rtt_prev_us = None;
+            self.min_rtt_window_start = Some(now);
             sample_us
         } else {
             let prev = self.ewma_us.unwrap_or(sample_us);
-            let alpha = u128::from(config.ewma_alpha_permille);
+            let dev = sample_us.abs_diff(prev);
+            let beta = u128::from(config.rttvar_alpha_permille);
+            let next_var = (beta
+                .saturating_mul(u128::from(dev))
+                .saturating_add(
+                    1_000u128
+                        .saturating_sub(beta)
+                        .saturating_mul(u128::from(self.rttvar_us)),
+                )
+                .saturating_add(500))
+                / 1_000;
+            self.rttvar_us = u64::try_from(next_var).unwrap_or(u64::MAX);
+
+            let alpha_permille =
+                if sample_us > prev && config.ewma_worsen_alpha_permille > 0 {
+                    config
+                        .ewma_worsen_alpha_permille
+                        .max(config.ewma_alpha_permille)
+                } else {
+                    config.ewma_alpha_permille
+                };
+            let alpha = u128::from(alpha_permille);
             let blended = (alpha
                 .saturating_mul(u128::from(sample_us))
                 .saturating_add(
@@ -303,8 +603,10 @@ impl CandidateLatency {
                 )
                 .saturating_add(500))
                 / 1_000;
+            self.update_min_rtt(sample_us, now, config.min_rtt_window);
             u64::try_from(blended).unwrap_or(u64::MAX)
         };
+
         self.ewma_us = Some(next_ewma);
         self.last_sample_us = Some(sample_us);
         self.last_sample_at = Some(now);
@@ -315,12 +617,116 @@ impl CandidateLatency {
         } else {
             self.passive_samples = self.passive_samples.saturating_add(1);
         }
+
+        if is_spike {
+            self.rtt_spikes = self.rtt_spikes.saturating_add(1);
+            let allow_update = is_probe
+                || config.loss_coalesce_window.is_zero()
+                || self.last_passive_spike_loss_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= config.loss_coalesce_window
+                });
+            if allow_update {
+                let obs_ppm = u32::from(config.spike_loss_weight_permille).saturating_mul(1_000);
+                self.blend_loss_observation(obs_ppm, now, config);
+                if !is_probe {
+                    self.last_passive_spike_loss_at = Some(now);
+                }
+            }
+        } else {
+            let allow_update = is_probe
+                || config.loss_coalesce_window.is_zero()
+                || self.last_passive_success_loss_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= config.loss_coalesce_window
+                });
+            if allow_update {
+                self.blend_loss_observation(0, now, config);
+                if !is_probe {
+                    self.last_passive_success_loss_at = Some(now);
+                }
+                self.consecutive_successes = self.consecutive_successes.saturating_add(1);
+                if self.in_probation
+                    && self.consecutive_successes >= config.recovery_successes.max(1)
+                {
+                    self.in_probation = false;
+                }
+            }
+        }
     }
 
-    fn effective_score_us(&self, consecutive_failures: u32, failure_penalty_us: u64) -> Option<u64> {
+    fn record_path_failure(
+        &mut self,
+        now: MonotonicTime,
+        config: &LatencyConfig,
+        is_probe: bool,
+    ) {
+        if !is_probe {
+            self.passive_failures = self.passive_failures.saturating_add(1);
+        }
+        self.consecutive_successes = 0;
+        if config.recovery_successes > 1 {
+            self.in_probation = true;
+        }
+        let allow_update = is_probe
+            || config.loss_coalesce_window.is_zero()
+            || self.last_passive_failure_loss_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= config.loss_coalesce_window
+            });
+        if allow_update {
+            self.blend_loss_observation(1_000_000, now, config);
+            if !is_probe {
+                self.last_passive_failure_loss_at = Some(now);
+            }
+        }
+    }
+
+    fn reset_for_roam(&mut self) {
+        self.stale_forced = true;
+        self.rttvar_us = 0;
+        self.min_rtt_cur_us = None;
+        self.min_rtt_prev_us = None;
+        self.min_rtt_window_start = None;
+        self.loss_ewma_ppm = 0;
+        self.loss_updated_at = None;
+        self.last_passive_success_loss_at = None;
+        self.last_passive_spike_loss_at = None;
+        self.last_passive_failure_loss_at = None;
+        self.in_probation = false;
+        self.consecutive_successes = 0;
+    }
+
+    fn effective_score_us(
+        &self,
+        consecutive_failures: u32,
+        now: MonotonicTime,
+        config: &LatencyConfig,
+    ) -> Option<u64> {
         let ewma = self.ewma_us?;
-        let penalty = u64::from(consecutive_failures).saturating_mul(failure_penalty_us);
-        let base = ewma.saturating_add(penalty);
+        let jitter_us = u64::try_from(
+            (u128::from(self.rttvar_us)
+                .saturating_mul(u128::from(config.rttvar_weight_permille))
+                .saturating_add(500))
+                / 1_000,
+        )
+        .unwrap_or(u64::MAX);
+
+        let loss_ppm = self.decayed_loss_ppm(now, config.loss_decay_half_life);
+        let loss_max_us = duration_to_us(config.loss_penalty);
+        let loss_us = u64::try_from(
+            (u128::from(loss_ppm)
+                .saturating_mul(u128::from(loss_max_us))
+                .saturating_add(500_000))
+                / 1_000_000,
+        )
+        .unwrap_or(u64::MAX);
+
+        let capped_failures = consecutive_failures.min(config.max_failure_penalty_count.max(1));
+        let fail_us =
+            u64::from(capped_failures).saturating_mul(duration_to_us(config.failure_penalty));
+
+        let base = ewma
+            .saturating_add(jitter_us)
+            .saturating_add(loss_us)
+            .saturating_add(fail_us);
         let bias_us = self.bias_ms.unsigned_abs().saturating_mul(1_000);
         let biased = if self.bias_ms >= 0 {
             base.saturating_add(bias_us)
@@ -377,20 +783,32 @@ impl CandidateEntry {
         worst
     }
 
+    fn reliability_tier(&self) -> u8 {
+        if !self.health.healthy {
+            2
+        } else if self.latency.in_probation {
+            1
+        } else {
+            0
+        }
+    }
+
     fn rank_key(
         &self,
         idx: usize,
         now: MonotonicTime,
         config: &LatencyConfig,
-        failure_penalty_us: u64,
-    ) -> (u8, u64, usize) {
+    ) -> (u8, u8, u64, usize) {
+        let rel = self.reliability_tier();
         match self
             .latency
-            .effective_score_us(self.health.consecutive_failures, failure_penalty_us)
+            .effective_score_us(self.health.consecutive_failures, now, config)
         {
-            Some(score) if !self.latency.is_stale(now, config.sample_max_age) => (0, score, idx),
-            Some(score) => (1, score, idx),
-            None => (2, 0, idx),
+            Some(score) if !self.latency.is_stale(now, config.sample_max_age) => {
+                (rel, 0, score, idx)
+            }
+            Some(score) => (rel, 1, score, idx),
+            None => (rel, 2, 0, idx),
         }
     }
 }
@@ -622,10 +1040,21 @@ impl<P: PathSource> LatencyPathSource<P> {
             config.failover.max_cooldown = config.failover.initial_cooldown;
         }
         config.ewma_alpha_permille = config.ewma_alpha_permille.clamp(1, 1_000);
+        if config.ewma_worsen_alpha_permille > 0 {
+            config.ewma_worsen_alpha_permille = config
+                .ewma_worsen_alpha_permille
+                .clamp(config.ewma_alpha_permille, 1_000);
+        }
+        config.rttvar_alpha_permille = config.rttvar_alpha_permille.clamp(1, 1_000);
+        config.loss_alpha_permille = config.loss_alpha_permille.clamp(1, 1_000);
         config.hysteresis_rel_permille = config.hysteresis_rel_permille.min(1_000);
         if config.max_sample_duration.is_zero() {
             config.max_sample_duration = DEFAULT_MAX_SAMPLE_DURATION;
         }
+        config.max_failure_penalty_count = config.max_failure_penalty_count.max(1);
+        config.recovery_successes = config.recovery_successes.max(1);
+        config.spike_ratio_permille = config.spike_ratio_permille.max(1_000);
+        config.spike_loss_weight_permille = config.spike_loss_weight_permille.min(1_000);
         config.severe_degradation_ratio_permille =
             config.severe_degradation_ratio_permille.max(1_000);
         Self {
@@ -759,15 +1188,16 @@ impl<P: PathSource> LatencyPathSource<P> {
         false
     }
 
-    /// Marks every stored latency sample across all routes as stale and clears `switched_at`
-    /// dwell locks so the next fresh measurements immediately re-elect the optimal path
-    /// (e.g., after laptop sleep/wake or network interface roaming).
+    /// Marks every stored latency sample across all routes as stale, resets pre-roam jitter,
+    /// loss, and probation state, and clears `switched_at` dwell locks so the next fresh
+    /// measurements immediately re-elect the optimal path (e.g., after laptop sleep/wake or
+    /// network interface roaming).
     pub fn mark_all_stale(&self) {
         let mut st = self.state.write();
         for re in st.routes.values_mut() {
             re.switched_at = None;
             for cand in &mut re.candidates {
-                cand.latency.stale_forced = true;
+                cand.latency.reset_for_roam();
             }
         }
     }
@@ -838,6 +1268,8 @@ impl<P: PathSource> LatencyPathSource<P> {
                     plane,
                     candidate_index: idx,
                     is_active,
+                    healthy: cand.health.healthy,
+                    in_probation: cand.latency.in_probation,
                     path,
                     sample_age,
                     needs_probe: !active_recently_measured,
@@ -865,8 +1297,14 @@ impl<P: PathSource> LatencyPathSource<P> {
         };
         let sig = RouteSignature::from_path(path);
         let mut st = self.state.write();
-        let prev_uid = match st.routes.get(&key) {
-            Some(re) => re.active_uid,
+        let (prev_uid, prev_was_healthy) = match st.routes.get(&key) {
+            Some(re) => {
+                let healthy = re
+                    .active_uid
+                    .and_then(|uid| re.candidates.iter().find(|c| c.uid == uid))
+                    .is_some_and(|c| c.health.healthy);
+                (re.active_uid, healthy)
+            }
             None => return ProbeUpdate::default(),
         };
 
@@ -887,7 +1325,7 @@ impl<P: PathSource> LatencyPathSource<P> {
             st.hop_penalties.remove(hop);
         }
 
-        self.reevaluate_after_probe(&mut st, &key, now, prev_uid, false)
+        self.reevaluate_after_probe(&mut st, &key, now, prev_uid, prev_was_healthy, false)
     }
 
     /// Records an active probe failure for the candidate matching `path` under
@@ -912,8 +1350,14 @@ impl<P: PathSource> LatencyPathSource<P> {
         };
         let sig = RouteSignature::from_path(path);
         let mut st = self.state.write();
-        let prev_uid = match st.routes.get(&key) {
-            Some(re) => re.active_uid,
+        let (prev_uid, prev_was_healthy) = match st.routes.get(&key) {
+            Some(re) => {
+                let healthy = re
+                    .active_uid
+                    .and_then(|uid| re.candidates.iter().find(|c| c.uid == uid))
+                    .is_some_and(|c| c.health.healthy);
+                (re.active_uid, healthy)
+            }
             None => return ProbeUpdate::default(),
         };
 
@@ -931,6 +1375,7 @@ impl<P: PathSource> LatencyPathSource<P> {
                         entry.health.consecutive_failures.saturating_add(1);
                     let backoff = self.compute_backoff(entry.health.consecutive_failures);
                     entry.health.cooldown_until = Some(now.saturating_add(backoff));
+                    entry.latency.record_path_failure(now, &self.config, true);
                     if let CoreError::MtuTooSmall(mtu) = err {
                         entry.health.last_mtu = Some(*mtu);
                     }
@@ -950,14 +1395,14 @@ impl<P: PathSource> LatencyPathSource<P> {
             st.penalize_hop(hop_key, |n| self.compute_backoff(n), now, max_hops);
         }
 
-        self.reevaluate_after_probe(&mut st, &key, now, prev_uid, active_failed)
+        self.reevaluate_after_probe(&mut st, &key, now, prev_uid, prev_was_healthy, active_failed)
     }
 
-    /// Returns deterministic point-in-time latency and health snapshots for every route group.
+    /// Returns deterministic point-in-time latency, jitter, loss, and health snapshots for every
+    /// route group.
     #[must_use]
     pub fn snapshot(&self) -> Vec<RouteLatencySnapshot> {
         let now = self.clock.now();
-        let failure_penalty_us = duration_to_us(self.config.failure_penalty);
         let st = self.state.read();
         let mut out: Vec<RouteLatencySnapshot> = st
             .routes
@@ -981,9 +1426,16 @@ impl<P: PathSource> LatencyPathSource<P> {
                             .last_sample_at
                             .map(|t| duration_to_ms(now.saturating_duration_since(t)));
                         let stale = c.latency.is_stale(now, self.config.sample_max_age);
-                        let effective_score_us = c
+                        let effective_score_us = c.latency.effective_score_us(
+                            c.health.consecutive_failures,
+                            now,
+                            &self.config,
+                        );
+                        let rttvar_us = c.latency.ewma_us.map(|_| c.latency.rttvar_us);
+                        let min_rtt_us = c.latency.baseline_min_rtt_us();
+                        let loss_rate_ppm = c
                             .latency
-                            .effective_score_us(c.health.consecutive_failures, failure_penalty_us);
+                            .decayed_loss_ppm(now, self.config.loss_decay_half_life);
                         let hops = c
                             .sig
                             .hops
@@ -995,19 +1447,26 @@ impl<P: PathSource> LatencyPathSource<P> {
                             hops,
                             active: re.active_uid == Some(c.uid),
                             healthy: c.health.healthy,
+                            in_probation: c.latency.in_probation,
                             in_cooldown: cooldown_remaining_ms > 0,
                             cooldown_remaining_ms,
                             consecutive_failures: c.health.consecutive_failures,
+                            consecutive_successes: c.latency.consecutive_successes,
                             bias_ms: c.latency.bias_ms,
                             ewma_us: c.latency.ewma_us,
+                            rttvar_us,
+                            min_rtt_us,
+                            loss_rate_ppm,
                             last_sample_us: c.latency.last_sample_us,
                             last_probe_us: c.latency.last_probe_us,
                             sample_age_ms,
                             stale,
                             effective_score_us,
                             passive_samples: c.latency.passive_samples,
+                            passive_failures: c.latency.passive_failures,
                             probe_samples: c.latency.probe_samples,
                             probe_failures: c.latency.probe_failures,
+                            rtt_spikes: c.latency.rtt_spikes,
                             last_mtu: c.health.last_mtu,
                         }
                     })
@@ -1045,7 +1504,6 @@ impl<P: PathSource> LatencyPathSource<P> {
         min_mtu: u16,
     ) -> Result<Vec<ExplicitPath>, CoreError> {
         let now = self.clock.now();
-        let failure_penalty_us = duration_to_us(self.config.failure_penalty);
         let mut st = self.state.write();
         let route_key = st
             .lookup_route_key(peer, endpoint, plane)
@@ -1097,7 +1555,7 @@ impl<P: PathSource> LatencyPathSource<P> {
 
             selected_ready.sort_by_key(|&idx| {
                 let is_elected = u8::from(elected != Some(idx));
-                let rk = re.candidates[idx].rank_key(idx, now, &self.config, failure_penalty_us);
+                let rk = re.candidates[idx].rank_key(idx, now, &self.config);
                 (is_elected, rk)
             });
             selected_cooling.sort_by_key(|&(until, idx)| (until, idx));
@@ -1143,21 +1601,25 @@ impl<P: PathSource> LatencyPathSource<P> {
         &self,
         re: &RouteEntry,
         uid: Option<u64>,
+        now: MonotonicTime,
     ) -> (Option<u64>, Option<String>, Option<u64>) {
-        let failure_penalty_us = duration_to_us(self.config.failure_penalty);
         match uid.and_then(|id| re.candidates.iter().find(|c| c.uid == id)) {
             Some(c) => (
                 Some(c.uid),
                 Some(c.template.first_channel.clone()),
                 c.latency
-                    .effective_score_us(c.health.consecutive_failures, failure_penalty_us),
+                    .effective_score_us(c.health.consecutive_failures, now, &self.config),
             ),
             None => (None, None, None),
         }
     }
 
-    fn snapshot_active_meta(&self, re: &RouteEntry) -> (Option<u64>, Option<String>, Option<u64>) {
-        self.snapshot_candidate_meta(re, re.active_uid)
+    fn snapshot_active_meta(
+        &self,
+        re: &RouteEntry,
+        now: MonotonicTime,
+    ) -> (Option<u64>, Option<String>, Option<u64>) {
+        self.snapshot_candidate_meta(re, re.active_uid, now)
     }
 
     /// Returns the cumulative severe-degradation / active-failover switch counter for
@@ -1199,13 +1661,14 @@ impl<P: PathSource> LatencyPathSource<P> {
         key: &RouteKey,
         now: MonotonicTime,
         prev_uid: Option<u64>,
+        prev_was_healthy: bool,
         active_failed: bool,
     ) -> ProbeUpdate {
         let hop_penalties = &st.hop_penalties;
         let Some(re) = st.routes.get_mut(key) else {
             return ProbeUpdate::default();
         };
-        let (_, prev_carrier, prev_score) = self.snapshot_candidate_meta(re, prev_uid);
+        let (_, prev_carrier, prev_score) = self.snapshot_candidate_meta(re, prev_uid, now);
         let ready: Vec<usize> = re
             .candidates
             .iter()
@@ -1216,13 +1679,19 @@ impl<P: PathSource> LatencyPathSource<P> {
             })
             .map(|(idx, _)| idx)
             .collect();
-        if !ready.is_empty() {
+        let any_ready_healthy = ready.iter().any(|&idx| re.candidates[idx].health.healthy);
+        if !ready.is_empty() && (prev_was_healthy || any_ready_healthy || prev_uid.is_none()) {
             let _ = self.elect_ready_winner(re, &ready, now);
         }
-        let (new_uid, new_carrier, new_score) = self.snapshot_active_meta(re);
+        let (new_uid, new_carrier, new_score) = self.snapshot_active_meta(re, now);
+        let new_healthy = new_uid
+            .and_then(|uid| re.candidates.iter().find(|c| c.uid == uid))
+            .is_some_and(|c| c.health.healthy);
         let switched = prev_uid.is_some() && new_uid != prev_uid;
-        let severe_degradation =
-            switched && (active_failed || self.is_severe_score_degradation(prev_score, new_score));
+        let severe_degradation = switched
+            && ((active_failed && prev_was_healthy)
+                || (!prev_was_healthy && new_healthy)
+                || self.is_severe_score_degradation(prev_score, new_score));
         if severe_degradation {
             re.severe_degradations_total = re.severe_degradations_total.saturating_add(1);
         }
@@ -1243,13 +1712,11 @@ impl<P: PathSource> LatencyPathSource<P> {
         now: MonotonicTime,
     ) -> usize {
         debug_assert!(!ready.is_empty());
-        let failure_penalty_us = duration_to_us(self.config.failure_penalty);
 
         let mut best_idx = ready[0];
-        let mut best_key =
-            re.candidates[best_idx].rank_key(best_idx, now, &self.config, failure_penalty_us);
+        let mut best_key = re.candidates[best_idx].rank_key(best_idx, now, &self.config);
         for &idx in &ready[1..] {
-            let k = re.candidates[idx].rank_key(idx, now, &self.config, failure_penalty_us);
+            let k = re.candidates[idx].rank_key(idx, now, &self.config);
             if k < best_key {
                 best_key = k;
                 best_idx = idx;
@@ -1272,20 +1739,29 @@ impl<P: PathSource> LatencyPathSource<P> {
             }
             Some(ci) if ci == best_idx => ci,
             Some(ci) => {
-                let cur_key = re.candidates[ci].rank_key(ci, now, &self.config, failure_penalty_us);
+                let cur_key = re.candidates[ci].rank_key(ci, now, &self.config);
                 let should_switch = if best_key.0 < cur_key.0 {
-                    // Freshly measured challenger beats stale/unmeasured incumbent immediately.
+                    // Strictly better reliability tier (e.g., healthy beats probation/unhealthy,
+                    // or probation beats unhealthy): switch immediately without waiting min_dwell.
                     true
-                } else if best_key.0 == cur_key.0 && best_key.0 < 2 {
-                    // Both have latency scores: enforce min_dwell + absolute & relative hysteresis.
+                } else if best_key.0 > cur_key.0 {
+                    // Never downgrade to a worse reliability tier while incumbent is ready.
+                    false
+                } else if best_key.1 < cur_key.1 {
+                    // Same reliability tier: freshly measured challenger beats stale/unmeasured
+                    // incumbent immediately.
+                    true
+                } else if best_key.1 == cur_key.1 && best_key.1 < 2 {
+                    // Same reliability & freshness tier, both have scores: enforce min_dwell +
+                    // absolute & relative hysteresis.
                     let dwell_ok = re.switched_at.is_none_or(|t| {
                         now.saturating_duration_since(t) >= self.config.min_dwell
                     });
                     if !dwell_ok {
                         false
                     } else {
-                        let cur_score = cur_key.1;
-                        let best_score = best_key.1;
+                        let cur_score = cur_key.2;
+                        let best_score = best_key.2;
                         if cur_score <= best_score {
                             false
                         } else {
@@ -1298,7 +1774,8 @@ impl<P: PathSource> LatencyPathSource<P> {
                         }
                     }
                 } else {
-                    // Both unmeasured: allow reclaiming static priority order once min_dwell passes.
+                    // Both unmeasured in same reliability tier: allow reclaiming static priority
+                    // once min_dwell passes.
                     re.switched_at
                         .is_none_or(|t| now.saturating_duration_since(t) >= self.config.min_dwell)
                 };
@@ -1508,10 +1985,16 @@ impl<P: PathSource> PathSource for LatencyPathSource<P> {
 
             let mut should_reevaluate = false;
             let mut active_failed = false;
-            let prev_uid = st
+            let (prev_uid, prev_was_healthy) = st
                 .routes
                 .get(&tracked.route_key)
-                .and_then(|re| re.active_uid);
+                .map_or((None, false), |re| {
+                    let healthy = re
+                        .active_uid
+                        .and_then(|uid| re.candidates.iter().find(|c| c.uid == uid))
+                        .is_some_and(|c| c.health.healthy);
+                    (re.active_uid, healthy)
+                });
             if let Some(re) = st.routes.get_mut(&tracked.route_key) {
                 if let Some(entry) = re
                     .candidates
@@ -1545,6 +2028,7 @@ impl<P: PathSource> PathSource for LatencyPathSource<P> {
                                     entry.health.consecutive_failures.saturating_add(1);
                                 let backoff = self.compute_backoff(entry.health.consecutive_failures);
                                 entry.health.cooldown_until = Some(now.saturating_add(backoff));
+                                entry.latency.record_path_failure(now, &self.config, false);
                                 if let CoreError::MtuTooSmall(mtu) = err {
                                     entry.health.last_mtu = Some(*mtu);
                                 }
@@ -1576,7 +2060,7 @@ impl<P: PathSource> PathSource for LatencyPathSource<P> {
                 let state = &mut *st;
                 let hop_penalties = &state.hop_penalties;
                 if let Some(re) = state.routes.get_mut(&tracked.route_key) {
-                    let (_, _, prev_score) = self.snapshot_candidate_meta(re, prev_uid);
+                    let (_, _, prev_score) = self.snapshot_candidate_meta(re, prev_uid, now);
                     let ready: Vec<usize> = re
                         .candidates
                         .iter()
@@ -1587,13 +2071,22 @@ impl<P: PathSource> PathSource for LatencyPathSource<P> {
                         })
                         .map(|(idx, _)| idx)
                         .collect();
-                    if !ready.is_empty() {
+                    let any_ready_healthy =
+                        ready.iter().any(|&idx| re.candidates[idx].health.healthy);
+                    if !ready.is_empty()
+                        && (prev_was_healthy || any_ready_healthy || prev_uid.is_none())
+                    {
                         let _ = self.elect_ready_winner(re, &ready, now);
                     }
-                    let (new_uid, _, new_score) = self.snapshot_active_meta(re);
+                    let (new_uid, _, new_score) = self.snapshot_active_meta(re, now);
+                    let new_healthy = new_uid
+                        .and_then(|uid| re.candidates.iter().find(|c| c.uid == uid))
+                        .is_some_and(|c| c.health.healthy);
                     let switched = prev_uid.is_some() && new_uid != prev_uid;
                     if switched
-                        && (active_failed || self.is_severe_score_degradation(prev_score, new_score))
+                        && ((active_failed && prev_was_healthy)
+                            || (!prev_was_healthy && new_healthy)
+                            || self.is_severe_score_degradation(prev_score, new_score))
                     {
                         re.severe_degradations_total =
                             re.severe_degradations_total.saturating_add(1);

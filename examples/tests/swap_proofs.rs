@@ -34,7 +34,7 @@ use confluence_core::testing::{
     memory_stream_channel,
 };
 use confluence_core::{
-    CoreError, LinkId, Node, PacketBuf, Plane, PublicKey, ScopeInstance, ScopeKeypair, TargetRef,
+    CoreError, LinkId, Node, PacketBuf, Plane, PublicKey, ScopeKeypair, TargetRef,
 };
 
 // ===========================================================================
@@ -136,14 +136,14 @@ fn spawn_mem_stream_listener<L: StreamListener>(
 
 #[test]
 fn swap_01_replace_std_tokio_with_test_runtime() {
-    use confluence_std_host::{HostPlan, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, PublicationPlan};
     use confluence_std_policy::qos::{QosAuthorizer, QosLimits, RateLimit};
     use confluence_std_policy::static_auth::{
         PeerMatch, StaticAuthorizer, StaticCredentials, StaticRule, TargetMatch,
     };
     use confluence_std_routing::{RouteCandidate, StaticPathTable};
     use confluence_std_transport::{
-        LinkKeypair, NoiseLinkConfig, NoiseLinkDatagramCarrier, NoiseLinkDatagramListener,
+        LinkKeypair, NoiseLinkConfig,
         PeerKeyPolicy, PmtuCarrier, PmtuConfig, PmtuListener,
     };
 
@@ -158,7 +158,7 @@ fn swap_01_replace_std_tokio_with_test_runtime() {
     let orig_link_kp = LinkKeypair::generate();
 
     let dg_carrier = PmtuCarrier::new(
-        NoiseLinkDatagramCarrier::new(
+        test_noise_dg_carrier(
             dg_raw_carrier,
             orig_link_kp,
             dest_link_pk,
@@ -169,7 +169,7 @@ fn swap_01_replace_std_tokio_with_test_runtime() {
         rt.clone(),
     );
     let dg_listener = PmtuListener::new(
-        NoiseLinkDatagramListener::new(
+        test_noise_dg_listener(
             dg_raw_listener,
             dest_link_kp,
             PeerKeyPolicy::AllowAny,
@@ -254,7 +254,7 @@ fn swap_01_replace_std_tokio_with_test_runtime() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("dest", dest_kp)
+                test_scope_plan("dest", dest_kp)
                     .with_authorizer("policy-qos")
                     .with_publication(PublicationPlan::StreamEndpoint {
                         name: "st".into(),
@@ -302,7 +302,7 @@ fn swap_01_replace_std_tokio_with_test_runtime() {
 
     let creds = StaticCredentials::new();
     creds.set_default(dest_pk, cred).unwrap();
-    let origin = ScopeInstance::builder(orig_kp, rt)
+    let origin = confluence_core::testing::test_scope_builder(orig_kp, rt)
         .with_credentials(Arc::new(creds))
         .with_path_source(table)
         .build();
@@ -349,9 +349,9 @@ fn swap_01_replace_std_tokio_with_test_runtime() {
 
 #[test]
 fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
-    use confluence_std_host::{HostPlan, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, PublicationPlan};
     use confluence_std_transport::{
-        LinkKeypair, NoiseLinkConfig, NoiseLinkDatagramCarrier, NoiseLinkDatagramListener,
+        LinkKeypair, NoiseLinkConfig,
         PeerKeyPolicy, PmtuCarrier, PmtuConfig, PmtuListener,
     };
     use confluence_std_util::queue::{BoundedPacketQueue, ByteRingPipe, PipeStream};
@@ -501,7 +501,7 @@ fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
     let dest_link_kp = LinkKeypair::generate();
     let dest_link_pk = dest_link_kp.public_key();
     let dg_carrier = PmtuCarrier::new(
-        NoiseLinkDatagramCarrier::new(
+        test_noise_dg_carrier(
             dg_raw_carrier,
             LinkKeypair::generate(),
             dest_link_pk,
@@ -512,7 +512,7 @@ fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
         rt.clone(),
     );
     let dg_listener = PmtuListener::new(
-        NoiseLinkDatagramListener::new(
+        test_noise_dg_listener(
             dg_raw_listener,
             dest_link_kp,
             PeerKeyPolicy::AllowAny,
@@ -570,7 +570,7 @@ fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("dest", dest_kp)
+                test_scope_plan("dest", dest_kp)
                     .with_authorizer("allow")
                     .with_publication(PublicationPlan::StreamEndpoint {
                         name: "echo-st".into(),
@@ -590,7 +590,7 @@ fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
         .unwrap()
         .unwrap();
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
     origin.register_stream_carrier("ring", st_carrier).unwrap();
     origin
         .register_datagram_carrier("pmtu-noise", dg_carrier)
@@ -645,7 +645,7 @@ fn swap_02_replace_std_net_with_custom_byte_ring_and_memory_carrier() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swap_03_replace_std_transport_with_custom_xor_link_wrapper() {
-    use confluence_std_host::{HostPlan, ListenerHandle, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, ListenerHandle, PublicationPlan};
     use confluence_std_net::{UdpConfig, UdpSocketMux};
     use confluence_std_tokio::tokio_runtime;
 
@@ -811,7 +811,7 @@ async fn swap_03_replace_std_transport_with_custom_xor_link_wrapper() {
     let dest_pk = dest_kp.public_key();
     let host = plan
         .add_scope(
-            ScopePlan::new("dest", dest_kp)
+            test_scope_plan("dest", dest_kp)
                 .with_authorizer("allow")
                 .with_publication(PublicationPlan::DatagramEndpoint {
                     name: "echo".into(),
@@ -833,7 +833,7 @@ async fn swap_03_replace_std_transport_with_custom_xor_link_wrapper() {
     )
     .await
     .unwrap();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
     origin
         .register_datagram_carrier("xor-udp", XorCarrier(orig_udp.clone()))
         .unwrap();
@@ -868,7 +868,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
         NestedIngressTarget, NestedOverlayConfig, NestedOverlayEndpoint, NestedStreamCarrier,
         stream_dialer,
     };
-    use confluence_std_host::{HostPlan, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, PublicationPlan};
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct OidcRole {
@@ -912,7 +912,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
 
     // Inner target scope behind std-edge NestedOverlayEndpoint enforcing OidcRole via SessionPolicyHook!
     let inner_node = Node::builder(rt.clone()).build();
-    let inner_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let inner_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let inner_pk = inner_scope.public_key();
@@ -969,7 +969,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("outer", outer_kp)
+                test_scope_plan("outer", outer_kp)
                     .with_authorizer("oidc")
                     .with_publication(PublicationPlan::StreamEndpoint {
                         name: "tunnel".into(),
@@ -985,7 +985,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
         .unwrap();
 
     // Unauthorized token fails closed with CoreError::Denied.
-    let bad_origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let bad_origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_credentials(Arc::new(MockOidcCreds(
             Credential::from_slice(b"jwt.guest.token").unwrap(),
         )))
@@ -1004,7 +1004,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
     assert!(matches!(denied, Err(CoreError::Denied)));
 
     // Authorized OIDC token passes through NestedOverlayEndpoint into inner Scope!
-    let good_outer = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let good_outer = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_credentials(Arc::new(MockOidcCreds(
             Credential::from_slice(b"jwt.admin.token").unwrap(),
         )))
@@ -1013,7 +1013,7 @@ fn swap_04_replace_std_policy_with_mock_oidc_authorizer() {
         .register_stream_carrier("mem", st_carrier)
         .unwrap();
 
-    let inner_origin = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+    let inner_origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
     inner_origin
         .register_stream_carrier(
             "nested",
@@ -1116,7 +1116,7 @@ fn swap_05_replace_std_routing_with_custom_single_hop_router() {
     let (b_c, b_l, _) = memory_stream_channel(16_384);
 
     let b_node = Node::builder(rt.clone()).build();
-    let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let b_pk = b_scope.public_key();
@@ -1132,7 +1132,7 @@ fn swap_05_replace_std_routing_with_custom_single_hop_router() {
     let _hl_b = spawn_mem_stream_listener(Arc::clone(&b_node), b_l, &rt);
 
     let h0_node = Node::builder(rt.clone()).build();
-    let h0_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let h0_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let h0_pk = h0_scope.public_key();
@@ -1154,7 +1154,7 @@ fn swap_05_replace_std_routing_with_custom_single_hop_router() {
         transit: "to-b".into(),
         outcomes: Mutex::new(Vec::new()),
     });
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt)
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt)
         .with_path_source(Arc::clone(&router) as Arc<dyn PathSource>)
         .build();
     origin.register_stream_carrier("mem", h0_c).unwrap();
@@ -1184,7 +1184,7 @@ fn swap_05_replace_std_routing_with_custom_single_hop_router() {
 
 #[test]
 fn swap_06_replace_std_relay_with_custom_prefix_transit_and_revoker() {
-    use confluence_std_host::{HostPlan, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, PublicationPlan};
 
     struct CustomPrefixTransit {
         targets: Arc<Mutex<Vec<String>>>,
@@ -1235,7 +1235,7 @@ fn swap_06_replace_std_relay_with_custom_prefix_transit_and_revoker() {
 
     // Destination B
     let b_node = Node::builder(rt.clone()).build();
-    let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let b_pk = b_scope.public_key();
@@ -1305,7 +1305,7 @@ fn swap_06_replace_std_relay_with_custom_prefix_transit_and_revoker() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("custom-relay", relay_kp)
+                test_scope_plan("custom-relay", relay_kp)
                     .with_authorizer("allow")
                     .with_publication(PublicationPlan::StreamTransitPrefix {
                         prefix: "custom-relay/".into(),
@@ -1325,7 +1325,7 @@ fn swap_06_replace_std_relay_with_custom_prefix_transit_and_revoker() {
         .unwrap()
         .unwrap();
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
     origin.register_stream_carrier("mem-st", r_st_c).unwrap();
     origin.register_datagram_carrier("mem-dg", r_dg_c).unwrap();
 
@@ -1377,7 +1377,7 @@ fn swap_06_replace_std_relay_with_custom_prefix_transit_and_revoker() {
 
 #[test]
 fn swap_07_replace_std_edge_with_custom_rpc_handlers() {
-    use confluence_std_host::{HostPlan, PublicationPlan, ScopePlan};
+    use confluence_std_host::{HostPlan, PublicationPlan};
 
     struct RpcStreamHandler {
         runtime: Runtime,
@@ -1507,7 +1507,7 @@ fn swap_07_replace_std_edge_with_custom_rpc_handlers() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("rpc-scope", dest_kp)
+                test_scope_plan("rpc-scope", dest_kp)
                     .with_authorizer("allow")
                     .with_publication(PublicationPlan::StreamEndpoint {
                         name: "rpc.greet".into(),
@@ -1527,7 +1527,7 @@ fn swap_07_replace_std_edge_with_custom_rpc_handlers() {
         .unwrap()
         .unwrap();
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
     origin.register_stream_carrier("mem-st", st_c).unwrap();
     origin.register_datagram_carrier("mem-dg", dg_c).unwrap();
 
@@ -1631,4 +1631,32 @@ async fn reference_examples_02_03_04_05_e2e() {
         .unwrap();
     assert_eq!(&st5, b"nested-stream-ok");
     assert_eq!(&dg5, b"nested-dgram-ok");
+}
+
+fn test_scope_plan(name: impl Into<String>, kp: ScopeKeypair) -> confluence_std_host::ScopePlan {
+    let pk = kp.public_key();
+    confluence_std_host::ScopePlan::new(name, kp)
+        .with_psk_provider(Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(pk)))
+}
+
+fn test_noise_dg_carrier<C: confluence_core::channel::DatagramCarrier>(
+    inner: C,
+    local_key: confluence_std_transport::LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: confluence_std_transport::NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_transport::NoiseLinkDatagramCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    confluence_std_transport::NoiseLinkDatagramCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+fn test_noise_dg_listener<L: confluence_core::channel::DatagramListener>(
+    inner: L,
+    local_key: confluence_std_transport::LinkKeypair,
+    policy: confluence_std_transport::PeerKeyPolicy,
+    config: confluence_std_transport::NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_transport::NoiseLinkDatagramListener<L> {
+    let psks = Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    confluence_std_transport::NoiseLinkDatagramListener::new(inner, local_key, policy, psks, config, runtime)
 }

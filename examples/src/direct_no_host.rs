@@ -91,7 +91,12 @@ pub async fn run_direct_no_host(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
         Arc::clone(&runtime.clock),
         QosLimits::new().with_byte_rate(RateLimit::new(10_000_000, 1_000_000)),
     ));
-    let dest_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let dest_kp = ScopeKeypair::generate();
+    let psk_a_dest = confluence_core::PresharedKey::generate();
+    let dest_scope = ScopeInstance::builder(dest_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, psk_a_dest.clone()),
+        ))
         .with_authorizer(dest_auth)
         .build();
     dest_node.add_scope(Arc::clone(&dest_scope))?;
@@ -148,7 +153,12 @@ pub async fn run_direct_no_host(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
             .with_credential(shared_cred.clone()),
         )
         .map_err(|_| CoreError::InvalidParameter)?;
-    let hop_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let hop_kp = ScopeKeypair::generate();
+    let psk_a_hop = confluence_core::PresharedKey::generate();
+    let hop_scope = ScopeInstance::builder(hop_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, psk_a_hop.clone()),
+        ))
         .with_authorizer(hop_auth)
         .build();
     hop_node.add_scope(Arc::clone(&hop_scope))?;
@@ -208,7 +218,13 @@ pub async fn run_direct_no_host(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
         runtime.clone(),
     )
     .await?;
+    let origin_psks = Arc::new(
+        confluence_core::PskStore::new()
+            .with_pair(dest_pk, psk_a_dest)
+            .with_pair(hop_pk, psk_a_hop),
+    );
     let origin = ScopeInstance::builder(origin_kp, runtime.clone())
+        .with_psk_provider(origin_psks)
         .with_credentials(Arc::new(creds))
         .build();
     let _o_udp_serve = orig_udp.serve_on_scope(Arc::clone(&origin));

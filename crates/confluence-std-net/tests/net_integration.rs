@@ -24,7 +24,7 @@ use confluence_core::path::ExplicitPath;
 use confluence_core::runtime::{BoxFuture, Runtime};
 use confluence_core::testing::{MemoryDatagramPair, MemoryStreamPair};
 use confluence_core::wire::outer::{is_core, is_reserved, is_stream};
-use confluence_core::{CoreError, Node, PacketBuf, ScopeInstance, ScopeKeypair};
+use confluence_core::{CoreError, Node, PacketBuf, ScopeKeypair};
 use confluence_std_net::{
     DEFAULT_IPV4_UDP_BASE_MTU, ExtensionStreamCarrier, NonCoreDatagramHandler,
     SharedStreamDemuxListener, SourceTagMode, StreamDemuxConfig, TcpCarrier, TcpConfig,
@@ -123,7 +123,7 @@ async fn adv_01_tcp_mac2_flood_cookie_retry_and_literal_only_ssrf_protection() {
     let tokio_rt = TokioRuntime::from_current();
     let rt = tokio_rt.runtime();
 
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     // Force flood-cookie challenge (`SETUP_COOKIE` -> close -> fresh TCP socket with `mac2`).
@@ -152,7 +152,7 @@ async fn adv_01_tcp_mac2_flood_cookie_retry_and_literal_only_ssrf_protection() {
         let _ = dest_srv.serve_stream_listener(listener).await;
     }));
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     let carrier = TcpCarrier::new(TcpConfig::default(), Arc::clone(&rt.clock));
 
     // SSRF protection: base TCP carrier MUST reject hostnames immediately with InvalidParameter.
@@ -251,7 +251,7 @@ async fn shared_stream_demux_live_tcp_routes_core_tls_noise_and_custom_losslessl
 
     // Wire Core SETUP_FWD (0x11) route into a multi-scope Node.
     let node = Node::builder(rt.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let _ep_guard = dest
@@ -271,7 +271,7 @@ async fn shared_stream_demux_live_tcp_routes_core_tls_noise_and_custom_losslessl
     }));
 
     // 1. Live Core E2eStream through SETUP_FWD (0x11) with byte 0 preserved unread.
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     origin
         .register_stream_carrier(
             "tcp",
@@ -431,7 +431,7 @@ async fn udp_pattern_b_core_stun_and_sub_muxes_coexist_on_one_socket() {
 
     // Attach Core Datagram echo endpoint via `serve_on_node`.
     let node = Node::builder(rt.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let _ep_guard = dest
@@ -456,7 +456,7 @@ async fn udp_pattern_b_core_stun_and_sub_muxes_coexist_on_one_socket() {
         .await
         .unwrap(),
     );
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     origin
         .register_datagram_carrier("udp", Arc::clone(&client_mux))
         .unwrap();
@@ -752,7 +752,7 @@ async fn udp_serve_on_scope_janitor_detaches_rejected_and_idle_peers_cleanly() {
 
     // Part A: Rejected peer (DenyAllAuthorizer) detached after `provisional_ttl`.
     {
-        let deny_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        let deny_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
         let _ep = deny_scope
             .publish_datagram_endpoint(
                 "dg",
@@ -782,7 +782,7 @@ async fn udp_serve_on_scope_janitor_detaches_rejected_and_idle_peers_cleanly() {
             .await
             .unwrap(),
         );
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
         origin
             .register_datagram_carrier("udp", Arc::clone(&cli_mux))
             .unwrap();
@@ -817,7 +817,7 @@ async fn udp_serve_on_scope_janitor_detaches_rejected_and_idle_peers_cleanly() {
     // Part B: Admitted peer going idle past `idle_ttl` detached cleanly, and re-dialing from
     // the exact same client SocketAddr succeeds immediately with zero `CoreError::Busy`.
     {
-        let allow_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let allow_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let _ep = allow_scope
@@ -849,7 +849,7 @@ async fn udp_serve_on_scope_janitor_detaches_rejected_and_idle_peers_cleanly() {
             .await
             .unwrap(),
         );
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
         origin
             .register_datagram_carrier("udp", Arc::clone(&cli_mux))
             .unwrap();
@@ -907,7 +907,7 @@ async fn udp_serve_on_scope_janitor_detaches_rejected_and_idle_peers_cleanly() {
             .open_link(&format_socket_addr_locator(srv_addr))
             .await
             .unwrap();
-        let standalone = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        let standalone = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
         let ing1 = standalone.attach_datagram(manual_link.clone()).unwrap();
         ing1.detach();
         assert_eq!(ing1.closed().await, CoreError::Closed);
@@ -1044,7 +1044,7 @@ async fn dg_padded_unknown_peer_udp_admission_and_nested_rejection() {
 
     let server_kp = ScopeKeypair::generate();
     let server_pk = server_kp.public_key();
-    let server_scope = ScopeInstance::builder(server_kp, rt.clone())
+    let server_scope = confluence_core::testing::test_scope_builder(server_kp, rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let _ep = server_scope
@@ -1086,7 +1086,7 @@ async fn dg_padded_unknown_peer_udp_admission_and_nested_rejection() {
     .unwrap()
     .with_pad_policy(Some(Arc::clone(&client_pad)));
 
-    let client_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    let client_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     client_scope
         .register_datagram_carrier("udp", client_mux.clone())
         .unwrap();
@@ -1352,7 +1352,7 @@ async fn su_03_shared_outbound_inbound_udp_link_no_deadlock_no_wedge_prompt_stop
     // inbound dials so Peer B's first reverse `SETUP_FWD` is rejected.
     let allow_inbound_a = Arc::new(AtomicBool::new(false));
     let node_a = Node::builder(rt.clone()).build();
-    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let scope_a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(ToggleAuthorizer {
             allow: Arc::clone(&allow_inbound_a),
         }))
@@ -1385,7 +1385,7 @@ async fn su_03_shared_outbound_inbound_udp_link_no_deadlock_no_wedge_prompt_stop
 
     // Node B: allows inbound dials from A and can also dial A back over its shared `mux_b`.
     let node_b = Node::builder(rt.clone()).build();
-    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let scope_b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let _ep_b = scope_b

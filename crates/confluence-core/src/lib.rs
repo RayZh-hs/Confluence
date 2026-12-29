@@ -67,8 +67,16 @@
 //! }
 //!
 //! let tr = TestRuntime::new();
-//! let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-//! let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+//! let origin_kp = ScopeKeypair::generate();
+//! let dest_kp = ScopeKeypair::generate();
+//! let pair_psk = confluence_core::PresharedKey::generate();
+//! let origin_psks = Arc::new(confluence_core::PskStore::new().with_pair(dest_kp.public_key(), pair_psk.clone()));
+//! let dest_psks = Arc::new(confluence_core::PskStore::new().with_pair(origin_kp.public_key(), pair_psk));
+//! let origin = ScopeInstance::builder(origin_kp, tr.runtime.clone())
+//!     .with_psk_provider(origin_psks)
+//!     .build();
+//! let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+//!     .with_psk_provider(dest_psks)
 //!     .with_authorizer(Arc::new(AllowAll))
 //!     .build();
 //! let node = Node::builder(tr.runtime.clone()).build();
@@ -152,13 +160,14 @@ pub mod path {
     pub use crate::seam::path::{ExplicitPath, HopSpec, NoRoutes, PathOutcome, PathSource};
 }
 
-/// Seam 3: Symmetric credential acquisition, fail-closed authorization, leases, and revocations.
+/// Seam 3: Symmetric credential acquisition, pairwise PSK lookup (`Noise_IKpsk1`), fail-closed authorization, leases, and revocations.
 pub mod auth {
+    pub use crate::crypto::PresharedKey;
     pub use crate::seam::auth::{
         AuthDenied, AuthExtensions, AuthRequest, Authorizer, CredentialProvider, CredentialRequest,
-        DatagramAction, DenyAllAuthorizer, EmptyCredentials, Lease, Revocation, RevocationReceiver,
-        RevocationRecvError, RevocationSender, SessionAuth, SessionGuard, StreamAction,
-        TrafficGate, revocation_channel,
+        DatagramAction, DenyAllAuthorizer, EmptyCredentials, Lease, NoPsk, PskProvider, PskStore,
+        Revocation, RevocationReceiver, RevocationRecvError, RevocationSender, SessionAuth,
+        SessionGuard, StreamAction, TrafficGate, revocation_channel,
     };
     pub use crate::trust::intersect::IntersectAuthorizer;
     pub use crate::types::Credential;
@@ -176,7 +185,7 @@ pub mod handler {
 // Curated Crate-Root Re-Exports
 // ---------------------------------------------------------------------------
 
-pub use crate::crypto::{ScopeKeypair, SecretHex};
+pub use crate::crypto::{PresharedKey, ScopeKeypair, SecretHex};
 pub use crate::engine::context::ScopeLimits;
 pub use crate::engine::datagram::session::{E2eDatagram, E2eDatagramLink};
 pub use crate::engine::origin::{StagedDatagram, StagedStream};
@@ -184,7 +193,7 @@ pub use crate::engine::stream::session::{E2eStream, E2eStreamRead, E2eStreamWrit
 pub use crate::error::{CoreError, FailureClass};
 pub use crate::host::{Node, NodeBuilder, NodeLimits, ScopeBuilder, ScopeInstance, WeakNode, WeakScope};
 pub use crate::packet::PacketBuf;
-pub use crate::seam::auth::{DenyAllAuthorizer, EmptyCredentials};
+pub use crate::seam::auth::{DenyAllAuthorizer, EmptyCredentials, NoPsk, PskProvider, PskStore};
 pub use crate::seam::channel::NoPadding;
 pub use crate::seam::handler::{DynamicTransit, StaticTransit};
 pub use crate::seam::path::NoRoutes;

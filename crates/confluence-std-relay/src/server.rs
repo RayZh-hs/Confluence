@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "datagram")]
 use confluence_core::PacketBuf;
 use confluence_core::auth::{
-    AuthRequest, Authorizer, DenyAllAuthorizer, Revocation, RevocationReceiver,
+    AuthRequest, Authorizer, DenyAllAuthorizer, NoPsk, PskProvider, Revocation, RevocationReceiver,
     RevocationRecvError, SessionAuth, SessionGuard,
 };
 use confluence_core::channel::{ChannelCaps, PadPolicy};
@@ -804,6 +804,7 @@ impl PendingCleanup {
 
 struct RelayInner {
     keypair: RelayKeypair,
+    psk_provider: Arc<dyn PskProvider>,
     runtime: Runtime,
     authorizer: Arc<dyn Authorizer>,
     config: RelayServerConfig,
@@ -1191,6 +1192,7 @@ impl RelayInner {
 /// Builder for [`RelayServer`].
 pub struct RelayServerBuilder {
     keypair: RelayKeypair,
+    psk_provider: Arc<dyn PskProvider>,
     runtime: Runtime,
     authorizer: Arc<dyn Authorizer>,
     config: RelayServerConfig,
@@ -1198,16 +1200,24 @@ pub struct RelayServerBuilder {
 }
 
 impl RelayServerBuilder {
-    /// Creates a new [`RelayServerBuilder`] failing closed by default (`DenyAllAuthorizer`).
+    /// Creates a new [`RelayServerBuilder`] failing closed by default (`DenyAllAuthorizer`, `NoPsk`).
     #[must_use]
     pub fn new(keypair: RelayKeypair, runtime: Runtime) -> Self {
         Self {
             keypair,
+            psk_provider: Arc::new(NoPsk),
             runtime,
             authorizer: Arc::new(DenyAllAuthorizer),
             config: RelayServerConfig::default(),
             pad_policy: None,
         }
+    }
+
+    /// Installs the pairwise [`PskProvider`] for `Noise_IKpsk1` (v2) registration handshakes.
+    #[must_use]
+    pub fn with_psk_provider(mut self, psk_provider: Arc<dyn PskProvider>) -> Self {
+        self.psk_provider = psk_provider;
+        self
     }
 
     /// Installs the mandatory separate registration [`Authorizer`].
@@ -1234,7 +1244,13 @@ impl RelayServerBuilder {
 
     /// Builds and starts background revocation and sweep tasks on `runtime.spawner`.
     pub fn build(self) -> Result<Arc<RelayServer>, RelayError> {
-        let srv = RelayServer::new(self.keypair, self.runtime, self.authorizer, self.config)?;
+        let srv = RelayServer::new(
+            self.keypair,
+            self.psk_provider,
+            self.runtime,
+            self.authorizer,
+            self.config,
+        )?;
         if let Some(policy) = self.pad_policy {
             srv.set_pad_policy(Some(policy));
         }
@@ -1265,9 +1281,11 @@ impl RelayServer {
         RelayServerBuilder::new(keypair, runtime)
     }
 
-    /// Constructs a new [`RelayServer`] with an explicit registration [`Authorizer`].
+    /// Constructs a new [`RelayServer`] with an explicit pairwise [`PskProvider`] and registration
+    /// [`Authorizer`].
     pub fn new(
         keypair: RelayKeypair,
+        psk_provider: Arc<dyn PskProvider>,
         runtime: Runtime,
         authorizer: Arc<dyn Authorizer>,
         config: RelayServerConfig,
@@ -1283,6 +1301,7 @@ impl RelayServer {
         let rev_streams = authorizer.revocation_streams();
         let inner = Arc::new(RelayInner {
             keypair,
+            psk_provider,
             runtime,
             authorizer,
             load_tracker,
@@ -1925,7 +1944,8 @@ async fn handle_inbound_stream(inner: Arc<RelayInner>, stream: BoxedStream) {
         return;
     }
 
-    let Ok((responder, pop, e_i, pt_bytes)) = RelayNoiseResponder::open_msg1(&inner.keypair, msg1)
+    let Ok((responder, pop, e_i, pt_bytes)) =
+        RelayNoiseResponder::open_msg1(&inner.keypair, &*inner.psk_provider, msg1)
     else {
         inner
             .metrics
@@ -2839,7 +2859,8 @@ async fn process_dg_reg_msg1(
         return;
     }
 
-    let Ok((responder, pop, e_i, pt_bytes)) = RelayNoiseResponder::open_msg1(&inner.keypair, &msg1)
+    let Ok((responder, pop, e_i, pt_bytes)) =
+        RelayNoiseResponder::open_msg1(&inner.keypair, &*inner.psk_provider, &msg1)
     else {
         inner.load_tracker.record_msg1_failure(
             inner.pending_regs.load(Ordering::Acquire),

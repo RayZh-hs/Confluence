@@ -23,6 +23,7 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+confluence-core = { path = "../../crates/confluence-core", default-features = false, features = ["test-support"] }
 confluence-std-edge = { path = "../../crates/confluence-std-edge", default-features = false, features = ["tcp-forward"] }
 confluence-std-net = { path = "../../crates/confluence-std-net", default-features = false, features = ["full"] }
 confluence-std-policy = { path = "../../crates/confluence-std-policy", default-features = false, features = ["static-auth"] }

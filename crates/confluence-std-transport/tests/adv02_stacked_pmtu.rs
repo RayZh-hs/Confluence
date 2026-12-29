@@ -19,7 +19,7 @@ use confluence_core::handler::DatagramEndpointHandler;
 use confluence_core::path::ExplicitPath;
 use confluence_core::runtime::BoxFuture;
 use confluence_core::testing::MemoryDatagramPair;
-use confluence_core::{CoreError, Node, PacketBuf, ScopeInstance, ScopeKeypair};
+use confluence_core::{CoreError, Node, PacketBuf, ScopeKeypair};
 use confluence_std_net::addr::format_socket_addr_locator;
 use confluence_std_net::udp::{UdpConfig, UdpMtuMode, UdpSocketMux};
 use confluence_std_tokio::tokio_runtime;
@@ -104,7 +104,7 @@ async fn adv02_stacked_pmtu_noise_udp_live_loopback_e2e_above_1232() {
     //   NoiseLink overhead    = 29 B  -> NoiseLink::caps().mtu() = 1443 B
     //   PmtuData overhead     = 1 B   -> Pmtu probe ceiling      = 1442 B
     //   Core DG_OVERHEAD      = 30 B  -> E2E max_payload         = 1412 B (>= 1300 B!)
-    let noise_carrier = NoiseLinkDatagramCarrier::new(
+    let noise_carrier = test_noise_dg_carrier(
         client_udp,
         client_link_kp.clone(),
         server_link_kp.public_key(),
@@ -113,7 +113,7 @@ async fn adv02_stacked_pmtu_noise_udp_live_loopback_e2e_above_1232() {
     );
     let pmtu_carrier = PmtuCarrier::new(noise_carrier, PmtuConfig::default(), rt.clone());
 
-    let noise_listener = NoiseLinkDatagramListener::new(
+    let noise_listener = test_noise_dg_listener(
         server_udp,
         server_link_kp,
         PeerKeyPolicy::AllowedKeys(vec![client_link_kp.public_key()]),
@@ -125,8 +125,8 @@ async fn adv02_stacked_pmtu_noise_udp_live_loopback_e2e_above_1232() {
     assert_eq!(pmtu_carrier.caps().mtu(), 1472 - 29 - 1);
 
     // Build full Confluence Core Originator & Destination Nodes/Scopes.
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let dest_node = Node::builder(rt.clone()).build();
@@ -204,4 +204,52 @@ async fn adv02_stacked_pmtu_noise_udp_live_loopback_e2e_above_1232() {
     assert_eq!(echoed.payload(), big_payload.as_slice());
 
     srv_handle.abort();
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_carrier<C: confluence_core::channel::DatagramCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    NoiseLinkDatagramCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_listener<L: confluence_core::channel::DatagramListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    NoiseLinkDatagramListener::new(inner, local_key, policy, psks, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_carrier<C: confluence_core::channel::StreamCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_transport::NoiseLinkStreamCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    confluence_std_transport::NoiseLinkStreamCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_listener<L: confluence_core::channel::StreamListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_transport::NoiseLinkStreamListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    confluence_std_transport::NoiseLinkStreamListener::new(inner, local_key, policy, psks, config, runtime)
 }

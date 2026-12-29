@@ -990,8 +990,8 @@ fn setup_core_pair(
     Arc<Node>,
     confluence_core::PublishGuard,
 ) {
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAllAuthorizer))
         .build();
     let node = Node::builder(tr.runtime.clone()).build();
@@ -2119,8 +2119,8 @@ fn setup_native_core_pair(
     handler: Arc<dyn StreamEndpointHandler>,
 ) -> NativeCoreFixture {
     let gate = CountingTrafficGate::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(GatedAllowAllAuthorizer {
             gate: Arc::clone(&gate),
         }))

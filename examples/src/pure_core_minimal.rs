@@ -436,10 +436,20 @@ pub fn run_pure_core_minimal() -> Result<(Vec<u8>, Vec<u8>), CoreError> {
         Arc::clone(&exec) as Arc<dyn TaskSpawner>,
     );
 
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let origin_kp = ScopeKeypair::generate();
+    let dest_kp = ScopeKeypair::generate();
+    let pair_psk = confluence_core::PresharedKey::generate();
+    let dest = ScopeInstance::builder(dest_kp.clone(), runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_kp.public_key(), pair_psk.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone()).build();
+    let origin = ScopeInstance::builder(origin_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(dest_kp.public_key(), pair_psk),
+        ))
+        .build();
     let node = Node::builder(runtime.clone()).build();
     node.add_scope(Arc::clone(&dest))?;
 

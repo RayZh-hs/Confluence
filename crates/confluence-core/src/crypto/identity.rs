@@ -3,7 +3,7 @@
 use core::fmt;
 use core::ops::Deref;
 
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -55,6 +55,77 @@ impl AsRef<str> for SecretHex {
 impl fmt::Debug for SecretHex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretHex([REDACTED])")
+    }
+}
+
+/// 32-byte (256-bit) pairwise preshared symmetric key mixed into `Noise_IKpsk1` (v2).
+///
+/// Guarantees a non-zero invariant (all-zero keys are rejected in constant time), redacts its
+/// contents in `Debug`, compares in constant time, and zeroizes on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PresharedKey([u8; 32]);
+
+impl PresharedKey {
+    /// Generates a fresh random non-zero 256-bit `PresharedKey` from the OS CSPRNG.
+    #[must_use]
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        loop {
+            OsRng.fill_bytes(&mut bytes);
+            if !bool::from(bytes.ct_eq(&[0u8; 32])) {
+                return Self(bytes);
+            }
+        }
+    }
+
+    /// Constructs a `PresharedKey` from 32 raw bytes, rejecting all-zero keys in constant time.
+    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, CoreError> {
+        let mut owned = Zeroizing::new(bytes);
+        if bool::from(owned.ct_eq(&[0u8; 32])) {
+            return Err(CoreError::InvalidParameter);
+        }
+        let key = Self(*owned);
+        owned.zeroize();
+        Ok(key)
+    }
+
+    /// Parses a 64-character hex string (whitespace trimmed, case-insensitive) into a
+    /// [`PresharedKey`], rejecting all-zero keys.
+    pub fn from_hex(hex: &str) -> Result<Self, CoreError> {
+        let raw = Zeroizing::new(decode_hex_exact::<32>(hex)?);
+        Self::from_bytes(*raw)
+    }
+
+    /// Exports this key as a zeroizing 64-character lowercase hex string.
+    #[must_use]
+    pub fn to_hex(&self) -> SecretHex {
+        SecretHex(encode_hex_lower_string(&self.0))
+    }
+
+    /// Returns the raw 32-byte key material.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Constant-time equality comparison against `other`.
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+
+impl PartialEq for PresharedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.ct_eq(other)
+    }
+}
+
+impl Eq for PresharedKey {}
+
+impl fmt::Debug for PresharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresharedKey([REDACTED])")
     }
 }
 

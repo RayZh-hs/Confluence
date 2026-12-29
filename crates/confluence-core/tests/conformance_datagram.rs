@@ -299,16 +299,16 @@ fn datagram_direct_and_multihop_spoofed_reverse_mtu_and_message_too_large() {
 
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let hop1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -414,10 +414,10 @@ fn datagram_direct_and_multihop_spoofed_reverse_mtu_and_message_too_large() {
 fn datagram_staged_deferred_open_confirm_drop_abort_and_reordered_seq0_suppression() {
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -499,8 +499,8 @@ fn datagram_staged_deferred_open_confirm_drop_abort_and_reordered_seq0_suppressi
 #[test]
 fn datagram_ingress_admission_lifecycle_and_no_auto_close_on_rejected() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -577,21 +577,21 @@ fn datagram_oversized_setup_fragmentation_retries_mid_reassembly_cookie_and_prec
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_credentials(Arc::new(LargeCreds))
         .build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let hop1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
     // Use 4-hop chain (or 3 hops + 128 B creds each -> ~1350 B SETUP_FWD > 1200 B MTU -> 2 SETUP_FRAG packets!).
-    let hop2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop2 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -803,11 +803,11 @@ fn datagram_oversized_setup_fragmentation_retries_mid_reassembly_cookie_and_prec
 #[test]
 fn datagram_multihop_cookie_retry_3s_port_hold_and_duplicate_challenge() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -931,13 +931,13 @@ fn datagram_multihop_cookie_retry_3s_port_hold_and_duplicate_challenge() {
 fn datagram_live_mtu_propagation_stale_epoch_and_5s_transit_drain_window() {
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -1126,16 +1126,16 @@ fn datagram_multihop_in_band_renewal_idempotency_retry_denial_and_expiry() {
         hang_renewals: AtomicBool::new(false),
     });
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_credentials(Arc::new(FlakyHopCreds {
             hop_pk: hop0_kp.public_key(),
             failed_once: AtomicBool::new(false),
         }))
         .build();
-    let hop0 = ScopeInstance::builder(hop0_kp, tr.runtime.clone())
+    let hop0 = confluence_core::testing::test_scope_builder(hop0_kp, tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(10))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(dest_auth.clone())
         .build();
 
@@ -1250,11 +1250,11 @@ fn datagram_plane_isolation_control_filters_and_begin_shutdown() {
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -1458,8 +1458,8 @@ fn regression_dg01_revoked_and_shutting_down_destination_skips_handler_open() {
     // MUST NOT invoke `DatagramEndpointHandler::open()`!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -1517,8 +1517,8 @@ fn regression_dg01_revoked_and_shutting_down_destination_skips_handler_open() {
     // MUST NOT invoke `DatagramEndpointHandler::open()`!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -1571,8 +1571,8 @@ fn regression_dg01_revoked_and_shutting_down_destination_skips_handler_open() {
     // emits best-effort e2e::DG_CLOSE(Closed), and drains cleanly!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -1617,11 +1617,11 @@ fn regression_dg01_revoked_and_shutting_down_destination_skips_handler_open() {
 #[test]
 fn regression_dg07_idle_detach_reattach_preserves_cid_generations() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -1752,8 +1752,8 @@ fn regression_dg08_destination_datagram_bridge_stops_and_gates_is_drained() {
     // Subtest 1: Peer closes cleanly while app link is completely idle -> bridge drops app link and drains!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -1797,8 +1797,8 @@ fn regression_dg08_destination_datagram_bridge_stops_and_gates_is_drained() {
     // Subtest 2: Revocation & shutdown while app link is BOTH stalled in send AND idle in recv!
     for use_shutdown in [false, true] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -1931,8 +1931,8 @@ fn regression_dg09_unfragmented_setup_retries_would_block_backpressure() {
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -2032,12 +2032,12 @@ fn regression_dg10_transit_cookie_retry_reuses_held_link_with_fresh_source_tags(
     }
 
     let tr = TestRuntime::new();
-    let origin1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let origin2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin2 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -2155,11 +2155,11 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
         }
 
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -2253,11 +2253,11 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
         }
 
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -2343,8 +2343,8 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
     // on worker startup, then dropped back to 1100 before first changed() -> MUST terminate MtuTooSmall(1100)!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -2385,11 +2385,11 @@ fn regression_dg11_dg12_dg13_startup_mtu_propagation_and_atomic_watch_sample() {
 #[test]
 fn regression_dg14_transit_floor_drain_latches_violating_bound_across_recovery() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -2473,11 +2473,11 @@ fn regression_dg14_transit_floor_drain_latches_violating_bound_across_recovery()
 #[test]
 fn regression_dg15_fair_polling_prevents_transit_and_session_starvation() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(10))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(10))))
         .build();
 
@@ -2546,10 +2546,10 @@ fn regression_dg16_fatal_carrier_read_error_reports_path_failure() {
     {
         let tr = TestRuntime::new();
         let outcomes = RecordingPathSource::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(outcomes.clone())
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -2595,13 +2595,13 @@ fn regression_dg16_fatal_carrier_read_error_reports_path_failure() {
     {
         let tr = TestRuntime::new();
         let outcomes = RecordingPathSource::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(outcomes.clone())
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -2661,10 +2661,10 @@ fn regression_dg16_fatal_carrier_read_error_reports_path_failure() {
 fn regression_r2_st03_revoked_staged_datagram_confirm_never_triggers_destination() {
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(5))))
         .build();
 
@@ -2775,14 +2775,14 @@ fn regression_r2_dg04_concurrent_cookie_retries_preserve_per_dial_links_and_mult
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let hop1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -2974,8 +2974,8 @@ fn regression_r2_dg05_oversized_app_packet_flood_does_not_starve_bridge_or_shutd
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -3137,8 +3137,8 @@ fn regression_r2_dg06_concurrent_shutdown_never_reports_drained_while_app_link_h
         let clock: Arc<dyn Clock> = confluence_core::testing::VirtualClock::new();
         let wall = confluence_core::testing::FixedWallClock::new(1_700_000_000_000);
         let rt = Runtime::new(Arc::clone(&clock), Arc::new(OsThreadSpawner)).with_wall_clock(wall);
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -3246,10 +3246,10 @@ fn regression_r2_dg07_fatal_dest_app_link_errors_propagate_via_dg_close_to_origi
 
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -3405,8 +3405,8 @@ fn datagram_sensitive_e2e_payloads_compose_over_owned_vec_datagram_link_and_unse
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -3588,10 +3588,10 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
     {
         let tr = TestRuntime::new();
         let router = MtuAwareRouter::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::clone(&router) as Arc<dyn PathSource>)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -3719,10 +3719,10 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
 
         let tr = TestRuntime::new();
         let legacy = Arc::new(LegacyRouter(AtomicUsize::new(0)));
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::clone(&legacy) as Arc<dyn PathSource>)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -3770,7 +3770,7 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
         assert_eq!(legacy.0.load(Ordering::SeqCst), 3);
 
         // NoRoutes returns NoPath on both planes.
-        let no_routes_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let no_routes_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::new(NoRoutes))
             .build();
         assert_eq!(
@@ -3849,7 +3849,7 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
         let hanging = HangingPathSource::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
             .build();
         let peer = ScopeKeypair::generate().public_key();
@@ -3894,7 +3894,7 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
         let hanging = HangingPathSource::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
             .build();
         let peer = ScopeKeypair::generate().public_key();
@@ -3933,7 +3933,7 @@ fn path_source_min_mtu_propagation_selection_and_bounded_timeout_shutdown() {
     {
         let tr = TestRuntime::new();
         let hanging = HangingPathSource::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_path_source(Arc::clone(&hanging) as Arc<dyn PathSource>)
             .build();
         let peer = ScopeKeypair::generate().public_key();
@@ -4000,8 +4000,8 @@ fn datagram_in_band_renewal_swaps_lease_guards_on_idle_session() {
     let lease_drops = Arc::new(AtomicUsize::new(0));
     let renewals = Arc::new(AtomicUsize::new(0));
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(EpochGuardAuth {
             ttl: Duration::from_secs(10),
             session_drops: Arc::clone(&session_drops),
@@ -4089,7 +4089,7 @@ fn pr0004_idle_and_rejected_detach_releases_permit_immediately_and_drops_link_be
         max_datagram_ports: 1,
         ..ScopeLimits::default()
     };
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_limits(limits)
         .build(); // DenyAllAuthorizer by default!
 
@@ -4149,7 +4149,7 @@ fn pr0004_idle_and_rejected_detach_releases_permit_immediately_and_drops_link_be
 
     // 2. Rejected port: denied setup transitions Idle -> Rejected (no auto-close),
     //    explicit detach_datagram retires it cleanly.
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     let chan = shared_datagram_channel(1_500);
     origin.register_datagram_carrier("mem", chan.carrier).unwrap();
     let (echo, _, _) = DatagramEchoEndpoint::new(&tr);
@@ -4188,10 +4188,10 @@ fn pr0004_idle_and_rejected_detach_releases_permit_immediately_and_drops_link_be
 #[test]
 fn pr0004_generation_scoped_idempotency_and_duplicate_attach_set_semantics() {
     let tr = TestRuntime::new();
-    let a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -4297,10 +4297,10 @@ fn pr0004_generation_scoped_idempotency_and_duplicate_attach_set_semantics() {
 #[test]
 fn pr0004_shared_port_active_circuit_preservation_reattach_and_auto_retire() {
     let tr = TestRuntime::new();
-    let a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -4425,11 +4425,11 @@ fn pr0004_shared_port_active_circuit_preservation_reattach_and_auto_retire() {
 #[test]
 fn pr0008_dest_payload_mtu_provisional_reconciliation_and_live_multihop_updates() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -4682,8 +4682,8 @@ fn pr0008_payload_mtu_watch_returns_none_immediately_before_blocking_dg_close_an
     // Helper building an Origin + Dest pair with independently blockable send directions.
     let setup = |mode: OpenMode| {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let pair = MemoryDatagramPair::pair(1_500);
@@ -4906,10 +4906,10 @@ fn pr0008_e2e_datagram_link_contract_non_collision_saturated_send_wait_fifo_rx_a
 
     let tr = TestRuntime::new();
     let outcomes = RecordingPathSource::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_path_source(outcomes.clone())
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -5132,14 +5132,14 @@ fn pr0008_recursive_nested_scope_over_e2e_datagram_link_and_shutdown_drain() {
     let tr = TestRuntime::new();
 
     // Outer layer: Outer Origin <-> Outer Dest (`1500 B` wire -> `1470 B` payload).
-    let outer_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let outer_origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let outer_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
     // Inner layer: Inner Origin <-> Inner Dest nested directly over Outer `E2eDatagramLink`!
-    let inner_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let inner_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let inner_origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let inner_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let (inner_echo, _, _) = DatagramEchoEndpoint::new(&tr);
@@ -5448,11 +5448,11 @@ fn pr0012_datagram_hop_local_dg_padded_multihop_locality_and_cookie_retry_index(
         ingress: AtomicUsize::new(0),
         egress: AtomicUsize::new(0),
     });
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(GatedAuthorizer(Arc::clone(&hop_gate))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -5625,25 +5625,25 @@ fn pr0012_datagram_fragmented_setup_single_wrap_and_multiscope_frag_fallback() {
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_credentials(Arc::new(LargeCreds))
         .with_pad_policy(DgRecordingPadPolicy::new(64, 64, 64, 64))
         .build();
     // Multi-scope Node: `hop0_padded` has `ScopeBuilder::with_pad_policy`, `hop0_clean` has `None`!
-    let hop0_padded = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop0_padded = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .with_pad_policy(DgRecordingPadPolicy::new(80, 80, 80, 80))
         .build();
-    let hop0_clean = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop0_clean = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let hop1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let hop2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let hop2 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -5962,11 +5962,11 @@ fn pr0012_datagram_stale_mtu_blackhole_setup_mtu_recovery_and_low_headroom() {
     //         AND stale `link.current_mtu()` steady-state blackhole prevention across 2 hops!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -6077,8 +6077,8 @@ fn pr0012_datagram_stale_mtu_blackhole_setup_mtu_recovery_and_low_headroom() {
     // Part B: Honest `MtuTooSmall(bound)` propagation when `inner_len > bound`!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let chan = shared_datagram_channel(1_500);
@@ -6156,8 +6156,8 @@ fn pr0012_datagram_e2e_send_padded_unmodified_dest_mtu_drop_and_malformed_drops(
         ingress: AtomicUsize::new(0),
         egress: AtomicUsize::new(0),
     });
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(GatedAuth(Arc::clone(&dest_gate))))
         .build();
 
@@ -6298,12 +6298,14 @@ fn pr0012_datagram_e2e_send_padded_unmodified_dest_mtu_drop_and_malformed_drops(
 
         seen_payloads.lock().unwrap().clear();
         let orig_kp = ScopeKeypair::generate();
+        let orig_psks = confluence_core::testing::TestPairwisePsks::for_scope(orig_kp.public_key());
         let raw_chan = shared_datagram_channel(1_500);
         let _ing_raw = dest.attach_datagram(Arc::clone(&raw_chan.b_link)).unwrap();
         let cookies = HashMap::new();
         let orig_cid = Cid::from_raw(0x0102_0304);
         let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &orig_kp,
+            psk_provider: &orig_psks,
             plane: Plane::Datagram,
             origin_local_mtu: 1_500,
             min_mtu: 1_152,

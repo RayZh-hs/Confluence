@@ -11,4 +11,4 @@ pub(crate) mod noise;
 #[cfg_attr(feature = "test-support", allow(missing_docs))]
 pub(crate) mod replay;
 
-pub use identity::{ScopeKeypair, SecretHex};
+pub use identity::{PresharedKey, ScopeKeypair, SecretHex};

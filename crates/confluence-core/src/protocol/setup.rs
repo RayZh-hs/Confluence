@@ -14,6 +14,7 @@ use crate::crypto::cookie::unseal_cookie_challenge;
 use crate::crypto::identity::ScopeKeypair;
 use crate::crypto::noise::{HopKey, Initiator, SessionKeys};
 use crate::error::CoreError;
+use crate::seam::auth::PskProvider;
 use crate::types::{Cid, Plane, PublicKey, ScopeKid};
 use crate::wire::opcodes::{decode_wire_error, outer};
 use crate::wire::setup::{
@@ -53,6 +54,7 @@ pub struct HopFlightInput<'a> {
 /// Inputs required to construct a complete nested `SETUP_FWD` flight.
 pub struct SetupFlightParams<'a> {
     pub local: &'a ScopeKeypair,
+    pub psk_provider: &'a dyn PskProvider,
     pub plane: Plane,
     pub origin_local_mtu: u16,
     pub min_mtu: u16,
@@ -113,9 +115,14 @@ impl SetupFlightBuilder {
         let mut prefix_buf = [0u8; 8];
         let dest_prefix_len = dest_prefix.encode(&mut prefix_buf);
         let dest_aad = compute_tail_aad(&prefix_buf[..dest_prefix_len], &[]);
+        let dest_psk = params
+            .psk_provider
+            .psk_for(&params.destination)
+            .ok_or(CoreError::Authentication)?;
         let (dest_init, dest_seg) = Initiator::build_message1(
             params.local,
             params.destination,
+            &dest_psk,
             &dest_aad,
             &dest_pt,
             dest_cookie.map(|c| &**c),
@@ -147,9 +154,14 @@ impl SetupFlightBuilder {
             };
             let hop_prefix_len = hop_prefix.encode(&mut prefix_buf);
             let hop_aad = compute_tail_aad(&prefix_buf[..hop_prefix_len], &chain);
+            let hop_psk = params
+                .psk_provider
+                .psk_for(&hop.peer)
+                .ok_or(CoreError::Authentication)?;
             let (hop_init, hop_seg) = Initiator::build_message1(
                 params.local,
                 hop.peer,
+                &hop_psk,
                 &hop_aad,
                 &hop_pt,
                 hop_cookie.map(|c| &**c),
@@ -659,8 +671,20 @@ mod tests {
             },
         ];
 
+        let psk_h0 = crate::crypto::identity::PresharedKey::generate();
+        let psk_h1 = crate::crypto::identity::PresharedKey::generate();
+        let psk_dest = crate::crypto::identity::PresharedKey::generate();
+        let origin_psks = crate::seam::auth::PskStore::new()
+            .with_pair(hop0.public_key(), psk_h0.clone())
+            .with_pair(hop1.public_key(), psk_h1.clone())
+            .with_pair(dest.public_key(), psk_dest.clone());
+        let hop0_psks = crate::seam::auth::PskStore::new().with_pair(origin.public_key(), psk_h0);
+        let hop1_psks = crate::seam::auth::PskStore::new().with_pair(origin.public_key(), psk_h1);
+        let dest_psks = crate::seam::auth::PskStore::new().with_pair(origin.public_key(), psk_dest);
+
         let (origin_state, flight0) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin,
+            psk_provider: &origin_psks,
             plane: Plane::Datagram,
             origin_local_mtu: 1400,
             min_mtu: 1152,
@@ -690,13 +714,28 @@ mod tests {
         bad_tail[0] ^= 0x01;
         let bad_aad0 = compute_tail_aad(seg0.prefix_bytes, &bad_tail);
         assert!(matches!(
-            Responder::authenticate(&hop0, &replay0, seg0.encrypted, &bad_aad0, now_mono, now_wall),
+            Responder::authenticate(
+                &hop0,
+                &hop0_psks,
+                &replay0,
+                seg0.encrypted,
+                &bad_aad0,
+                now_mono,
+                now_wall
+            ),
             Err(CoreError::Authentication)
         ));
 
-        let (mut r0, pt0) =
-            Responder::authenticate(&hop0, &replay0, seg0.encrypted, &aad0, now_mono, now_wall)
-                .unwrap();
+        let (mut r0, pt0) = Responder::authenticate(
+            &hop0,
+            &hop0_psks,
+            &replay0,
+            seg0.encrypted,
+            &aad0,
+            now_mono,
+            now_wall,
+        )
+        .unwrap();
         assert_eq!(SetupPlaintext::parse(&pt0).unwrap(), (now_wall, "to-h1", &b"c0"[..]));
         r0.commit(&replay0, now_mono, now_wall).unwrap();
         let hk0 = r0.hop_key().clone();
@@ -707,9 +746,16 @@ mod tests {
         assert_eq!(hdr1.max_mtu, 1250);
         let seg1 = ParsedSegment::parse_full(&flight1[FWD_HEADER..]).unwrap();
         let aad1 = compute_tail_aad(seg1.prefix_bytes, seg1.tail);
-        let (mut r1, pt1) =
-            Responder::authenticate(&hop1, &replay1, seg1.encrypted, &aad1, now_mono, now_wall)
-                .unwrap();
+        let (mut r1, pt1) = Responder::authenticate(
+            &hop1,
+            &hop1_psks,
+            &replay1,
+            seg1.encrypted,
+            &aad1,
+            now_mono,
+            now_wall,
+        )
+        .unwrap();
         assert_eq!(SetupPlaintext::parse(&pt1).unwrap(), (now_wall, "to-b", &b"c1"[..]));
         r1.commit(&replay1, now_mono, now_wall).unwrap();
         let hk1 = r1.hop_key().clone();
@@ -721,9 +767,16 @@ mod tests {
         let seg2 = ParsedSegment::parse_full(&flight2[FWD_HEADER..]).unwrap();
         assert!(!seg2.prefix.is_hop);
         let aad2 = compute_tail_aad(seg2.prefix_bytes, seg2.tail);
-        let (mut rd, ptd) =
-            Responder::authenticate(&dest, &replay_d, seg2.encrypted, &aad2, now_mono, now_wall)
-                .unwrap();
+        let (mut rd, ptd) = Responder::authenticate(
+            &dest,
+            &dest_psks,
+            &replay_d,
+            seg2.encrypted,
+            &aad2,
+            now_mono,
+            now_wall,
+        )
+        .unwrap();
         assert_eq!(SetupPlaintext::parse(&ptd).unwrap(), (now_wall, "echo", &b"cd"[..]));
         rd.commit(&replay_d, now_mono, now_wall).unwrap();
         let (reply, dest_keys, _dest_hk) = rd.build_message2(1220, 90_000).unwrap();

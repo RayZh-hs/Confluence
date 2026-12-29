@@ -274,8 +274,8 @@ fn intersect_authorizer_end_to_end_veto_ttl_gate_guards_and_live_claims() {
     });
     let intersected = Arc::new(IntersectAuthorizer::new(local.clone(), external.clone()));
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(intersected)
         .build();
 
@@ -525,11 +525,11 @@ fn toctou_revocation_epochs_publish_guard_transit_revoker_and_peer_revocation_se
     let dest_auth = ControllableAuth::new();
     let hop_auth = ControllableAuth::new();
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(hop_auth.clone())
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(dest_auth.clone())
         .build();
 
@@ -788,8 +788,8 @@ fn revocation_broadcast_lag_fail_closed_invalidates_all_active_leases() {
 
     let tr = TestRuntime::new();
     let (rev_tx, _rx) = revocation_channel(8); // small capacity = 8 to force deterministic lag!
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(LagAuth {
             rev_tx: rev_tx.clone(),
         }))
@@ -869,16 +869,16 @@ fn node_multiscope_clock_check_o1_demux_datagram_dedup_port_adoption_and_unmount
 
     let kp_a = ScopeKeypair::generate();
     let kp_a_dup = ScopeKeypair::from_secret_hex(kp_a.to_secret_hex().as_str()).unwrap();
-    let scope_a = ScopeInstance::builder(kp_a, tr.runtime.clone())
+    let scope_a = confluence_core::testing::test_scope_builder(kp_a, tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_a_dup = ScopeInstance::builder(kp_a_dup, tr.runtime.clone()).build();
-    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_a_dup = confluence_core::testing::test_scope_builder(kp_a_dup, tr.runtime.clone()).build();
+    let scope_b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_bad_clock = ScopeInstance::builder(ScopeKeypair::generate(), other_tr.runtime.clone())
+    let scope_bad_clock = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), other_tr.runtime.clone())
         .build();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
 
     let node = Node::builder(tr.runtime.clone())
         .with_limits(NodeLimits {
@@ -988,7 +988,7 @@ fn node_multiscope_clock_check_o1_demux_datagram_dedup_port_adoption_and_unmount
     assert_eq!(node.stats().active_datagram_ports, 1);
 
     // 4. Atomic live port adoption on `add_scope` + failure rollback (AlreadyPublished & Busy)!
-    let scope_conflict = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_conflict = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     // Attach the SAME `dg_b` (same LinkId already owned by `node`) to standalone `scope_conflict`.
@@ -1001,7 +1001,7 @@ fn node_multiscope_clock_check_o1_demux_datagram_dedup_port_adoption_and_unmount
 
     // Capacity rollback: node has max_datagram_ports = 2 (1 used, 1 free).
     // Attach 2 standalone ports to `scope_too_many` -> adoption MUST fail atomically with Busy!
-    let scope_too_many = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_too_many = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     let p_x1 = MemoryDatagramPair::pair(1_400);
     let p_x2 = MemoryDatagramPair::pair(1_400);
     let _ix1 = scope_too_many.attach_datagram(p_x1.b).unwrap();
@@ -1014,7 +1014,7 @@ fn node_multiscope_clock_check_o1_demux_datagram_dedup_port_adoption_and_unmount
     assert_eq!(scope_too_many.stats().active_datagram_ports, 2);
 
     // Successful adoption of 1 live standalone port into the 1 remaining node slot!
-    let scope_c = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_c = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let (dg_c_car, _dg_c_l, _dg_c_a, dg_c_b, _, _) = dg_pair_channel(1_500);
@@ -1144,8 +1144,8 @@ fn outer_crate_pure_public_api_framed_carrier_custom_authorizer_and_multiscope_n
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(IntersectAuthorizer::new(
             Arc::new(TenantAuth("tenant-alpha")),
             Arc::new(AllowAll(Duration::from_secs(120))),
@@ -1256,7 +1256,7 @@ fn regression_dg02_dg03_concurrent_node_mount_rollback_and_attach_race() {
     // across OS threads MUST allow AT MOST ONE winner and reject the other with `AlreadyPublished`!
     for _ in 0..32 {
         let tr = TestRuntime::new();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let node1 = Node::builder(tr.runtime.clone()).build();
         let node2 = Node::builder(tr.runtime.clone()).build();
         let barrier = Arc::new(Barrier::new(2));
@@ -1307,7 +1307,7 @@ fn regression_dg02_dg03_concurrent_node_mount_rollback_and_attach_race() {
         let p_fill = MemoryDatagramPair::pair(1_400);
         let _i_fill = node_full.attach_datagram(p_fill.b).unwrap();
 
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let p_s = MemoryDatagramPair::pair(1_400);
         let _i_s = scope.attach_datagram(p_s.b).unwrap();
 
@@ -1327,7 +1327,7 @@ fn regression_dg02_dg03_concurrent_node_mount_rollback_and_attach_race() {
     // NEVER spawn duplicate pumps for the same LinkId, and NEVER reinsert an unmounted ScopeKid!
     for _ in 0..24 {
         let tr = TestRuntime::new();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let node = Node::builder(tr.runtime.clone()).build();
@@ -1408,8 +1408,8 @@ fn regression_dg02_dg03_concurrent_node_mount_rollback_and_attach_race() {
 #[test]
 fn regression_dg04_dying_port_during_adoption_never_blocks_link_id() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let node = Node::builder(tr.runtime.clone())
@@ -1508,7 +1508,7 @@ fn regression_dg04_dying_port_during_adoption_never_blocks_link_id() {
     // be stranded in `node`!
     for _ in 0..24 {
         let tr_r = TestRuntime::new();
-        let sc = ScopeInstance::builder(ScopeKeypair::generate(), tr_r.runtime.clone()).build();
+        let sc = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr_r.runtime.clone()).build();
         let nd = Node::builder(tr_r.runtime.clone())
             .with_limits(NodeLimits {
                 max_pending: 8,
@@ -1602,7 +1602,7 @@ fn regression_dg05_drop_standalone_scope_and_node_stops_pumps_and_releases_scope
     {
         let tr = TestRuntime::new();
         let link_drops = Arc::new(AtomicUsize::new(0));
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let ingress = scope
             .attach_datagram(DropCountingLink {
                 id: LinkId::allocate(),
@@ -1630,8 +1630,8 @@ fn regression_dg05_drop_standalone_scope_and_node_stops_pumps_and_releases_scope
     // to unmounted standalone state so they can mount onto a replacement `Node`!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let _ep = scope
@@ -1710,8 +1710,8 @@ fn regression_dg05_drop_standalone_scope_and_node_stops_pumps_and_releases_scope
 #[test]
 fn regression_dg06_unmounting_last_attached_scope_frees_node_port_capacity() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let _ep = scope
@@ -1825,11 +1825,11 @@ fn regression_dg06_unmounting_last_attached_scope_frees_node_port_capacity() {
 #[test]
 fn regression_r2_dg02_unmount_prevents_duplicate_receive_pumps_for_same_link_id() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let _ea = scope_a
@@ -1906,7 +1906,7 @@ fn regression_r2_dg02_unmount_prevents_duplicate_receive_pumps_for_same_link_id(
 
     // Part B: Adopted port kept alive strictly by an active circuit (`outbound_refs > 0`) across
     // BOTH `Node::remove_scope` AND `Node::drop`!
-    let scope_c = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_c = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let _ec = scope_c
@@ -1972,7 +1972,7 @@ fn regression_r2_dg02_unmount_prevents_duplicate_receive_pumps_for_same_link_id(
 #[test]
 fn node_remove_scope_using_public_key_scope_kid() {
     let tr = TestRuntime::new();
-    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     let scope_pk = scope.public_key();
     let node = Node::builder(tr.runtime.clone()).build();
 
@@ -2075,9 +2075,9 @@ fn blanket_arc_multiscope_non_clone_carriers_listeners_and_authorizer_revocation
         calls: Arc::clone(&audit_calls),
     });
 
-    let origin_1 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let origin_2 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin_1 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let origin_2 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(wrapped_auth)
         .build();
     let node = Node::builder(tr.runtime.clone()).build();
@@ -2241,11 +2241,11 @@ fn blanket_arc_multiscope_non_clone_carriers_listeners_and_authorizer_revocation
 #[test]
 fn pr0004_multiscope_and_node_wide_detach_isolation_and_adoption_continuity() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let node = Node::builder(tr.runtime.clone()).build();
@@ -2332,7 +2332,7 @@ fn pr0004_multiscope_and_node_wide_detach_isolation_and_adoption_continuity() {
 
     // 4. Standalone-to-Node adoption continuity: attach links standalone, retain `DatagramIngress`,
     //    mount onto `Node`, then detach via BOTH `ingress.detach()` and `scope.detach_datagram()`!
-    let scope_s = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_s = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
     let link_s1 = MemoryDatagramPair::pair(1_500).a;
@@ -2382,7 +2382,7 @@ fn pr0004_same_tick_unmount_node_drop_and_add_scope_draining_pump_busy() {
     {
         let tr = TestRuntime::new();
         let node = Node::builder(tr.runtime.clone()).build();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         node.add_scope(Arc::clone(&scope)).unwrap();
 
         let pair = MemoryDatagramPair::pair(1_500);
@@ -2442,7 +2442,7 @@ fn pr0004_same_tick_unmount_node_drop_and_add_scope_draining_pump_busy() {
     {
         let tr = TestRuntime::new();
         let node = Node::builder(tr.runtime.clone()).build();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         node.add_scope(Arc::clone(&scope)).unwrap();
 
         let link_0 = MemoryDatagramPair::pair(1_500).a;
@@ -2495,7 +2495,7 @@ fn pr0004_same_tick_unmount_node_drop_and_add_scope_draining_pump_busy() {
     {
         let tr = TestRuntime::new();
         let node = Node::builder(tr.runtime.clone()).build();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
 
         let link_0 = MemoryDatagramPair::pair(1_500).a;
         let node_ing = node.attach_datagram(Arc::clone(&link_0)).unwrap();
@@ -2613,13 +2613,13 @@ fn pr0003_3a_carrier_unregistration_re_registration_active_drain_and_transit_iso
 
     let tr = TestRuntime::new();
     let cred_calls = Arc::new(AtomicUsize::new(0));
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_credentials(Arc::new(CountingCreds(Arc::clone(&cred_calls))))
         .build();
-    let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let relay = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
 
@@ -2949,7 +2949,7 @@ fn pr0003_3a_reentrant_carrier_drop_does_not_deadlock() {
     }
 
     let tr = TestRuntime::new();
-    let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
 
     let (st_c1, _, _) = memory_stream_channel(16_384);
     let (st_c2, _, _) = memory_stream_channel(16_384);
@@ -3045,8 +3045,8 @@ fn pr0003_3b_revoke_endpoint_synchronous_toctou_and_is_vetoed() {
 
     let tr = TestRuntime::new();
     let (rev_tx, _rev_rx) = revocation_channel(8);
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(RevocableAllow { tx: rev_tx.clone() }))
         .build();
 
@@ -3178,7 +3178,7 @@ fn pr0003_3b_revoke_endpoint_synchronous_toctou_and_is_vetoed() {
     // aborts the racing admission with `CoreError::Revoked`!
     let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
     let entered = Arc::new(AtomicBool::new(false));
-    let dest_toctou = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest_toctou = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(GatedAuthorizer {
             entered: Arc::clone(&entered),
             gate: Mutex::new(Some(gate_rx)),
@@ -3262,14 +3262,14 @@ fn pr0003_3b_revoke_endpoint_synchronous_toctou_and_is_vetoed() {
 #[test]
 fn pr0003_3c_node_scope_lookup_coordinated_shutdown_close_admission_compat_and_drain() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let scope_a = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_a = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_b = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let scope_b = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
-    let scope_extra = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let scope_extra = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
 
     // Backward compatibility: `close_admission()` alone closes ingress WITHOUT blocking `add_scope`!
     let compat_node = Node::builder(tr.runtime.clone()).build();
@@ -3469,7 +3469,7 @@ fn pr0003_3c_multithreaded_begin_shutdown_all_vs_add_scope_dekker_and_membership
             let rt = tr.runtime.clone();
             let bar = Arc::clone(&barrier);
             adders.push(thread::spawn(move || {
-                let scope = ScopeInstance::builder(ScopeKeypair::generate(), rt).build();
+                let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt).build();
                 bar.wait();
                 let res = n.add_scope(Arc::clone(&scope));
                 (scope, res)
@@ -3569,7 +3569,7 @@ fn pr0003_3c_multithreaded_begin_shutdown_all_vs_add_scope_dekker_and_membership
             threads.push(thread::spawn(move || {
                 bar.wait();
                 for _ in 0..8 {
-                    let s = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+                    let s = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
                     let kid = s.scope_kid();
                     if n.add_scope(s).is_ok() {
                         let _ = n.scope(kid);
@@ -3800,13 +3800,13 @@ fn pr0009_12a_15a_session_id_publication_id_target_across_endpoints_transits_and
         gen_counter: AtomicUsize::new(0),
     }));
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_credentials(Arc::new(StaticCreds))
         .build();
-    let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let relay = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(relay_auth)
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(dest_auth)
         .build();
 
@@ -4257,11 +4257,11 @@ fn pr0009_12b_dynamic_revocation_streams_lag_respawn_coexistence_and_shutdown() 
     // -----------------------------------------------------------------------
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let relay = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let relay = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         // Zero build-time revocation listener tasks spawned!
@@ -4522,8 +4522,8 @@ fn pr0009_12b_dynamic_revocation_streams_lag_respawn_coexistence_and_shutdown() 
     {
         let tr = TestRuntime::new();
         let (bt_tx, bt_rx) = revocation_channel(4);
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(BuildTimeRevAuth {
                 rx: Mutex::new(Some(bt_rx)),
             }))
@@ -4670,7 +4670,7 @@ fn pr0009_12b_concurrent_add_revocation_stream_respawn_and_drop_stress() {
     // zero lost wakeups, and zero leaked tasks under `TestSpawner`!
     for _ in 0..25 {
         let tr = TestRuntime::new();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let barrier = Arc::new(Barrier::new(5));
 
         let mut workers = Vec::new();
@@ -4730,4 +4730,86 @@ fn pr0009_12b_concurrent_add_revocation_stream_respawn_and_drop_stress() {
         );
         drop(tx_final);
     }
+}
+
+#[test]
+fn v2_noise_ikpsk1_fail_closed_mismatch_and_live_rotation() {
+    let tr = TestRuntime::new();
+    let origin_kp = ScopeKeypair::generate();
+    let dest_kp = ScopeKeypair::generate();
+
+    let origin_psks = Arc::new(confluence_core::PskStore::new());
+    let dest_psks = Arc::new(confluence_core::PskStore::new());
+
+    let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+        .with_psk_provider(Arc::clone(&origin_psks) as Arc<dyn confluence_core::PskProvider>)
+        .build();
+    let dest = ScopeInstance::builder(dest_kp.clone(), tr.runtime.clone())
+        .with_psk_provider(Arc::clone(&dest_psks) as Arc<dyn confluence_core::PskProvider>)
+        .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
+        .build();
+    let _ep = dest
+        .publish_stream_endpoint("echo", Arc::new(StreamEcho { rt: tr.clone() }))
+        .unwrap();
+
+    let (carrier, listener, _mtu) = memory_stream_channel(16_384);
+    origin.register_stream_carrier("mem", carrier).unwrap();
+    let d_srv = Arc::clone(&dest);
+    tr.runtime.spawner.spawn(Box::pin(async move {
+        let _ = d_srv.serve_stream_listener(listener).await;
+    }));
+    tr.drive_until_idle();
+
+    // 1. Missing PSK on originator fails closed immediately with Authentication.
+    let err = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo",
+            ExplicitPath::direct(1, "mem", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err, CoreError::Authentication);
+
+    // 2. Mismatched PSKs fail closed silently (destination drops stream -> UnexpectedEof/Timeout).
+    let psk_a = confluence_core::PresharedKey::generate();
+    let psk_b = confluence_core::PresharedKey::generate();
+    origin_psks.insert(dest.public_key(), psk_a);
+    dest_psks.insert(origin.public_key(), psk_b);
+    let err_mismatch = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo",
+            ExplicitPath::direct(2, "mem", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        err_mismatch,
+        CoreError::UnexpectedEof | CoreError::Authentication | CoreError::Timeout
+    ));
+
+    // 3. Live PSK rotation into matching pairwise key succeeds immediately without rebuild!
+    let psk_v2 = confluence_core::PresharedKey::generate();
+    origin_psks.insert(dest.public_key(), psk_v2.clone());
+    dest_psks.insert(origin.public_key(), psk_v2);
+    let mut st = tr
+        .spawner
+        .try_block_on(origin.dial_stream_via(
+            dest.public_key(),
+            "echo",
+            ExplicitPath::direct(3, "mem", b"d".to_vec()),
+        ))
+        .unwrap()
+        .unwrap();
+    let res = tr.spawner.try_block_on(async {
+        st.write_all(b"ikpsk1-ok").await?;
+        let mut buf = [0u8; 9];
+        st.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"ikpsk1-ok");
+        Ok::<(), CoreError>(())
+    });
+    assert_eq!(res, Some(Ok(())));
 }

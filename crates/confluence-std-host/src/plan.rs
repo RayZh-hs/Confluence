@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use confluence_core::auth::{Authorizer, CredentialProvider, IntersectAuthorizer};
+use confluence_core::auth::{Authorizer, CredentialProvider, IntersectAuthorizer, NoPsk, PskProvider};
 use confluence_core::constants::{COOKIE_ROTATION_INTERVAL, DATAGRAM_MIN_MTU, SETUP_TIMEOUT};
 use confluence_core::path::PathSource;
 use confluence_core::runtime::Runtime;
@@ -126,6 +126,8 @@ pub struct ScopePlan {
     pub name: String,
     /// Scope X25519 keypair.
     pub keypair: ScopeKeypair,
+    /// Pairwise preshared key provider (`Noise_IKpsk1` v2; defaults to fail-closed `NoPsk`).
+    pub psk_provider: Arc<dyn PskProvider>,
     /// Core scope limits.
     pub limits: ScopeLimits,
     /// Core auth limits.
@@ -159,6 +161,7 @@ impl ScopePlan {
         Self {
             name: name.into(),
             keypair,
+            psk_provider: Arc::new(NoPsk),
             limits: ScopeLimits::default(),
             auth_limits: AuthLimits::default(),
             cookie_rotation: COOKIE_ROTATION_INTERVAL,
@@ -172,6 +175,13 @@ impl ScopePlan {
             publications: Vec::new(),
             forwards: Vec::new(),
         }
+    }
+
+    /// Sets the pairwise [`PskProvider`] for `Noise_IKpsk1` (v2) handshakes.
+    #[must_use]
+    pub fn with_psk_provider(mut self, psk_provider: Arc<dyn PskProvider>) -> Self {
+        self.psk_provider = psk_provider;
+        self
     }
 
     /// Sets [`ScopeLimits`].
@@ -867,6 +877,7 @@ impl PreparedHost {
                 };
 
                 let scope = ScopeInstance::builder(scope_plan.keypair, plan.runtime.clone())
+                    .with_psk_provider(scope_plan.psk_provider)
                     .with_authorizer(authorizer)
                     .with_credentials(credentials)
                     .with_path_source(path_source)

@@ -23,17 +23,17 @@ mod ca_tests {
     };
 
     #[test]
-    fn token_125b_roundtrip_prefix_len_and_strict_flags_validation() {
+    fn token_93b_roundtrip_prefix_len_and_strict_flags_validation() {
         let issuer = TokenIssuer::generate();
         let scope_kp = ScopeKeypair::generate();
         let peer_kp = ScopeKeypair::generate();
         let wall = FixedWallClock::new(1_000_000); // 1000 s
 
         let ca = CaAuthorizer::new(scope_kp.public_key(), scope_kp.scope_kid(), wall.clone())
-            .with_issuer(issuer.verifying_key())
+            .with_issuer(issuer.derive_verifier_key(scope_kp.scope_kid()))
             .unwrap();
 
-        // 1. Exact endpoint token: 125 B wire size, prefix_len == 0.
+        // 1. Exact endpoint token: 93 B wire size, prefix_len == 0.
         let spec = TokenSpec::endpoint(
             scope_kp.scope_kid(),
             peer_kp.public_key(),
@@ -192,9 +192,9 @@ mod ca_tests {
             .with_clock_skew(Duration::from_secs(30))
             .with_max_token_ttl(Duration::from_secs(600))
             .with_max_lease_ttl(Duration::from_secs(120))
-            .with_issuer(issuer_a.verifying_key())
+            .with_issuer(issuer_a.derive_verifier_key(scope_kp.scope_kid()))
             .unwrap()
-            .with_issuer(issuer_b.verifying_key())
+            .with_issuer(issuer_b.derive_verifier_key(scope_kp.scope_kid()))
             .unwrap();
 
         let tok = issuer_a
@@ -236,9 +236,15 @@ mod ca_tests {
             Err(AuthDenied::Denied)
         );
 
-        // Cross-scope replay fails.
+        // Cross-scope replay fails AND per-scope derived VerifierKeys are strictly isolated:
+        // a key derived for `scope_kp` is distinct from `other_scope_kp` and cannot forge tokens
+        // accepted by `ca_other`.
+        assert_ne!(
+            issuer_a.derive_verifier_key(scope_kp.scope_kid()),
+            issuer_a.derive_verifier_key(other_scope_kp.scope_kid())
+        );
         let ca_other = CaAuthorizer::for_scope_key(other_scope_kp.public_key(), wall.clone())
-            .with_issuer(issuer_a.verifying_key())
+            .with_issuer(issuer_a.derive_verifier_key(other_scope_kp.scope_kid()))
             .unwrap();
         assert_eq!(
             ca_other.verify_token(
@@ -367,7 +373,10 @@ mod ca_tests {
             ),
             Err(AuthDenied::Denied)
         );
-        assert!(ca.add_issuer(issuer_b.verifying_key()).is_err());
+        assert!(
+            ca.add_issuer(issuer_b.derive_verifier_key(scope_kp.scope_kid()))
+                .is_err()
+        );
 
         // Expiry boundary check.
         wall.set(1_090_000);
@@ -433,7 +442,7 @@ mod ca_tests {
                 dest_kp.scope_kid(),
                 Arc::clone(tr.runtime.wall_clock()),
             )
-            .with_issuer(issuer.verifying_key())
+            .with_issuer(issuer.derive_verifier_key(dest_kp.scope_kid()))
             .unwrap(),
         );
 
@@ -457,10 +466,17 @@ mod ca_tests {
             .set_endpoint(dest_kp.public_key(), "echo", Some(Plane::Stream), cred)
             .unwrap();
 
-        let origin = ScopeInstance::builder(origin_kp, tr.runtime.clone())
+        let psk = confluence_core::PresharedKey::generate();
+        let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(dest_kp.public_key(), psk.clone()),
+            ))
             .with_credentials(creds)
             .build();
         let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(origin_kp.public_key(), psk),
+            ))
             .with_authorizer(Arc::clone(&ca) as Arc<dyn Authorizer>)
             .build();
 
@@ -896,8 +912,16 @@ mod static_auth_tests {
 
         // 2. AclAuthorizer hot-reload + ScopeInstance integration.
         let acl = Arc::new(AclAuthorizer::empty());
-        let origin = ScopeInstance::builder(origin_kp, tr.runtime.clone()).build();
+        let psk = confluence_core::PresharedKey::generate();
+        let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(dest_kp.public_key(), psk.clone()),
+            ))
+            .build();
         let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(origin_kp.public_key(), psk),
+            ))
             .with_authorizer(Arc::clone(&acl) as Arc<dyn Authorizer>)
             .build();
         let ep_guard = dest
@@ -1428,8 +1452,18 @@ mod qos_tests {
             },
         ));
 
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin_kp = ScopeKeypair::generate();
+        let dest_kp = ScopeKeypair::generate();
+        let psk = confluence_core::PresharedKey::generate();
+        let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(dest_kp.public_key(), psk.clone()),
+            ))
+            .build();
+        let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(origin_kp.public_key(), psk),
+            ))
             .with_authorizer(Arc::clone(&qos) as Arc<dyn Authorizer>)
             .build();
         let _ep = dest
@@ -1661,8 +1695,18 @@ mod qos_tests {
             },
         ));
 
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin_kp = ScopeKeypair::generate();
+        let dest_kp = ScopeKeypair::generate();
+        let psk = confluence_core::PresharedKey::generate();
+        let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(dest_kp.public_key(), psk.clone()),
+            ))
+            .build();
+        let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                confluence_core::PskStore::new().with_pair(origin_kp.public_key(), psk),
+            ))
             .with_authorizer(Arc::clone(&qos) as Arc<dyn Authorizer>)
             .build();
         let _ep = dest

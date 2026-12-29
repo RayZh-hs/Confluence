@@ -17,7 +17,7 @@ use confluence_core::testing::{
     MemoryDatagramPair, MemoryStreamPair, TestRuntime, memory_datagram_channel,
     memory_stream_channel,
 };
-use confluence_core::{CoreError, Node, Plane, PublicKey, ScopeInstance, ScopeKeypair};
+use confluence_core::{CoreError, Node, Plane, PublicKey, ScopeKeypair};
 use confluence_std_routing::{
     DnsPolicy, DnsResolvingPathSource, FailoverConfig, FailoverPathSource, HostResolver,
     LatencyConfig, LatencyPathSource, PathRacer, RouteCandidate, RoutingError, StaticPathTable,
@@ -356,8 +356,8 @@ fn path_racer_happy_eyeballs_early_launch_fail_fast_and_zero_duplicate_open() {
     assert_eq!(ff_launched.lock().as_slice(), &["p0"]);
 
     // 2. End-to-end ScopeInstance Stream & Datagram racing -> EndpointHandler::open called AT MOST ONCE!
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let st_opens = Arc::new(AtomicUsize::new(0));

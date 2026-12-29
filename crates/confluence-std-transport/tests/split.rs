@@ -28,7 +28,7 @@ use confluence_core::handler::StreamEndpointHandler;
 use confluence_core::path::ExplicitPath;
 use confluence_core::runtime::BoxFuture;
 use confluence_core::testing::{TestRuntime, memory_stream_channel};
-use confluence_core::{CoreError, Node, ScopeInstance, ScopeKeypair};
+use confluence_core::{CoreError, Node, ScopeKeypair};
 use confluence_std_net::{TcpCarrier, TcpConfig, TcpListener};
 use confluence_std_tokio::tokio_runtime;
 use confluence_std_transport::split::{
@@ -334,7 +334,7 @@ async fn split_stream_full_core_e2e_stream_and_pad_policy_forwarding() {
 
     let srv_kp = ScopeKeypair::generate();
     let srv_pk = srv_kp.public_key();
-    let srv_scope = ScopeInstance::builder(srv_kp, rt.clone())
+    let srv_scope = confluence_core::testing::test_scope_builder(srv_kp, rt.clone())
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let _guard = srv_scope
@@ -380,7 +380,7 @@ async fn split_stream_full_core_e2e_stream_and_pad_policy_forwarding() {
         drop(probe);
     }
 
-    let cli_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+    let cli_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     cli_scope
         .register_stream_carrier("split", split_carrier)
         .unwrap();

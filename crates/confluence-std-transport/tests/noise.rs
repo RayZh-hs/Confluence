@@ -182,14 +182,14 @@ fn noise_datagram_e2e_rollback_nonce_safety_mtu_scaling_and_predicate() {
     let insp_c = Arc::new(InspectCarrier::new(mem_c));
     let insp_l = Arc::new(InspectListener::new(mem_l));
 
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         Arc::clone(&insp_c),
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&insp_l),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -332,14 +332,14 @@ fn noise_datagram_replay_rejection_and_sid_rekey_grace_window() {
         rekey_grace_window: Duration::from_secs(5),
         ..NoiseLinkConfig::default()
     };
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         Arc::clone(&insp_c),
         client_kp,
         server_kp.public_key(),
         cfg,
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&insp_l),
         server_kp,
         PeerKeyPolicy::AllowAny,
@@ -465,14 +465,14 @@ fn noise_stream_e2e_keepalive_half_close_and_policy_denial() {
     let rogue_kp = LinkKeypair::generate();
 
     let (mem_c, mem_l, _mtu_tx) = memory_stream_channel(16_384);
-    let carrier = NoiseLinkStreamCarrier::new(
+    let carrier = test_noise_st_carrier(
         mem_c.clone(),
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkStreamListener::new(
+    let listener = test_noise_st_listener(
         mem_l,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -483,7 +483,7 @@ fn noise_stream_e2e_keepalive_half_close_and_policy_denial() {
     assert_eq!(carrier.caps().mtu(), 16_384 - NOISE_LINK_STREAM_OVERHEAD);
 
     // 1. Rogue peer is rejected by PeerKeyPolicy.
-    let rogue_carrier = NoiseLinkStreamCarrier::new(
+    let rogue_carrier = test_noise_st_carrier(
         mem_c,
         rogue_kp,
         server_kp.public_key(),
@@ -724,14 +724,14 @@ fn st02_noise_open_link_single_flight_no_lost_wakeup() {
             let raw_l = QueueDgListener::new();
             raw_l.push_link(s_raw);
 
-            let carrier = NoiseLinkDatagramCarrier::new(
+            let carrier = test_noise_dg_carrier(
                 PersistentDgCarrier(c_raw),
                 client_kp.clone(),
                 server_kp.public_key(),
                 NoiseLinkConfig::default(),
                 std_rt.clone(),
             );
-            let listener = NoiseLinkDatagramListener::new(
+            let listener = test_noise_dg_listener(
                 Arc::clone(&raw_l),
                 server_kp.clone(),
                 PeerKeyPolicy::AllowAny,
@@ -799,14 +799,14 @@ fn st09_noise_datagram_reconnect_same_peer_rekeys_in_place_and_rejects_different
     let raw_l = QueueDgListener::new();
     raw_l.push_link(s_raw);
 
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         PersistentDgCarrier(c_raw.clone()),
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&raw_l),
         server_kp.clone(),
         PeerKeyPolicy::AllowAny,
@@ -842,7 +842,7 @@ fn st09_noise_datagram_reconnect_same_peer_rekeys_in_place_and_rejects_different
 
     // 3. A DIFFERENT static key (`rogue_kp`) tries to handshake over the same underlying peer link:
     //    server MUST reject it (never re-key an existing peer link to another identity!).
-    let rogue_carrier = NoiseLinkDatagramCarrier::new(
+    let rogue_carrier = test_noise_dg_carrier(
         PersistentDgCarrier(c_raw),
         rogue_kp,
         server_kp.public_key(),
@@ -922,14 +922,14 @@ fn st10_noise_datagram_rekey_survives_dropped_rekey_packet_without_blackhole() {
     let raw_l = QueueDgListener::new();
     raw_l.push_link(s_raw);
 
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         PersistentDgCarrier(c_raw),
         client_kp,
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&raw_l),
         server_kp,
         PeerKeyPolicy::AllowAny,
@@ -1034,7 +1034,7 @@ fn st11_noise_hs_init_replay_rejected_on_stream_and_datagram_while_same_link_ret
     let raw_dg_l = QueueDgListener::new();
     raw_dg_l.push_link(s_raw_1);
 
-    let dg_carrier = NoiseLinkDatagramCarrier::new(
+    let dg_carrier = test_noise_dg_carrier(
         PersistentDgCarrier(c_raw_1),
         client_kp.clone(),
         server_kp.public_key(),
@@ -1045,7 +1045,7 @@ fn st11_noise_hs_init_replay_rejected_on_stream_and_datagram_while_same_link_ret
         },
         tr.runtime.clone(),
     );
-    let dg_listener = NoiseLinkDatagramListener::new(
+    let dg_listener = test_noise_dg_listener(
         Arc::clone(&raw_dg_l),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -1225,7 +1225,7 @@ fn st11_noise_hs_init_replay_rejected_on_stream_and_datagram_while_same_link_ret
         waker: None,
     }));
     let captured_st = Arc::new(Mutex::new(Vec::new()));
-    let st_carrier = NoiseLinkStreamCarrier::new(
+    let st_carrier = test_noise_st_carrier(
         CapStreamCarrier {
             q: Arc::clone(&sq),
             captured: Arc::clone(&captured_st),
@@ -1235,7 +1235,7 @@ fn st11_noise_hs_init_replay_rejected_on_stream_and_datagram_while_same_link_ret
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let st_listener = NoiseLinkStreamListener::new(
+    let st_listener = test_noise_st_listener(
         CapStreamListener { q: Arc::clone(&sq) },
         server_kp,
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -1458,7 +1458,7 @@ fn st12_noise_stream_does_not_poison_on_retryable_errors() {
         waker: None,
     }));
 
-    let carrier = NoiseLinkStreamCarrier::new(
+    let carrier = test_noise_st_carrier(
         GlitchCarrier {
             q: Arc::clone(&q),
             fail_read: Arc::clone(&fail_read),
@@ -1470,7 +1470,7 @@ fn st12_noise_stream_does_not_poison_on_retryable_errors() {
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let listener = NoiseLinkStreamListener::new(
+    let listener = test_noise_st_listener(
         GlitchListener { q },
         server_kp,
         PeerKeyPolicy::AllowAny,
@@ -1555,7 +1555,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
 
     let pad_64: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(64));
     let pad_48: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(48));
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         Arc::clone(&insp_c),
         client_kp.clone(),
         server_kp.public_key(),
@@ -1563,7 +1563,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
         tr.runtime.clone(),
     )
     .with_ext_pad_policy(Some(Arc::clone(&pad_64)));
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&insp_l),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -1689,7 +1689,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
     let insp_c2 = Arc::new(InspectCarrier::new(mem_c2));
     let insp_l2 = Arc::new(InspectListener::new(mem_l2));
     let pad_8: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(8));
-    let c_fast = NoiseLinkDatagramCarrier::new(
+    let c_fast = test_noise_dg_carrier(
         Arc::clone(&insp_c2),
         client_kp.clone(),
         server_kp.public_key(),
@@ -1698,7 +1698,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
     )
     .with_ext_pad_policy(Some(pad_8));
     // Asymmetric compat: padded client <-> unpadded server!
-    let l_fast = NoiseLinkDatagramListener::new(
+    let l_fast = test_noise_dg_listener(
         Arc::clone(&insp_l2),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -1922,7 +1922,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
     };
     let sl_raw = CapStreamListener { q: Arc::clone(&sq) };
 
-    let st_carrier = NoiseLinkStreamCarrier::new(
+    let st_carrier = test_noise_st_carrier(
         sc_raw.clone(),
         client_kp.clone(),
         server_kp.public_key(),
@@ -1931,7 +1931,7 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
     )
     .with_ext_pad_policy(Some(Arc::clone(&pad_48)));
     // Asymmetric compat: padded client <-> unpadded server.
-    let st_listener = NoiseLinkStreamListener::new(
+    let st_listener = test_noise_st_listener(
         sl_raw,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -2145,14 +2145,14 @@ fn noise_datagram_and_stream_ext_pad_handshake_rekey_rollback_and_dos() {
             hijack: Arc::clone(&hijack),
         };
         let tl = CapStreamListener { q: Arc::clone(&dq) };
-        let nc = NoiseLinkStreamCarrier::new(
+        let nc = test_noise_st_carrier(
             tc,
             client_kp.clone(),
             server_kp.public_key(),
             NoiseLinkConfig::default(),
             tr_d.runtime.clone(),
         );
-        let nl = NoiseLinkStreamListener::new(
+        let nl = test_noise_st_listener(
             tl,
             server_kp.clone(),
             PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -2209,7 +2209,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
     let (mem_c, mem_l, _) = memory_datagram_channel(1400);
     let insp_c = Arc::new(InspectCarrier::new(mem_c));
     let insp_l = Arc::new(InspectListener::new(mem_l));
-    let carrier = NoiseLinkDatagramCarrier::new(
+    let carrier = test_noise_dg_carrier(
         Arc::clone(&insp_c),
         client_kp.clone(),
         server_kp.public_key(),
@@ -2217,7 +2217,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
         tr.runtime.clone(),
     )
     .with_ext_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(64))));
-    let listener = NoiseLinkDatagramListener::new(
+    let listener = test_noise_dg_listener(
         Arc::clone(&insp_l),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -2276,7 +2276,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
     let (mem_c2, mem_l2, _) = memory_datagram_channel(1400);
     let insp_c2 = Arc::new(InspectCarrier::new(mem_c2));
     let insp_l2 = Arc::new(InspectListener::new(mem_l2));
-    let carrier2 = NoiseLinkDatagramCarrier::new(
+    let carrier2 = test_noise_dg_carrier(
         Arc::clone(&insp_c2),
         client_kp.clone(),
         server_kp.public_key(),
@@ -2284,7 +2284,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
         tr.runtime.clone(),
     )
     .with_ext_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(8))));
-    let listener2 = NoiseLinkDatagramListener::new(
+    let listener2 = test_noise_dg_listener(
         Arc::clone(&insp_l2),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -2393,7 +2393,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
     let (mem_c3, mem_l3, _) = memory_datagram_channel(1400);
     let insp_c3 = Arc::new(InspectCarrier::new(mem_c3));
     let insp_l3 = Arc::new(InspectListener::new(mem_l3));
-    let carrier3 = NoiseLinkDatagramCarrier::new(
+    let carrier3 = test_noise_dg_carrier(
         Arc::clone(&insp_c3),
         client_kp.clone(),
         server_kp.public_key(),
@@ -2401,7 +2401,7 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
         tr.runtime.clone(),
     )
     .with_ext_pad_policy(Some(reentrant_pad));
-    let listener3 = NoiseLinkDatagramListener::new(
+    let listener3 = test_noise_dg_listener(
         Arc::clone(&insp_l3),
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -2440,4 +2440,52 @@ fn noise_datagram_ext_pad_mtu_shrink_peel_retry_and_rekey_lock_freedom() {
         b"post-lockfree-rekey"
     );
     assert_eq!(s3_link.current_rx_sid(), new_sid);
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_carrier<C: confluence_core::channel::DatagramCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    NoiseLinkDatagramCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_listener<L: confluence_core::channel::DatagramListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    NoiseLinkDatagramListener::new(inner, local_key, policy, psks, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_carrier<C: confluence_core::channel::StreamCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkStreamCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    NoiseLinkStreamCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_listener<L: confluence_core::channel::StreamListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkStreamListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    NoiseLinkStreamListener::new(inner, local_key, policy, psks, config, runtime)
 }

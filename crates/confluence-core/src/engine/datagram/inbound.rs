@@ -146,6 +146,7 @@ async fn handle_datagram_setup(
     let tail_aad = compute_tail_aad(seg.prefix_bytes, seg.tail);
     let (responder, plaintext) = match Responder::authenticate(
         &scope.keypair,
+        &*scope.psk_provider,
         &scope.replay,
         base_seg,
         &tail_aad,

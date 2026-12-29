@@ -298,14 +298,14 @@ fn stacked_stream_decorators_forward_and_override_pad_policy() {
         tr.runtime.clone(),
     );
 
-    let noise_c = NoiseLinkStreamCarrier::new(
+    let noise_c = test_noise_st_carrier(
         tls_c,
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let noise_l = NoiseLinkStreamListener::new(
+    let noise_l = test_noise_st_listener(
         tls_l,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -352,14 +352,14 @@ fn stacked_stream_decorators_forward_and_override_pad_policy() {
     let tls_l2 = TlsStreamListener::new(raw_l2, tls_s_cfg, TlsConfig::default(), tr.runtime.clone())
         .with_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(73))));
 
-    let noise_c2 = NoiseLinkStreamCarrier::new(
+    let noise_c2 = test_noise_st_carrier(
         tls_c2,
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let noise_l2 = NoiseLinkStreamListener::new(
+    let noise_l2 = test_noise_st_listener(
         tls_l2,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -408,14 +408,14 @@ fn stacked_datagram_decorators_forward_and_override_pad_policy() {
     let pmtu_c = PmtuCarrier::new(raw_c, PmtuConfig::default(), tr.runtime.clone());
     let pmtu_l = PmtuListener::new(raw_l, PmtuConfig::default(), tr.runtime.clone());
 
-    let noise_c = NoiseLinkDatagramCarrier::new(
+    let noise_c = test_noise_dg_carrier(
         pmtu_c,
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let noise_l = NoiseLinkDatagramListener::new(
+    let noise_l = test_noise_dg_listener(
         pmtu_l,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -447,14 +447,14 @@ fn stacked_datagram_decorators_forward_and_override_pad_policy() {
     let pmtu_c2 = PmtuCarrier::new(raw_c2, PmtuConfig::default(), tr.runtime.clone())
         .with_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(83))));
     let pmtu_l2 = PmtuListener::new(raw_l2, PmtuConfig::default(), tr.runtime.clone());
-    let noise_c2 = NoiseLinkDatagramCarrier::new(
+    let noise_c2 = test_noise_dg_carrier(
         pmtu_c2,
         client_kp.clone(),
         server_kp.public_key(),
         NoiseLinkConfig::default(),
         tr.runtime.clone(),
     );
-    let noise_l2 = NoiseLinkDatagramListener::new(
+    let noise_l2 = test_noise_dg_listener(
         pmtu_l2,
         server_kp.clone(),
         PeerKeyPolicy::AllowedKeys(vec![client_kp.public_key()]),
@@ -581,4 +581,52 @@ fn cross_plane_adapters_forward_and_override_pad_policy() {
 
     assert_eq!(pad_of(sc_slot.lock().unwrap().take().unwrap().pad_policy()), Some(89));
     assert_eq!(pad_of(ss_slot.lock().unwrap().take().unwrap().pad_policy()), None);
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_carrier<C: confluence_core::channel::DatagramCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    NoiseLinkDatagramCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_dg_listener<L: confluence_core::channel::DatagramListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkDatagramListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    NoiseLinkDatagramListener::new(inner, local_key, policy, psks, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_carrier<C: confluence_core::channel::StreamCarrier>(
+    inner: C,
+    local_key: LinkKeypair,
+    responder_pk: confluence_core::PublicKey,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkStreamCarrier<C> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_key.public_key(), responder_pk);
+    NoiseLinkStreamCarrier::new(inner, local_key, responder_pk, psk, config, runtime)
+}
+
+#[allow(dead_code)]
+fn test_noise_st_listener<L: confluence_core::channel::StreamListener>(
+    inner: L,
+    local_key: LinkKeypair,
+    policy: PeerKeyPolicy,
+    config: NoiseLinkConfig,
+    runtime: confluence_core::runtime::Runtime,
+) -> NoiseLinkStreamListener<L> {
+    let psks = std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(local_key.public_key()));
+    NoiseLinkStreamListener::new(inner, local_key, policy, psks, config, runtime)
 }

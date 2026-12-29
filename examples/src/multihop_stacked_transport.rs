@@ -163,11 +163,25 @@ pub async fn run_multihop_stacked_transport(
     let h0_noise_kp = LinkKeypair::generate();
     let h0_noise_pk = h0_noise_kp.public_key();
     let a_noise_kp = LinkKeypair::generate();
+    let a_noise_pk = a_noise_kp.public_key();
+
+    let link_psk_a_h0 = confluence_core::PresharedKey::generate();
+    let link_psk_h0_b = confluence_core::PresharedKey::generate();
+
+    let origin_kp = ScopeKeypair::generate();
+    let origin_pk = origin_kp.public_key();
+    let hop_kp = ScopeKeypair::generate();
+    let dest_kp = ScopeKeypair::generate();
+    let core_psk_a_h0 = confluence_core::PresharedKey::generate();
+    let core_psk_a_b = confluence_core::PresharedKey::generate();
 
     // Destination B: UdpSocketMux(InterfaceCeiling) -> NoiseLink -> PmtuListener,
     //                TcpListener -> TlsStreamListener -> MuxStreamListener.
     let dest_node = Node::builder(runtime.clone()).build();
-    let dest_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let dest_scope = ScopeInstance::builder(dest_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, core_psk_a_b.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     dest_node.add_scope(Arc::clone(&dest_scope))?;
@@ -221,6 +235,9 @@ pub async fn run_multihop_stacked_transport(
         b_udp.clone(),
         b_noise_kp,
         PeerKeyPolicy::AllowAny,
+        Arc::new(
+            confluence_core::PskStore::new().with_pair(h0_noise_pk, link_psk_h0_b.clone()),
+        ),
         NoiseLinkConfig::default(),
         runtime.clone(),
     );
@@ -236,7 +253,10 @@ pub async fn run_multihop_stacked_transport(
 
     // Intermediate Hop H0: accepts stacked Mux<Tls<Tcp>> and Pmtu<Noise<Udp>>, forwards via StaticTransit!
     let hop_node = Node::builder(runtime.clone()).build();
-    let hop_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let hop_scope = ScopeInstance::builder(hop_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, core_psk_a_h0.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     hop_node.add_scope(Arc::clone(&hop_scope))?;
@@ -277,6 +297,9 @@ pub async fn run_multihop_stacked_transport(
         h0_udp.clone(),
         h0_noise_kp.clone(),
         PeerKeyPolicy::AllowAny,
+        Arc::new(
+            confluence_core::PskStore::new().with_pair(a_noise_pk, link_psk_a_h0.clone()),
+        ),
         NoiseLinkConfig::default(),
         runtime.clone(),
     );
@@ -315,6 +338,7 @@ pub async fn run_multihop_stacked_transport(
             h0_out_udp.clone(),
             h0_noise_kp,
             b_noise_pk,
+            link_psk_h0_b,
             NoiseLinkConfig::default(),
             runtime.clone(),
         ),
@@ -338,7 +362,15 @@ pub async fn run_multihop_stacked_transport(
     )?;
 
     // Originator A: registers Mux<Tls<Tcp>> and Pmtu<Noise<Udp(InterfaceCeiling)>>.
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone()).build();
+    let hop_pk = hop_scope.public_key();
+    let dest_pk = dest_scope.public_key();
+    let origin = ScopeInstance::builder(origin_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new()
+                .with_pair(hop_pk, core_psk_a_h0)
+                .with_pair(dest_pk, core_psk_a_b),
+        ))
+        .build();
     let a_out_st = MuxStreamCarrier::new(
         TlsStreamCarrier::new(
             TcpCarrier::with_defaults(Arc::clone(&runtime.clock)),
@@ -364,6 +396,7 @@ pub async fn run_multihop_stacked_transport(
             a_udp.clone(),
             a_noise_kp,
             h0_noise_pk,
+            link_psk_a_h0,
             NoiseLinkConfig::default(),
             runtime.clone(),
         ),
@@ -372,9 +405,6 @@ pub async fn run_multihop_stacked_transport(
     );
     origin.register_stream_carrier("mux-tls-tcp", a_out_st)?;
     origin.register_datagram_carrier("pmtu-noise-udp", a_out_dg)?;
-
-    let hop_pk = hop_scope.public_key();
-    let dest_pk = dest_scope.public_key();
 
     let mut st = origin
         .dial_stream_via(

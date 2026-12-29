@@ -99,8 +99,8 @@ mod nested_tests {
         dgram_mtu: u16,
     ) -> (Arc<ScopeInstance>, Arc<ScopeInstance>, Arc<Node>, MtuSender) {
         let outer_origin =
-            ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let outer_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let outer_node = Node::builder(tr.runtime.clone()).build();
@@ -133,7 +133,7 @@ mod nested_tests {
         let (outer_origin, outer_dest, _outer_node, _mtu_tx) = setup_outer_pair(&tr, 16_384, 1400);
 
         // Inner destination node & scope.
-        let inner_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let inner_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let inner_node = Node::builder(tr.runtime.clone()).build();
@@ -172,7 +172,7 @@ mod nested_tests {
 
         // Inner origin scope registering NestedStreamCarrier + NestedDatagramCarrier.
         let inner_origin =
-            ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+            confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let dialer = Arc::new(ScopeDialer::new(Arc::clone(&outer_origin)));
 
         let outer_dest_pk = outer_dest.public_key();
@@ -277,13 +277,13 @@ mod nested_tests {
         let tr = TestRuntime::new();
         // Level 1 (outermost) -> Level 2 (middle) -> Level 3 (innermost) E2eDatagram!
         let (l1_orig, l1_dest, _l1_node, _) = setup_outer_pair(&tr, 16_384, 1500);
-        let l2_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let l2_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let l2_node = Node::builder(tr.runtime.clone()).build();
         l2_node.add_scope(Arc::clone(&l2_dest)).unwrap();
 
-        let l3_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let l3_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let l3_node = Node::builder(tr.runtime.clone()).build();
@@ -325,7 +325,7 @@ mod nested_tests {
             )
             .unwrap();
 
-        let l2_orig = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let l2_orig = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         l2_orig
             .register_datagram_carrier(
                 "over-l1",
@@ -342,7 +342,7 @@ mod nested_tests {
             )
             .unwrap();
 
-        let l3_orig = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let l3_orig = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         l3_orig
             .register_datagram_carrier(
                 "over-l2",
@@ -518,8 +518,8 @@ mod nested_tests {
         }
 
         let outer_origin =
-            ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let outer_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let outer_node = Node::builder(tr.runtime.clone()).build();
@@ -536,7 +536,7 @@ mod nested_tests {
             .unwrap();
         outer_node.attach_datagram(outer_pair.b).unwrap();
 
-        let inner_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let inner_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let inner_node = Node::builder(tr.runtime.clone()).build();
@@ -564,7 +564,7 @@ mod nested_tests {
             .unwrap();
 
         let inner_origin =
-            ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+            confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         inner_origin
             .register_datagram_carrier(
                 "nested-dg",
@@ -734,10 +734,10 @@ mod nested_tests {
             ttl: Duration::from_secs(2),
         });
 
-        let outer_origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let outer_origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_credentials(Arc::new(DummyCred))
             .build();
-        let outer_dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let outer_dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::clone(&authz) as Arc<dyn Authorizer>)
             .build();
         let outer_node = Node::builder(tr.runtime.clone()).build();
@@ -829,7 +829,7 @@ mod tun_regression_tests {
     use confluence_core::path::ExplicitPath;
     use confluence_core::runtime::BoxFuture;
     use confluence_core::testing::{TestRuntime, memory_datagram_channel};
-    use confluence_core::{CoreError, Node, PacketBuf, ScopeInstance, ScopeKeypair};
+    use confluence_core::{CoreError, Node, PacketBuf, ScopeKeypair};
     use confluence_std_edge::tun::{
         InMemoryTunDevice, TunL3Adapter, TunL3Config, TunL3Endpoint, internet_checksum,
     };
@@ -940,8 +940,8 @@ mod tun_regression_tests {
 
         // Part A: Full InMemoryTunDevice::from_tunnel + oversize ICMP + inbound traffic -> shutdown()
         // MUST terminate all bridge tasks and drain ScopeInstance cleanly!
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll))
             .build();
         let node = Node::builder(tr.runtime.clone()).build();

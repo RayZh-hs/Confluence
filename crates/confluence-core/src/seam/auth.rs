@@ -4,8 +4,9 @@ use core::any::{Any, TypeId};
 use core::fmt;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use crate::crypto::identity::PresharedKey;
 use crate::error::CoreError;
 use crate::runtime::BoxFuture;
 use crate::runtime::sync::{
@@ -81,6 +82,135 @@ impl CredentialProvider for EmptyCredentials {
         _req: CredentialRequest<'a>,
     ) -> BoxFuture<'a, Result<Credential, CoreError>> {
         Box::pin(async { Ok(Credential::empty()) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pairwise Preshared Keys (`Noise_IKpsk1` v2)
+// ---------------------------------------------------------------------------
+
+/// Synchronous pairwise preshared-key lookup hook used by `Noise_IKpsk1` (v2).
+///
+/// Every peer participating in a `Noise_IKpsk1` handshake MUST resolve a non-zero 256-bit
+/// [`PresharedKey`]; returning `None` fails closed with [`CoreError::Authentication`] prior to
+/// decrypting any setup payload or deriving `HopKey` / `SessionKeys`.
+pub trait PskProvider: Send + Sync + 'static {
+    /// Looks up the 256-bit pairwise [`PresharedKey`] shared with `peer`.
+    fn psk_for(&self, peer: &PublicKey) -> Option<PresharedKey>;
+}
+
+impl<T: PskProvider + ?Sized> PskProvider for Arc<T> {
+    fn psk_for(&self, peer: &PublicKey) -> Option<PresharedKey> {
+        (**self).psk_for(peer)
+    }
+}
+
+impl PskProvider for Box<dyn PskProvider> {
+    fn psk_for(&self, peer: &PublicKey) -> Option<PresharedKey> {
+        (**self).psk_for(peer)
+    }
+}
+
+/// Fail-closed default [`PskProvider`] returning `None` for every peer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoPsk;
+
+impl PskProvider for NoPsk {
+    fn psk_for(&self, _peer: &PublicKey) -> Option<PresharedKey> {
+        None
+    }
+}
+
+/// Live-updatable in-memory pairwise [`PresharedKey`] store keyed by remote [`PublicKey`].
+///
+/// Supports runtime insertion, rotation, and removal without rebuilding a [`crate::ScopeInstance`].
+#[derive(Default)]
+pub struct PskStore {
+    entries: RwLock<HashMap<PublicKey, PresharedKey>>,
+}
+
+impl PskStore {
+    /// Creates an empty [`PskStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a [`PskStore`] populated from an iterator of `(peer_public_key, psk)` pairs.
+    #[must_use]
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (PublicKey, PresharedKey)>) -> Self {
+        Self {
+            entries: RwLock::new(pairs.into_iter().collect()),
+        }
+    }
+
+    /// Builder-style helper adding `(peer, psk)` to this store.
+    #[must_use]
+    pub fn with_pair(self, peer: PublicKey, psk: PresharedKey) -> Self {
+        self.insert(peer, psk);
+        self
+    }
+
+    /// Inserts or atomically rotates the pairwise [`PresharedKey`] for `peer`.
+    pub fn insert(&self, peer: PublicKey, psk: PresharedKey) {
+        let mut map = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(peer, psk);
+    }
+
+    /// Removes and returns the pairwise [`PresharedKey`] for `peer`, if present.
+    pub fn remove(&self, peer: &PublicKey) -> Option<PresharedKey> {
+        let mut map = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(peer)
+    }
+
+    /// Returns `true` if a pairwise PSK is configured for `peer`.
+    #[must_use]
+    pub fn contains(&self, peer: &PublicKey) -> bool {
+        let map = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.contains_key(peer)
+    }
+
+    /// Returns the number of configured peer PSK entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let map = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.len()
+    }
+
+    /// Returns `true` if no peer PSKs are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl PskProvider for PskStore {
+    fn psk_for(&self, peer: &PublicKey) -> Option<PresharedKey> {
+        let map = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(peer).cloned()
+    }
+}
+
+impl fmt::Debug for PskStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PskStore")
+            .field("len", &self.len())
+            .finish()
     }
 }
 

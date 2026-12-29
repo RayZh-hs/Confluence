@@ -294,8 +294,8 @@ fn prepare_has_zero_side_effects_and_validates_identities() {
 
     // Duplicate ScopeKid / PublicKey rejected by prepare() with zero OS side effects.
     let err = HostPlan::new(tr.runtime.clone())
-        .add_scope(ScopePlan::new("s1", kp))
-        .add_scope(ScopePlan::new("s2", dup_kp))
+        .add_scope(test_scope_plan("s1", kp))
+        .add_scope(test_scope_plan("s2", dup_kp))
         .prepare()
         .err()
         .unwrap();
@@ -303,7 +303,7 @@ fn prepare_has_zero_side_effects_and_validates_identities() {
 
     // Missing carrier / plugin / endpoint factory rejected cleanly.
     let bad_ref = HostPlan::new(tr.runtime.clone())
-        .add_scope(ScopePlan::new("s1", ScopeKeypair::generate()).with_authorizer("missing"))
+        .add_scope(test_scope_plan("s1", ScopeKeypair::generate()).with_authorizer("missing"))
         .prepare()
         .err()
         .unwrap();
@@ -316,7 +316,7 @@ fn prepare_has_zero_side_effects_and_validates_identities() {
     ));
     let _ = fs::remove_file(&bogus_sock);
     let prepared = HostPlan::new(tr.runtime)
-        .add_scope(ScopePlan::new("primary", ScopeKeypair::generate()))
+        .add_scope(test_scope_plan("primary", ScopeKeypair::generate()))
         .with_admin_socket(&bogus_sock)
         .prepare()
         .unwrap();
@@ -393,7 +393,7 @@ async fn transactional_start_rolls_back_all_prior_listeners_and_guards_on_failur
 
     let prepared = plan
         .add_scope(
-            ScopePlan::new("alpha", ScopeKeypair::generate())
+            test_scope_plan("alpha", ScopeKeypair::generate())
                 .with_authorizer("allow")
                 .with_publication(PublicationPlan::StreamEndpoint {
                     name: "echo".into(),
@@ -428,7 +428,7 @@ async fn host_e2e_static_transit_revocation_admin_0600_and_udp_alive_drain() {
     let dest_kp = ScopeKeypair::generate();
     let dest_pk = dest_kp.public_key();
     let dest_node = Node::builder(rt.clone()).build();
-    let dest_scope = confluence_core::ScopeInstance::builder(dest_kp, rt.clone())
+    let dest_scope = confluence_core::testing::test_scope_builder(dest_kp, rt.clone())
         .with_authorizer(Arc::new(AllowAllAuth))
         .build();
     dest_node.add_scope(Arc::clone(&dest_scope)).unwrap();
@@ -578,7 +578,7 @@ async fn host_e2e_static_transit_revocation_admin_0600_and_udp_alive_drain() {
 
     let host = plan
         .add_scope(
-            ScopePlan::new("relay", relay_kp)
+            test_scope_plan("relay", relay_kp)
                 .with_authorizer("allow")
                 .with_revocation_stream("dyn-rev")
                 .with_stream_carrier("tcp", "tcp")
@@ -594,7 +594,7 @@ async fn host_e2e_static_transit_revocation_admin_0600_and_udp_alive_drain() {
                     locator: dest_udp_addr.to_string().into_bytes(),
                 }),
         )
-        .add_scope(ScopePlan::new("aux", aux_kp).with_authorizer("allow"))
+        .add_scope(test_scope_plan("aux", aux_kp).with_authorizer("allow"))
         .add_stream_listener("tcp-in")
         .add_datagram_listener("udp-in")
         .prepare()
@@ -679,7 +679,7 @@ async fn host_e2e_static_transit_revocation_admin_0600_and_udp_alive_drain() {
 
     // Originator A dials Destination B via H0 StaticTransit on both Stream & Datagram!
     let origin =
-        confluence_core::ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
     origin
         .register_stream_carrier("tcp", TcpCarrier::with_defaults(Arc::clone(&rt.clock)))
         .unwrap();
@@ -786,7 +786,7 @@ fn tracked_datagram_listener_evicts_idle_provisional_links_under_virtual_clock()
     let tr = TestRuntime::new();
     let kp = ScopeKeypair::generate();
     let node = Node::builder(tr.runtime.clone()).build();
-    let scope = confluence_core::ScopeInstance::builder(kp, tr.runtime.clone()).build();
+    let scope = confluence_core::testing::test_scope_builder(kp, tr.runtime.clone()).build();
     node.add_scope(scope).unwrap();
 
     let (carrier, listener, _mtu) = memory_datagram_channel(1500);
@@ -842,7 +842,7 @@ async fn admin_socket_enforces_2s_timeout_on_stalled_client_and_revocation_comma
 
     let host = plan
         .add_scope(
-            ScopePlan::new("main", ScopeKeypair::generate())
+            test_scope_plan("main", ScopeKeypair::generate())
                 .with_authorizer("allow")
                 .with_publication(PublicationPlan::StreamEndpoint {
                     name: "echo".into(),
@@ -905,14 +905,14 @@ fn ingress_demux_precheck_accepts_dg_padded_and_shared_carriers_preserve_pad_pol
         ChannelCaps, DatagramLink, PadFrameKind, PadPolicy, StreamCarrier, TrySendError,
     };
     use confluence_core::wire::outer::{DG_PADDED, SETUP_FWD};
-    use confluence_core::{LinkId, ScopeInstance};
+    use confluence_core::LinkId;
     use confluence_std_host::{IngressDemuxRegistry, SharedDatagramCarrier, SharedStreamCarrier};
     use confluence_std_util::pad::FixedPadPolicy;
 
     let tr = TestRuntime::new();
     let dst_kp = ScopeKeypair::generate();
     let dst_pk = dst_kp.public_key();
-    let dst_scope = ScopeInstance::builder(dst_kp, tr.runtime.clone())
+    let dst_scope = confluence_core::testing::test_scope_builder(dst_kp, tr.runtime.clone())
         .with_authorizer(Arc::new(AllowAllAuth))
         .build();
     let dst_node = Node::builder(tr.runtime.clone()).build();
@@ -1000,7 +1000,7 @@ fn ingress_demux_precheck_accepts_dg_padded_and_shared_carriers_preserve_pad_pol
     );
 
     // Trigger a Core datagram dial over `shared_dg` to emit a real `DG_PADDED(SETUP_FWD)` packet.
-    let src_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let src_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     src_scope
         .register_datagram_carrier("dg", shared_dg)
         .unwrap();
@@ -1182,7 +1182,7 @@ fn se09_concurrent_shutdown_runs_once_and_preserves_udp_alive_drain() {
         tr.spawner
             .try_block_on(
                 plan.add_scope(
-                    ScopePlan::new("main", ScopeKeypair::generate())
+                    test_scope_plan("main", ScopeKeypair::generate())
                         .with_authorizer("allow")
                         .with_forward("f1", "slow-fwd"),
                 )
@@ -1296,7 +1296,7 @@ fn se09_cancelled_shutdown_leader_hands_off_to_waiting_caller() {
         tr.spawner
             .try_block_on(
                 plan.add_scope(
-                    ScopePlan::new("main", ScopeKeypair::generate())
+                    test_scope_plan("main", ScopeKeypair::generate())
                         .with_authorizer("allow")
                         .with_forward("f1", "gated-fwd"),
                 )
@@ -1370,7 +1370,7 @@ fn se09_stalled_listener_and_forwarder_shutdown_bounded_by_clock() {
             tr.spawner
                 .try_block_on(
                     plan.add_scope(
-                        ScopePlan::new("main", ScopeKeypair::generate()).with_authorizer("allow"),
+                        test_scope_plan("main", ScopeKeypair::generate()).with_authorizer("allow"),
                     )
                     .add_datagram_listener("stalled-listener")
                     .prepare()
@@ -1447,7 +1447,7 @@ fn se09_stalled_listener_and_forwarder_shutdown_bounded_by_clock() {
             tr.spawner
                 .try_block_on(
                     plan.add_scope(
-                        ScopePlan::new("main", ScopeKeypair::generate())
+                        test_scope_plan("main", ScopeKeypair::generate())
                             .with_authorizer("allow")
                             .with_forward("f1", "stalled-fwd"),
                     )
@@ -1507,7 +1507,7 @@ fn se09_stalled_listener_and_forwarder_shutdown_bounded_by_clock() {
             tr.spawner
                 .try_block_on(
                     plan.add_scope(
-                        ScopePlan::new("main", ScopeKeypair::generate())
+                        test_scope_plan("main", ScopeKeypair::generate())
                             .with_authorizer("allow")
                             .with_forward("f1", "hanging-wait-fwd"),
                     )
@@ -1701,7 +1701,7 @@ fn se09_drop_host_runtime_without_shutdown_stops_tasks_and_releases_node() {
         .spawner
         .try_block_on(
             plan.add_scope(
-                ScopePlan::new("main", ScopeKeypair::generate())
+                test_scope_plan("main", ScopeKeypair::generate())
                     .with_authorizer("allow")
                     .with_publication(PublicationPlan::StreamEndpoint {
                         name: "echo".into(),
@@ -1748,4 +1748,9 @@ fn se09_drop_host_runtime_without_shutdown_stops_tasks_and_releases_node() {
         weak_node.upgrade().is_none(),
         "dropping HostRuntime must release all Node references cleanly"
     );
+}
+
+fn test_scope_plan(name: impl Into<String>, kp: ScopeKeypair) -> ScopePlan {
+    let pk = kp.public_key();
+    ScopePlan::new(name, kp).with_psk_provider(Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(pk)))
 }

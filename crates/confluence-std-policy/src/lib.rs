@@ -7,9 +7,10 @@
 //! - [`key_store`] — Pluggable [`key_store::KeyStore`] trait, [`key_store::MemoryKeyStore`], and
 //!   `0600` Unix [`key_store::FileKeyStore`] over `ScopeKeypair` / `SecretHex` with zero secret
 //!   logging.
-//! - [`ca`] *(feature `"ca"`)* — 125-byte Ed25519 capability tokens (`TokenIssuer`, `CaAuthorizer`,
-//!   `CapabilityClaims`), strict canonical verification (`verify_strict`), prefix-transit length
-//!   matching, monotonic serial high-watermark CRLs, and live `revocation_channel(1024)` updates.
+//! - [`ca`] *(feature `"ca"`)* — 93-byte per-verifier derived symmetric BLAKE3 MAC capability
+//!   tokens (`TokenIssuer`, `VerifierKey`, `CaAuthorizer`, `CapabilityClaims`), prefix-transit
+//!   length matching, monotonic serial high-watermark CRLs, and live `revocation_channel(1024)`
+//!   updates with zero asymmetric signature dependencies.
 //! - [`static_auth`] *(feature `"static-auth"`)* — Hierarchical [`static_auth::StaticCredentials`],
 //!   single-flight [`static_auth::RefreshingCredentials`], constant-time
 //!   [`static_auth::StaticAuthorizer`] (plus opt-in [`static_auth::StaticPolicy`] under `"serde"` /

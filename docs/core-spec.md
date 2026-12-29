@@ -261,9 +261,9 @@ nonce(seq) = [0x00, 0x00, 0x00, 0x00] || be64(seq)
 
 For stateful directional ciphers (`ControlCipher`, `DatagramTx`, `StreamCipher`), `seq` initializes to `0` and advances via checked addition (`seq + 1`). If `seq == u64::MAX`, taking the next sequence **MUST** fail with `Closed` rather than wrapping or reusing a nonce.
 
-### 4.4 Noise_IK Handshake Construction
+### 4.4 `Noise_IKpsk1` Handshake Construction (v2)
 
-Confluence uses Noise `IK` message token order (`<- s ... -> e, es, s, ss ... <- e, ee, se`) instantiated with a fixed BLAKE3-based symmetric state (note: `mix_key` uses BLAKE3 keyed hashing with explicit domain labels rather than HMAC-HKDF):
+Confluence uses Noise `IKpsk1` message token order (`<- s ... -> e, es, s, ss, psk ... <- e, ee, se`) instantiated with a fixed BLAKE3-based symmetric state (note: `mix_key` and `mix_key_and_hash` use BLAKE3 keyed hashing with explicit domain labels rather than HMAC-HKDF). Mixing the 256-bit pairwise `psk` immediately after `ss` in Message 1 protects the setup plaintext (`ts_ms || target_name || credential`), every intermediate transit's `HopKey` (which never sends Message 2), and Destination `B`'s Message 2 / `SessionKeys` with zero wire-format size expansion:
 
 #### 4.4.1 Handshake State & Operations
 
@@ -271,7 +271,7 @@ State consists of `(ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u64)`.
 
 1. **Initialize** for responder static public key `target_pk: [u8; 32]` and 32-byte route-integrity `aad: [u8; 32]`:
    ```text
-   initial = BLAKE3_hash(b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-v1")
+   initial = BLAKE3_hash(b"Noise_IKpsk1_25519_ChaChaPoly_BLAKE3+confluence-v2")
    ck = initial
    h  = initial
    k  = [0; 32]
@@ -296,14 +296,25 @@ State consists of `(ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u64)`.
      k   = BLAKE3_keyed_hash(prk, b"cipher key")
      n   = 0
      ```
-5. **`encrypt(pt)`:**
+5. **`mix_key_and_hash(psk: [u8; 32])`:**
+   * Constant-time check: if `psk == [0u8; 32]`, **MUST** abort with `Authentication`.
+   * Otherwise (Noise §5.2 3-output KDF):
+     ```text
+     prk    = BLAKE3_keyed_hash(ck, psk)
+     ck     = BLAKE3_keyed_hash(prk, b"chaining key")
+     temp_h = BLAKE3_keyed_hash(prk, b"psk hash")
+     k      = BLAKE3_keyed_hash(prk, b"cipher key")
+     mix_hash(temp_h)
+     n      = 0
+     ```
+6. **`encrypt(pt)`:**
    ```text
    (ct, tag) = ChaCha20Poly1305_Seal(key=k, nonce=nonce(n), aad=h, pt=pt)
    n += 1
    mix_ciphertext(ct, tag)
    return (ct, tag)
    ```
-6. **`decrypt(ct, tag)`:**
+7. **`decrypt(ct, tag)`:**
    ```text
    pt = ChaCha20Poly1305_Open(key=k, nonce=nonce(n), aad=h, ct=ct, tag=tag) // Authentication error on failure
    n += 1
@@ -313,7 +324,7 @@ State consists of `(ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u64)`.
 
 #### 4.4.2 Message 1 (Initiator -> Target Segment)
 
-Inputs: initiator keypair `(s_i, S_i)`, target public key `S_r`, 32-byte `tail_aad`, `plaintext` (length `P`).
+Inputs: initiator keypair `(s_i, S_i)`, target public key `S_r`, 256-bit non-zero pairwise `psk`, 32-byte `tail_aad`, `plaintext` (length `P`).
 
 1. Generate fresh random X25519 ephemeral keypair `(e_i, E_i)`.
 2. `state = Initialize(S_r, tail_aad)`.
@@ -321,15 +332,16 @@ Inputs: initiator keypair `(s_i, S_i)`, target public key `S_r`, 32-byte `tail_a
 4. `mix_key(X25519(e_i, S_r))` (`es`).
 5. `(enc_s, tag_s) = encrypt(S_i)` (`32 + 16 = 48` bytes).
 6. `mix_key(X25519(s_i, S_r))` (`ss`).
-7. `(enc_p, tag_p) = encrypt(plaintext)` (`P + 16` bytes).
-8. Construct base segment body:
+7. `mix_key_and_hash(psk)` (`psk`).
+8. `(enc_p, tag_p) = encrypt(plaintext)` (`P + 16` bytes).
+9. Construct base segment body:
    ```text
    body = scope_kid(S_r)[8B] || E_i[32B] || enc_s[32B] || tag_s[16B] || enc_p[P B] || tag_p[16B]
    ```
    (Note: `scope_kid(S_r)` is NOT hashed into `h`.)
-9. Append `mac1 = mac1(S_r, body)` (16 bytes).
-10. Base segment length is `120 + P` bytes (`SEGMENT_OVERHEAD = 120`).
-11. If a flood cookie `cookie` is attached (`MODE_MAC2` set in dispatch prefix), append `mac2 = mac2(cookie, body || mac1)` (16 bytes), giving total segment length `136 + P` bytes.
+10. Append `mac1 = mac1(S_r, body)` (16 bytes).
+11. Base segment length is `120 + P` bytes (`SEGMENT_OVERHEAD = 120`, unchanged from v1).
+12. If a flood cookie `cookie` is attached (`MODE_MAC2` set in dispatch prefix), append `mac2 = mac2(cookie, body || mac1)` (16 bytes), giving total segment length `136 + P` bytes.
 
 Responder processing (after `mac1`/`mac2` verification strips optional `mac2`, leaving `base_seg` of length `>= 120`):
 1. Verify `mac1` and check replay eligibility (`insert = false`) on `E_i = base_seg[8..40]`.
@@ -338,8 +350,9 @@ Responder processing (after `mac1`/`mac2` verification strips optional `mac2`, l
 4. `mix_key(X25519(s_r, E_i))`.
 5. `S_i = decrypt(base_seg[40..72], base_seg[72..88])`.
 6. `mix_key(X25519(s_r, S_i))`.
-7. `plaintext = decrypt(base_seg[88..len-32], base_seg[len-32..len-16])`.
-8. Validate freshness of `plaintext` (Section 4.6).
+7. Look up pairwise `psk = psk_provider.psk_for(S_i)` (fail closed with `Authentication` if absent) and run `mix_key_and_hash(psk)`.
+8. `plaintext = decrypt(base_seg[88..len-32], base_seg[len-32..len-16])`.
+9. Validate freshness of `plaintext` (Section 4.6).
 
 #### 4.4.3 `HopKey` Derivation (Available Immediately After Message 1)
 

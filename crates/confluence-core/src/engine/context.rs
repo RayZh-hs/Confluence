@@ -24,7 +24,8 @@ use crate::error::CoreError;
 use crate::runtime::sync::{CloseableSemaphore, SemaphorePermit, Watch, WatchReceiver};
 use crate::runtime::{Clock, MonotonicTime, Runtime};
 use crate::seam::auth::{
-    Authorizer, CredentialProvider, Revocation, RevocationReceiver, RevocationRecvError,
+    Authorizer, CredentialProvider, PskProvider, Revocation, RevocationReceiver,
+    RevocationRecvError,
 };
 use crate::seam::channel::PadPolicy;
 use crate::seam::path::PathSource;
@@ -375,6 +376,7 @@ struct RevocationIntakeHub {
 /// Shared immutable/atomic execution core of a `ScopeInstance`.
 pub(crate) struct ScopeCore {
     pub keypair: ScopeKeypair,
+    pub psk_provider: Arc<dyn PskProvider>,
     pub runtime: Runtime,
     pub limits: ScopeLimits,
     pub auth_limits: AuthLimits,
@@ -404,6 +406,7 @@ impl ScopeCore {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         keypair: ScopeKeypair,
+        psk_provider: Arc<dyn PskProvider>,
         runtime: Runtime,
         limits: ScopeLimits,
         auth_limits: AuthLimits,
@@ -451,6 +454,7 @@ impl ScopeCore {
 
         let core = Arc::new(Self {
             keypair,
+            psk_provider,
             runtime,
             limits,
             auth_limits,
@@ -1101,6 +1105,7 @@ mod tests {
     fn make_scope_core(tr: &TestRuntime, setup_timeout: Duration) -> Arc<ScopeCore> {
         ScopeCore::new(
             ScopeKeypair::generate(),
+            Arc::new(crate::seam::auth::NoPsk),
             tr.runtime.clone(),
             ScopeLimits::default(),
             AuthLimits::default(),

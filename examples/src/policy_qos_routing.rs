@@ -59,8 +59,9 @@ pub async fn run_policy_qos_routing(runtime: Runtime) -> Result<Vec<u8>, CoreErr
     let dest_pk = dest_kp.public_key();
     let dest_kid = dest_kp.scope_kid();
 
-    // 1. Mint a 125-byte Ed25519 capability token bound implicitly to (dest_kid, origin_pk).
+    // 1. Mint a 93-byte symmetric BLAKE3 MAC capability token bound implicitly to (dest_kid, origin_pk).
     let issuer = TokenIssuer::generate();
+    let pair_psk = confluence_core::PresharedKey::generate();
     let now_s = runtime.wall_time_ms() / 1000;
     let tok = issuer
         .issue_next(
@@ -84,7 +85,7 @@ pub async fn run_policy_qos_routing(runtime: Runtime) -> Result<Vec<u8>, CoreErr
     // 2. Destination B: CaAuthorizer -> QosAuthorizer + live revocation stream.
     let ca_auth = Arc::new(
         CaAuthorizer::new(dest_pk, dest_kid, Arc::clone(runtime.wall_clock()))
-            .with_issuer(issuer.verifying_key())
+            .with_issuer(issuer.derive_verifier_key(dest_kid))
             .map_err(|_| CoreError::InvalidParameter)?,
     );
     let ca_rev_rx = ca_auth.revocation_stream();
@@ -102,6 +103,9 @@ pub async fn run_policy_qos_routing(runtime: Runtime) -> Result<Vec<u8>, CoreErr
 
     let dest_node = Node::builder(runtime.clone()).build();
     let dest_scope = ScopeInstance::builder(dest_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, pair_psk.clone()),
+        ))
         .with_authorizer(qos_auth)
         .build();
     dest_scope.add_revocation_stream(ca_rev_rx);
@@ -170,6 +174,9 @@ pub async fn run_policy_qos_routing(runtime: Runtime) -> Result<Vec<u8>, CoreErr
         Arc::clone(&runtime.clock),
     ));
     let origin = ScopeInstance::builder(origin_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(dest_pk, pair_psk),
+        ))
         .with_credentials(Arc::new(creds))
         .with_path_source(Arc::clone(&failover) as Arc<dyn confluence_core::path::PathSource>)
         .build();

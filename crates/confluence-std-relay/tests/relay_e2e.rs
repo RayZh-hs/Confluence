@@ -23,11 +23,11 @@ mod runtime_agnostic_tests {
     use confluence_core::testing::{
         MemoryDatagramPair, TestRuntime, memory_datagram_channel, memory_stream_channel,
     };
-    use confluence_core::{CoreError, Node, PacketBuf, PublicKey, ScopeInstance, ScopeKeypair};
+    use confluence_core::{CoreError, Node, PacketBuf, PublicKey, ScopeKeypair};
     use confluence_std_relay::{
         NatRebindPolicy, PassivePresenceClient, PassivePresenceConfig, PassiveStreamPool,
-        PassiveStreamPoolConfig, RELAY_DEREGISTER, RELAY_STREAM_ACTIVATE,
-        RelayClientDatagramConfig, RelayClientDatagramLink, RelayDgMode, RelayError, RelayKeypair,
+        RELAY_DEREGISTER, RELAY_STREAM_ACTIVATE,
+        RelayClientDatagramLink, RelayDgMode, RelayError, RelayKeypair,
         RelayServer, RelayServerConfig, RelayStartup,
     };
     use confluence_std_util::queue::{BoundedPacketQueue, ByteRingPipe};
@@ -289,7 +289,7 @@ mod runtime_agnostic_tests {
             allowed: client_a_kp.public_key(),
             ttl: Duration::from_secs(60),
         });
-        let relay = RelayServer::builder(relay_kp.clone(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(relay_kp.clone(), tr.runtime.clone())
             .with_authorizer(reg_auth)
             .build()
             .unwrap();
@@ -310,7 +310,7 @@ mod runtime_agnostic_tests {
         let dg_carrier = Arc::new(dg_carrier);
 
         // Unauthorized client_b fails Strict startup on both planes with zero slot leak!
-        let mut b_st_cfg = PassiveStreamPoolConfig::new(
+        let mut b_st_cfg = crate::test_passive_stream_pool_config(
             b"relay",
             relay.public_key(),
             client_b_kp.clone(),
@@ -326,7 +326,7 @@ mod runtime_agnostic_tests {
             .unwrap();
         assert_eq!(b_st_res.err(), Some(RelayError::Denied));
 
-        let mut b_dg_cfg = RelayClientDatagramConfig::new(
+        let mut b_dg_cfg = crate::test_relay_dg_config(
             b"relay",
             relay.public_key(),
             client_b_kp.clone(),
@@ -354,7 +354,7 @@ mod runtime_agnostic_tests {
 
         // Now test PoP ownership isolation under an AllowAll registration Authorizer:
         // client_a binds "claimed-name", client_b cannot overwrite or steal it!
-        let relay2 = RelayServer::builder(relay_kp.clone(), tr.runtime.clone())
+        let relay2 = crate::test_relay_server_builder(relay_kp.clone(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -375,7 +375,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c2),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"relay",
                     relay2.public_key(),
                     client_a_kp.clone(),
@@ -392,7 +392,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::clone(&dg_c2),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay2.public_key(),
                     client_a_kp.clone(),
@@ -409,7 +409,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c2),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"relay",
                     relay2.public_key(),
                     client_b_kp.clone(),
@@ -426,7 +426,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::clone(&dg_c2),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay2.public_key(),
                     client_b_kp,
@@ -472,7 +472,7 @@ mod runtime_agnostic_tests {
             r.read_exact(&mut body).await.unwrap();
             let msg1 = &body[1..body.len() - 16];
             let (resp, _, _, _) =
-                confluence_std_relay::RelayNoiseResponder::open_msg1(&fake_relay_kp, msg1).unwrap();
+                confluence_std_relay::RelayNoiseResponder::open_msg1(&fake_relay_kp, &confluence_core::testing::TestPairwisePsks::for_scope(fake_relay_kp.public_key()), msg1).unwrap();
             let (ok_wire, _) = resp
                 .seal_ok_reply(confluence_std_relay::RegisterOkPayload {
                     lease_ttl_ms: 60_000,
@@ -496,7 +496,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(st_carrier),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"relay",
                     relay_kp.public_key(),
                     client_kp.clone(),
@@ -522,7 +522,7 @@ mod runtime_agnostic_tests {
         pool.shutdown();
 
         // Part 2: Forged RELAY_DEREGISTER (0x06 | token | bad_mac) must NOT evict real presence!
-        let relay = RelayServer::builder(relay_kp, tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(relay_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -537,7 +537,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::clone(&dg_carrier),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay.public_key(),
                     client_kp,
@@ -584,7 +584,7 @@ mod runtime_agnostic_tests {
         let relay_kp = RelayKeypair::generate();
         let client_kp = RelayKeypair::generate();
 
-        let relay = RelayServer::builder(relay_kp, tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(relay_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_config(RelayServerConfig::default().with_under_load_override(Some(true)))
             .build()
@@ -600,7 +600,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_carrier),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay.public_key(),
                     client_kp.clone(),
@@ -632,7 +632,7 @@ mod runtime_agnostic_tests {
             [9u8; 16],
         )
         .unwrap();
-        let (_, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (_, msg1) = crate::test_relay_build_msg1(
             &client_kp,
             &relay.public_key(),
             &pt,
@@ -690,13 +690,13 @@ mod runtime_agnostic_tests {
         // Relay Scope R + RelayServer (with independent registration Authorizer!)
         let r_scope_kp = ScopeKeypair::generate();
         let r_relay_kp = RelayKeypair::generate();
-        let r_scope = ScopeInstance::builder(r_scope_kp, tr.runtime.clone())
+        let r_scope = confluence_core::testing::test_scope_builder(r_scope_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let r_node = Node::builder(tr.runtime.clone()).build();
         r_node.add_scope(Arc::clone(&r_scope)).unwrap();
 
-        let relay = RelayServer::builder(r_relay_kp, tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(r_relay_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build()
             .unwrap();
@@ -730,7 +730,7 @@ mod runtime_agnostic_tests {
         let b_scope_kp = ScopeKeypair::generate();
         let b_relay_kp = RelayKeypair::generate();
         let b_target = b_relay_kp.scope_kid().to_string();
-        let b_scope = ScopeInstance::builder(b_scope_kp, tr.runtime.clone())
+        let b_scope = confluence_core::testing::test_scope_builder(b_scope_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let b_node = Node::builder(tr.runtime.clone()).build();
@@ -753,7 +753,7 @@ mod runtime_agnostic_tests {
                 Some(Arc::new(relay_dg_carrier)),
                 PassivePresenceConfig::new()
                     .with_stream(
-                        PassiveStreamPoolConfig::new(
+                        crate::test_passive_stream_pool_config(
                             b"relay",
                             relay.public_key(),
                             b_relay_kp.clone(),
@@ -763,7 +763,7 @@ mod runtime_agnostic_tests {
                         .with_startup(RelayStartup::Strict),
                     )
                     .with_datagram(
-                        RelayClientDatagramConfig::new(
+                        crate::test_relay_dg_config(
                             b"relay",
                             relay.public_key(),
                             b_relay_kp,
@@ -788,7 +788,7 @@ mod runtime_agnostic_tests {
         }));
 
         // Originator A
-        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let a_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         a_scope
             .register_stream_carrier("mem-st", core_st_carrier)
             .unwrap();
@@ -847,7 +847,7 @@ mod runtime_agnostic_tests {
         let tr = TestRuntime::new();
         let relay_kp = RelayKeypair::generate();
         let client_kp = RelayKeypair::generate();
-        let relay = RelayServer::builder(relay_kp, tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(relay_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -864,7 +864,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_carrier),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay.public_key(),
                     client_kp.clone(),
@@ -881,7 +881,7 @@ mod runtime_agnostic_tests {
         let _ = inner;
 
         // Test RelayMuxLink rollback directly via PassiveDatagramTransit + FailingInnerLink!
-        let relay_direct = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_direct = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -896,7 +896,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(srv_carrier),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"relay",
                     relay_direct.public_key(),
                     client_kp.clone(),
@@ -990,7 +990,7 @@ mod runtime_agnostic_tests {
             [5u8; 16],
         )
         .unwrap();
-        let (_, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (_, msg1) = crate::test_relay_build_msg1(
             &client_kp,
             &relay.public_key(),
             &pt,
@@ -1034,12 +1034,12 @@ mod runtime_agnostic_tests {
 
         // Now verify 0-byte DirectZeroOverhead mode end-to-end!
         let r0_kp = RelayKeypair::generate();
-        let r0_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let r0_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build();
         let r0_node = Node::builder(tr.runtime.clone()).build();
         r0_node.add_scope(Arc::clone(&r0_scope)).unwrap();
-        let relay0 = RelayServer::builder(r0_kp, tr.runtime.clone())
+        let relay0 = crate::test_relay_server_builder(r0_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_config(RelayServerConfig::default().with_dg_mode(RelayDgMode::DirectZeroOverhead))
             .build()
@@ -1065,7 +1065,7 @@ mod runtime_agnostic_tests {
         }));
 
         let b0_kp = RelayKeypair::generate();
-        let b0_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let b0_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build();
         let b0_node = Node::builder(tr.runtime.clone()).build();
@@ -1082,7 +1082,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(c_b0),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r0",
                     relay0.public_key(),
                     b0_kp.clone(),
@@ -1105,7 +1105,7 @@ mod runtime_agnostic_tests {
             let _ = bn0.attach_datagram(b0_l);
         }));
 
-        let a0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let a0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         a0.register_datagram_carrier("m0", c_a0).unwrap();
         let path0 = ExplicitPath::direct(1, "m0", b"r0".to_vec()).with_hops(vec![HopSpec::new(
             r0_scope.public_key(),
@@ -1133,14 +1133,14 @@ mod runtime_agnostic_tests {
     #[test]
     fn nat_rebind_migrate_vs_revoke_and_instant_transit_revoker() {
         let tr = TestRuntime::new();
-        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let r_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let r_node = Node::builder(tr.runtime.clone()).build();
         r_node.add_scope(Arc::clone(&r_scope)).unwrap();
 
         let (rev_tx, rev_rx) = revocation_channel(64);
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .with_config(
                 RelayServerConfig::default()
@@ -1163,7 +1163,7 @@ mod runtime_agnostic_tests {
         }));
 
         let b_kp = RelayKeypair::generate();
-        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let b_node = Node::builder(tr.runtime.clone()).build();
@@ -1180,7 +1180,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(c_b1),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay.public_key(),
                     b_kp.clone(),
@@ -1193,7 +1193,7 @@ mod runtime_agnostic_tests {
             .unwrap();
         let _ing = b_node.attach_datagram(Arc::clone(&b_link)).unwrap();
 
-        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let a_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         a_scope.register_datagram_carrier("m", c_a).unwrap();
         let path = ExplicitPath::direct(1, "m", b"r".to_vec()).with_hops(vec![HopSpec::new(
             r_scope.public_key(),
@@ -1266,7 +1266,7 @@ mod runtime_agnostic_tests {
         let client_kp = RelayKeypair::generate();
 
         // 1. Strict against DenyAllAuthorizer fails fast.
-        let denied_relay = RelayServer::builder(relay_kp.clone(), tr.runtime.clone())
+        let denied_relay = crate::test_relay_server_builder(relay_kp.clone(), tr.runtime.clone())
             .with_authorizer(Arc::new(DenyAllAuthorizer))
             .build()
             .unwrap();
@@ -1279,7 +1279,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(st_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     denied_relay.public_key(),
                     client_kp.clone(),
@@ -1299,7 +1299,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c2),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay_kp.public_key(),
                     client_kp.clone(),
@@ -1316,7 +1316,7 @@ mod runtime_agnostic_tests {
         assert!(!pool.stats().registered);
 
         // Now launch server with short 10s lease TTL so VirtualClock tests proactive renewal!
-        let ok_relay = RelayServer::builder(relay_kp, tr.runtime.clone())
+        let ok_relay = crate::test_relay_server_builder(relay_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(10))))
             .build()
             .unwrap();
@@ -1347,7 +1347,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c2),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     ok_relay.public_key(),
                     RelayKeypair::generate(),
@@ -1404,7 +1404,7 @@ mod runtime_agnostic_tests {
 
         let tr = TestRuntime::new();
         let (rev_tx, rev_rx) = revocation_channel(64);
-        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let r_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let r_node = Node::builder(tr.runtime.clone()).build();
@@ -1412,7 +1412,7 @@ mod runtime_agnostic_tests {
 
         let mut cfg = RelayServerConfig::default().with_max_standby_per_target(2);
         cfg.sweep_interval = Duration::from_millis(100);
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(10))))
             .with_config(cfg)
             .build()
@@ -1432,7 +1432,7 @@ mod runtime_agnostic_tests {
         }));
 
         // Destination B with target_standby = 1 and a gated carrier.
-        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let b_node = Node::builder(tr.runtime.clone()).build();
@@ -1451,7 +1451,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&b_carrier),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     b_kp.clone(),
@@ -1470,7 +1470,7 @@ mod runtime_agnostic_tests {
             let _ = bn.serve_stream_listener(b_pool_serve).await;
         }));
 
-        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let a_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         a_scope.register_stream_carrier("st", core_st_c).unwrap();
         let transit_name = format!("relay/{}", b_kp.scope_kid());
         let make_path = || {
@@ -1525,7 +1525,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(relay_st_c.clone()),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -1603,7 +1603,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(relay_st_c.clone()),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     b_kp.clone(),
@@ -1644,7 +1644,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(relay_st_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     b_kp,
@@ -1728,7 +1728,7 @@ mod runtime_agnostic_tests {
             sweep_interval: Duration::from_secs(60), // don't let sweep drop it before open()
             ..Default::default()
         };
-        let relay_g = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_g = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::clone(&guard_auth) as Arc<dyn Authorizer>)
             .with_config(cfg_g)
             .build()
@@ -1743,7 +1743,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(g_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"g",
                     relay_g.public_key(),
                     RelayKeypair::generate(),
@@ -1782,7 +1782,7 @@ mod runtime_agnostic_tests {
     #[test]
     fn sp03_spoofed_mac1_invalid_msg1_flood_engages_under_load_and_challenges() {
         let tr = TestRuntime::new();
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_config(RelayServerConfig::default().with_max_pending_regs(32))
             .build()
@@ -1838,7 +1838,7 @@ mod runtime_agnostic_tests {
             [1u8; 16],
         )
         .unwrap();
-        let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (init, msg1) = crate::test_relay_build_msg1(
             &legit_kp,
             &relay.public_key(),
             &pt,
@@ -1880,7 +1880,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay_kp.public_key(),
                     client_kp.clone(),
@@ -1909,7 +1909,7 @@ mod runtime_agnostic_tests {
         );
 
         // Start server and advance clock so registration completes -> parked send_ready() MUST wake!
-        let relay = RelayServer::builder(relay_kp.clone(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(relay_kp.clone(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -1936,7 +1936,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_c2),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay_kp.public_key(),
                     client_kp,
@@ -2035,7 +2035,7 @@ mod runtime_agnostic_tests {
             session_guards_dropped: Arc::new(AtomicUsize::new(0)),
             ttl: Duration::from_secs(10),
         });
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::clone(&auth) as Arc<dyn Authorizer>)
             .build()
             .unwrap();
@@ -2054,7 +2054,7 @@ mod runtime_agnostic_tests {
                 [nonce; 16],
             )
             .unwrap();
-            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            let (init, msg1) = crate::test_relay_build_msg1(
                 &client_kp,
                 &relay.public_key(),
                 &pt,
@@ -2216,7 +2216,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2250,7 +2250,7 @@ mod runtime_agnostic_tests {
             session_guards_dropped: Arc::new(AtomicUsize::new(0)),
             ttl: Duration::from_secs(60),
         });
-        let relay_sd = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_sd = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::clone(&auth_sd) as Arc<dyn Authorizer>)
             .build()
             .unwrap();
@@ -2265,7 +2265,7 @@ mod runtime_agnostic_tests {
             [9u8; 16],
         )
         .unwrap();
-        let (_, sd_msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (_, sd_msg1) = crate::test_relay_build_msg1(
             &client_kp,
             &relay_sd.public_key(),
             &sd_pt,
@@ -2296,7 +2296,7 @@ mod runtime_agnostic_tests {
     #[test]
     fn sp09_direct_zero_overhead_negotiation_rereg_and_no_hijack() {
         let tr = TestRuntime::new();
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_config(RelayServerConfig::default().with_dg_mode(RelayDgMode::DirectZeroOverhead))
             .build()
@@ -2312,7 +2312,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(mux_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2360,7 +2360,7 @@ mod runtime_agnostic_tests {
                 [nonce; 16],
             )
             .unwrap();
-            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            let (init, msg1) = crate::test_relay_build_msg1(
                 kp,
                 &relay.public_key(),
                 &pt,
@@ -2455,7 +2455,7 @@ mod runtime_agnostic_tests {
             let parsed =
                 confluence_std_relay::wire::parse_datagram_reg_frame(hello.payload()).unwrap();
             let (resp, _, _, _) =
-                confluence_std_relay::RelayNoiseResponder::open_msg1(&srv_kp, parsed.msg1).unwrap();
+                confluence_std_relay::RelayNoiseResponder::open_msg1(&srv_kp, &confluence_core::testing::TestPairwisePsks::for_scope(srv_kp.public_key()), parsed.msg1).unwrap();
 
             // Inject 5 forged/spoofed packets BEFORE genuine RELAY_REGISTER_OK!
             link.send(PacketBuf::from_payload(&[confluence_std_relay::RELAY_REGISTER_OK]))
@@ -2491,7 +2491,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     fake_relay_kp.public_key(),
                     client_kp.clone(),
@@ -2507,7 +2507,7 @@ mod runtime_agnostic_tests {
         dg_client.close();
 
         // (b) rebind_link cancels old RX pump AND recovers promptly on NatRebindPolicy::RevokeCircuit!
-        let relay_rc = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_rc = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_config(
                 RelayServerConfig::default().with_nat_rebind_policy(NatRebindPolicy::RevokeCircuit),
@@ -2537,7 +2537,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 carrier,
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay_rc.public_key(),
                     client_kp.clone(),
@@ -2599,7 +2599,7 @@ mod runtime_agnostic_tests {
                 })
             }
         }
-        let relay_st = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_st = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(FlipAuthorizer(Arc::clone(&allow_flag))))
             .build()
             .unwrap();
@@ -2612,7 +2612,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(st_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay_st.public_key(),
                     client_kp,
@@ -2661,7 +2661,7 @@ mod runtime_agnostic_tests {
 
         // (a) Prefix-wide Revocation::Transit("relay/") revokes ALL; unrelated names revoke NONE!
         let (rev_tx, rev_rx) = revocation_channel(64);
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -2683,7 +2683,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2700,7 +2700,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::clone(&st_c),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2717,7 +2717,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::clone(&dg_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2733,7 +2733,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::clone(&dg_c),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay.public_key(),
                     RelayKeypair::generate(),
@@ -2803,7 +2803,7 @@ mod runtime_agnostic_tests {
             }
         }
 
-        let relay_cred = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_cred = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(10))))
             .build()
             .unwrap();
@@ -2827,7 +2827,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(PassiveStreamPool::start(
                 Arc::new(st_c2),
-                PassiveStreamPoolConfig::new(
+                crate::test_passive_stream_pool_config(
                     b"r",
                     relay_cred.public_key(),
                     RelayKeypair::generate(),
@@ -2844,7 +2844,7 @@ mod runtime_agnostic_tests {
             .spawner
             .try_block_on(RelayClientDatagramLink::start(
                 Arc::new(dg_c2),
-                RelayClientDatagramConfig::new(
+                crate::test_relay_dg_config(
                     b"r",
                     relay_cred.public_key(),
                     RelayKeypair::generate(),
@@ -2903,7 +2903,7 @@ mod runtime_agnostic_tests {
             [3u8; 16],
         )
         .unwrap();
-        let (init_st, msg1_st) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (init_st, msg1_st) = crate::test_relay_build_msg1(
             &kp_long,
             &relay.public_key(),
             &pt_st,
@@ -2944,7 +2944,7 @@ mod runtime_agnostic_tests {
             [4u8; 16],
         )
         .unwrap();
-        let (init_dg, msg1_dg) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+        let (init_dg, msg1_dg) = crate::test_relay_build_msg1(
             &kp_long,
             &relay.public_key(),
             &pt_dg,
@@ -2995,7 +2995,7 @@ mod runtime_agnostic_tests {
         }
         let b_rel = Arc::new(AtomicBool::new(false));
         let b_wakers = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let relay_race = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay_race = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(BarrierAuth {
                 released: Arc::clone(&b_rel),
                 wakers: Arc::clone(&b_wakers),
@@ -3016,7 +3016,7 @@ mod runtime_agnostic_tests {
                 [nonce; 16],
             )
             .unwrap();
-            let (init, msg1) = confluence_std_relay::RelayNoiseInitiator::build_msg1(
+            let (init, msg1) = crate::test_relay_build_msg1(
                 kp,
                 &relay_race.public_key(),
                 &pt,
@@ -3320,7 +3320,7 @@ mod runtime_agnostic_tests {
         let (core_dg_carrier, core_dg_listener, _) = memory_datagram_channel(1400);
 
         // Relay Server R with `FixedPadPolicy::uniform(48)` and under-load challenge enabled!
-        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let r_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let r_node = Node::builder(tr.runtime.clone()).build();
@@ -3337,7 +3337,7 @@ mod runtime_agnostic_tests {
         let server_ctrl_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(48));
         let client_ctrl_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(64));
 
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .with_pad_policy(Some(Arc::clone(&server_ctrl_pad)))
             .build()
@@ -3356,7 +3356,7 @@ mod runtime_agnostic_tests {
         }));
 
         // Destination B with `PassivePresenceConfig::with_pad_policy(Some(64))`
-        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(120))))
             .build();
         let b_node = Node::builder(tr.runtime.clone()).build();
@@ -3381,7 +3381,7 @@ mod runtime_agnostic_tests {
                 Some(Arc::clone(&relay_dg_carrier)),
                 PassivePresenceConfig::new()
                     .with_stream(
-                        PassiveStreamPoolConfig::new(
+                        crate::test_passive_stream_pool_config(
                             b"relay",
                             relay.public_key(),
                             b_relay_kp.clone(),
@@ -3392,7 +3392,7 @@ mod runtime_agnostic_tests {
                         .with_startup(RelayStartup::Strict),
                     )
                     .with_datagram(
-                        RelayClientDatagramConfig::new(
+                        crate::test_relay_dg_config(
                             b"relay",
                             relay.public_key(),
                             b_relay_kp,
@@ -3430,7 +3430,7 @@ mod runtime_agnostic_tests {
         }));
 
         // Originator A
-        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let a_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         a_scope
             .register_stream_carrier("mem-st", core_st_carrier)
             .unwrap();
@@ -3635,7 +3635,7 @@ mod runtime_agnostic_tests {
             sent: Arc::new(parking_lot::Mutex::new(Vec::new())),
             pad: Some(Arc::clone(&base_dg_s_pad)),
         };
-        let unpadded_relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let unpadded_relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -3656,7 +3656,7 @@ mod runtime_agnostic_tests {
                 Some(Arc::new(compat_dg_c)),
                 PassivePresenceConfig::new()
                     .with_stream(
-                        PassiveStreamPoolConfig::new(
+                        crate::test_passive_stream_pool_config(
                             b"r",
                             unpadded_relay.public_key(),
                             compat_kp.clone(),
@@ -3667,7 +3667,7 @@ mod runtime_agnostic_tests {
                         .with_startup(RelayStartup::Strict),
                     )
                     .with_datagram(
-                        RelayClientDatagramConfig::new(
+                        crate::test_relay_dg_config(
                             b"r",
                             unpadded_relay.public_key(),
                             compat_kp,
@@ -3884,7 +3884,7 @@ mod runtime_agnostic_tests {
                 }
             }
 
-            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
                 .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
                 .build()
                 .unwrap();
@@ -3901,7 +3901,7 @@ mod runtime_agnostic_tests {
                         hub: Arc::clone(&hub),
                         suffix: bad_suffix,
                     }),
-                    PassiveStreamPoolConfig::new(
+                    crate::test_passive_stream_pool_config(
                         b"r",
                         relay.public_key(),
                         RelayKeypair::generate(),
@@ -3969,7 +3969,7 @@ mod runtime_agnostic_tests {
         {
             let tr = TestRuntime::new();
             let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
-            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
                 .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
                 .build()
                 .unwrap();
@@ -3988,7 +3988,7 @@ mod runtime_agnostic_tests {
                         trigger_opcode: RELAY_REGISTER_OK,
                         suffix: consecutive_ext_pad.clone(),
                     }),
-                    PassiveStreamPoolConfig::new(
+                    crate::test_passive_stream_pool_config(
                         b"r",
                         relay.public_key(),
                         RelayKeypair::generate(),
@@ -4014,7 +4014,7 @@ mod runtime_agnostic_tests {
         for bad_suffix in [consecutive_ext_pad, oversized_ext_pad.clone()] {
             let tr = TestRuntime::new();
             let hub = Arc::new(confluence_std_relay_test_helpers::AsyncQueue::new());
-            let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+            let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
                 .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
                 .build()
                 .unwrap();
@@ -4036,7 +4036,7 @@ mod runtime_agnostic_tests {
                         trigger_opcode: RELAY_STREAM_ACTIVATE,
                         suffix: bad_suffix,
                     }),
-                    PassiveStreamPoolConfig::new(
+                    crate::test_passive_stream_pool_config(
                         b"r",
                         relay.public_key(),
                         client_kp,
@@ -4091,7 +4091,7 @@ mod runtime_agnostic_tests {
         // ---------------------------------------------------------------------
         let tr = TestRuntime::new();
         let (dg_c, dg_l, _) = memory_datagram_channel(1400);
-        let relay = RelayServer::builder(RelayKeypair::generate(), tr.runtime.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer::new(Duration::from_secs(60))))
             .build()
             .unwrap();
@@ -4173,14 +4173,14 @@ mod net_loopback_tests {
     use confluence_core::handler::{DatagramEndpointHandler, StreamEndpointHandler};
     use confluence_core::path::{ExplicitPath, HopSpec};
     use confluence_core::runtime::BoxFuture;
-    use confluence_core::{CoreError, Node, PacketBuf, ScopeInstance, ScopeKeypair};
+    use confluence_core::{CoreError, Node, PacketBuf, ScopeKeypair};
     use confluence_std_net::{
         SharedStreamDemuxListener, StreamDemuxConfig, TcpCarrier, TcpConfig, TcpListener,
         UdpConfig, UdpSocketMux, format_socket_addr_locator,
     };
     use confluence_std_relay::{
-        PassivePresenceClient, PassivePresenceConfig, PassiveStreamPoolConfig,
-        RelayClientDatagramConfig, RelayKeypair, RelayServer, RelayStartup, client_udp_sub_mux,
+        PassivePresenceClient, PassivePresenceConfig,
+        RelayKeypair, RelayStartup, client_udp_sub_mux,
     };
     use confluence_std_tokio::tokio_runtime;
     use confluence_std_util::queue::ByteRingPipe;
@@ -4285,13 +4285,13 @@ mod net_loopback_tests {
         let rt = tokio_runtime(tokio::runtime::Handle::current());
 
         // Relay host: ONE shared TCP port + ONE shared UDP port serving BOTH Core & Relay!
-        let r_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let r_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer))
             .build();
         let r_node = Node::builder(rt.clone()).build();
         r_node.add_scope(Arc::clone(&r_scope)).unwrap();
 
-        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer))
             .build()
             .unwrap();
@@ -4320,7 +4320,7 @@ mod net_loopback_tests {
         let _udp_serve = udp_mux.serve_on_node(Arc::clone(&r_node));
 
         // Passive Destination B behind NAT (dials Relay over TCP + UDP).
-        let b_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let b_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer))
             .build();
         let b_node = Node::builder(rt.clone()).build();
@@ -4353,7 +4353,7 @@ mod net_loopback_tests {
             Some(b_udp1_relay_sub),
             PassivePresenceConfig::new()
                 .with_stream(
-                    PassiveStreamPoolConfig::new(
+                    crate::test_passive_stream_pool_config(
                         tcp_loc.clone(),
                         relay.public_key(),
                         b_kp.clone(),
@@ -4363,7 +4363,7 @@ mod net_loopback_tests {
                     .with_startup(RelayStartup::Strict),
                 )
                 .with_datagram(
-                    RelayClientDatagramConfig::new(
+                    crate::test_relay_dg_config(
                         udp_loc.clone(),
                         relay.public_key(),
                         b_kp.clone(),
@@ -4388,7 +4388,7 @@ mod net_loopback_tests {
         }));
 
         // Originator A
-        let a_scope = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone()).build();
+        let a_scope = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone()).build();
         let a_tcp = TcpCarrier::with_defaults(Arc::clone(&rt.clock));
         let a_udp_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let a_udp =
@@ -4465,7 +4465,7 @@ mod net_loopback_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sp09_and_sp12_udp_mux_caps_overhead_and_direct_zero_overhead_rejection() {
         let rt = tokio_runtime(tokio::runtime::Handle::current());
-        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer))
             .with_config(
                 confluence_std_relay::RelayServerConfig::default()
@@ -4487,7 +4487,7 @@ mod net_loopback_tests {
         // SP-09 (b): DirectZeroOverhead over attach_udp_mux MUST be rejected cleanly (Denied)!
         let direct_res = confluence_std_relay::RelayClientDatagramLink::start(
             Arc::clone(&cli_sub),
-            RelayClientDatagramConfig::new(
+            crate::test_relay_dg_config(
                 srv_loc.clone(),
                 relay.public_key(),
                 RelayKeypair::generate(),
@@ -4509,7 +4509,7 @@ mod net_loopback_tests {
         let mux_kp = RelayKeypair::generate();
         let mux_cli = confluence_std_relay::RelayClientDatagramLink::start(
             cli_sub,
-            RelayClientDatagramConfig::new(
+            crate::test_relay_dg_config(
                 srv_loc,
                 relay.public_key(),
                 mux_kp.clone(),
@@ -4560,7 +4560,7 @@ mod net_loopback_tests {
         let srv_mux = UdpSocketMux::from_socket(srv_sock, udp_cfg, rt.clone()).unwrap();
 
         let max_pad: Arc<dyn PadPolicy> = Arc::new(FixedPadPolicy::uniform(2048));
-        let relay = RelayServer::builder(RelayKeypair::generate(), rt.clone())
+        let relay = crate::test_relay_server_builder(RelayKeypair::generate(), rt.clone())
             .with_authorizer(Arc::new(AllowAllAuthorizer))
             .with_pad_policy(Some(Arc::clone(&max_pad)))
             .build()
@@ -4579,7 +4579,7 @@ mod net_loopback_tests {
 
         let dg_link = RelayClientDatagramLink::start(
             cli_sub,
-            RelayClientDatagramConfig::new(
+            crate::test_relay_dg_config(
                 udp_loc,
                 relay.public_key(),
                 cli_kp,
@@ -4632,4 +4632,48 @@ mod net_loopback_tests {
         srv_mux.shutdown();
         cli_mux.shutdown();
     }
+}
+
+#[allow(dead_code)]
+fn test_relay_build_msg1(
+    client_kp: &confluence_std_relay::RelayKeypair,
+    relay_pk: &confluence_core::PublicKey,
+    plaintext: &[u8],
+) -> Result<(confluence_std_relay::RelayNoiseInitiator, Vec<u8>), confluence_std_relay::RelayError> {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(client_kp.public_key(), *relay_pk);
+    confluence_std_relay::RelayNoiseInitiator::build_msg1(client_kp, relay_pk, &psk, plaintext)
+}
+
+#[allow(dead_code)]
+fn test_relay_server_builder(
+    keypair: confluence_std_relay::RelayKeypair,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_relay::RelayServerBuilder {
+    let pk = keypair.public_key();
+    confluence_std_relay::RelayServer::builder(keypair, runtime)
+        .with_psk_provider(std::sync::Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(pk)))
+}
+
+#[allow(dead_code)]
+fn test_passive_stream_pool_config(
+    relay_locator: impl Into<Vec<u8>>,
+    relay_public_key: confluence_core::PublicKey,
+    local_keypair: confluence_std_relay::RelayKeypair,
+    credentials: std::sync::Arc<dyn confluence_core::auth::CredentialProvider>,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_relay::PassiveStreamPoolConfig {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_keypair.public_key(), relay_public_key);
+    confluence_std_relay::PassiveStreamPoolConfig::new(relay_locator, relay_public_key, local_keypair, psk, credentials, runtime)
+}
+
+#[allow(dead_code)]
+fn test_relay_dg_config(
+    relay_locator: impl Into<Vec<u8>>,
+    relay_public_key: confluence_core::PublicKey,
+    local_keypair: confluence_std_relay::RelayKeypair,
+    credentials: std::sync::Arc<dyn confluence_core::auth::CredentialProvider>,
+    runtime: confluence_core::runtime::Runtime,
+) -> confluence_std_relay::RelayClientDatagramConfig {
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(local_keypair.public_key(), relay_public_key);
+    confluence_std_relay::RelayClientDatagramConfig::new(relay_locator, relay_public_key, local_keypair, psk, credentials, runtime)
 }

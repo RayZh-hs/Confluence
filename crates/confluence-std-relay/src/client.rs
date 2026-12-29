@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use confluence_core::LinkId;
 #[cfg(feature = "datagram")]
 use confluence_core::PacketBuf;
-use confluence_core::auth::{CredentialProvider, CredentialRequest};
+use confluence_core::auth::{CredentialProvider, CredentialRequest, PresharedKey};
 use confluence_core::channel::{ChannelCaps, PadPolicy};
 #[cfg(any(feature = "stream", feature = "datagram"))]
 use confluence_core::channel::PadFrameKind;
@@ -293,6 +293,8 @@ pub struct PassiveStreamPoolConfig {
     pub relay_public_key: PublicKey,
     /// Local client identity keypair proving PoP for `target`.
     pub local_keypair: RelayKeypair,
+    /// 256-bit pairwise preshared key shared with `relay_public_key` (`Noise_IKpsk1` v2).
+    pub psk: PresharedKey,
     /// Named transit prefix used when requesting registration credentials (default: `"relay/"`).
     pub transit_prefix: String,
     /// Registered target suffix (default: `local_keypair.scope_kid().to_string()`).
@@ -329,6 +331,7 @@ impl PassiveStreamPoolConfig {
         relay_locator: impl Into<Vec<u8>>,
         relay_public_key: PublicKey,
         local_keypair: RelayKeypair,
+        psk: PresharedKey,
         credentials: Arc<dyn CredentialProvider>,
         runtime: Runtime,
     ) -> Self {
@@ -337,6 +340,7 @@ impl PassiveStreamPoolConfig {
             relay_locator: relay_locator.into(),
             relay_public_key,
             local_keypair,
+            psk,
             transit_prefix: DEFAULT_TRANSIT_PREFIX.to_owned(),
             target,
             credentials,
@@ -974,6 +978,7 @@ async fn establish_stream_standby(
     let (initiator, msg1) = RelayNoiseInitiator::build_msg1(
         &inner.config.local_keypair,
         &inner.config.relay_public_key,
+        &inner.config.psk,
         &pt,
     )?;
 
@@ -1100,6 +1105,8 @@ pub struct RelayClientDatagramConfig {
     pub relay_public_key: PublicKey,
     /// Local client identity keypair proving PoP for `target`.
     pub local_keypair: RelayKeypair,
+    /// 256-bit pairwise preshared key shared with `relay_public_key` (`Noise_IKpsk1` v2).
+    pub psk: PresharedKey,
     /// Named transit prefix used when requesting registration credentials (default: `"relay/"`).
     pub transit_prefix: String,
     /// Registered target suffix (default: `local_keypair.scope_kid().to_string()`).
@@ -1141,6 +1148,7 @@ impl RelayClientDatagramConfig {
         relay_locator: impl Into<Vec<u8>>,
         relay_public_key: PublicKey,
         local_keypair: RelayKeypair,
+        psk: PresharedKey,
         credentials: Arc<dyn CredentialProvider>,
         runtime: Runtime,
     ) -> Self {
@@ -1149,6 +1157,7 @@ impl RelayClientDatagramConfig {
             relay_locator: relay_locator.into(),
             relay_public_key,
             local_keypair,
+            psk,
             transit_prefix: DEFAULT_TRANSIT_PREFIX.to_owned(),
             target,
             credentials,
@@ -2075,6 +2084,7 @@ async fn perform_dg_registration(
         let (initiator, msg1) = RelayNoiseInitiator::build_msg1(
             &inner.config.local_keypair,
             &inner.config.relay_public_key,
+            &inner.config.psk,
             &pt,
         )?;
 

@@ -330,6 +330,7 @@ pub fn unseal_cookie_challenge(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::crypto::identity::PresharedKey;
     use crate::crypto::noise::Initiator;
 
     fn make_segment(
@@ -337,12 +338,14 @@ mod tests {
         dest: &ScopeKeypair,
         cookie: Option<&[u8; 16]>,
     ) -> (Initiator, Vec<u8>) {
+        let psk = PresharedKey::from_bytes([0x55; 32]).unwrap();
         let mut pt = Vec::new();
         pt.extend_from_slice(&1_700_000_000_000u64.to_be_bytes());
         pt.push(2);
         pt.extend_from_slice(b"ep");
         pt.extend_from_slice(&0u16.to_be_bytes());
-        Initiator::build_message1(origin, dest.public_key(), &[0x33; 32], &pt, cookie).unwrap()
+        Initiator::build_message1(origin, dest.public_key(), &psk, &[0x33; 32], &pt, cookie)
+            .unwrap()
     }
 
     #[test]

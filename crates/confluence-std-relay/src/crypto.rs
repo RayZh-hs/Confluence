@@ -9,6 +9,7 @@ use core::time::Duration;
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag, XChaCha20Poly1305, XNonce};
+use confluence_core::auth::{PresharedKey, PskProvider};
 use confluence_core::constants::{
     CHALLENGE_LEN, COOKIE_LEN, COOKIE_ROTATION_INTERVAL, COOKIE_ROTATION_MIN, MAC_LEN,
     SETUP_FRESHNESS_WINDOW_MS, SETUP_REPLAY_BUCKETS, SETUP_REPLAY_WAYS,
@@ -32,9 +33,9 @@ use crate::wire::{
 // Explicit Relay-Only Domain Separation Strings (Disjoint from Core v1 & NoiseLink)
 // ---------------------------------------------------------------------------
 
-/// Relay-domain-separated `Noise_IK` protocol name.
+/// Relay-domain-separated `Noise_IKpsk1` protocol name (v2).
 pub const RELAY_NOISE_PROTOCOL_NAME: &[u8] =
-    b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-relay-v1";
+    b"Noise_IKpsk1_25519_ChaChaPoly_BLAKE3+confluence-relay-v2";
 /// Relay-domain-separated pre-DH `mac1` context.
 pub const RELAY_MAC1_CONTEXT: &str = "confluence-relay-v1-mac1";
 /// Relay-domain-separated stateless cookie encryption key context.
@@ -49,6 +50,7 @@ pub const RELAY_UNREG_CONTEXT: &str = "confluence-relay-v1-unreg";
 pub const RELAY_CTRL_CONTEXT: &str = "confluence-relay-v1-ctrl";
 
 const LABEL_CHAINING_KEY: &[u8] = b"confluence-relay-v1 ck";
+const LABEL_PSK_HASH: &[u8] = b"confluence-relay-v2 psk hash";
 const LABEL_CIPHER_KEY: &[u8] = b"confluence-relay-v1 k";
 
 // ---------------------------------------------------------------------------
@@ -405,6 +407,33 @@ fn kdf2(ck: &[u8; 32], ikm: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)
     (next_ck, key)
 }
 
+fn kdf3_psk(
+    ck: &[u8; 32],
+    psk: &PresharedKey,
+) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), RelayError> {
+    let raw = psk.as_bytes();
+    if bool::from(raw.ct_eq(&[0u8; 32])) {
+        return Err(RelayError::Authentication);
+    }
+    let mut prk_hasher = blake3::Hasher::new_keyed(ck);
+    prk_hasher.update(raw);
+    let prk = Zeroizing::new(*prk_hasher.finalize().as_bytes());
+
+    let mut ck_hasher = blake3::Hasher::new_keyed(&prk);
+    ck_hasher.update(LABEL_CHAINING_KEY);
+    let next_ck = Zeroizing::new(*ck_hasher.finalize().as_bytes());
+
+    let mut th_hasher = blake3::Hasher::new_keyed(&prk);
+    th_hasher.update(LABEL_PSK_HASH);
+    let temp_h = Zeroizing::new(*th_hasher.finalize().as_bytes());
+
+    let mut k_hasher = blake3::Hasher::new_keyed(&prk);
+    k_hasher.update(LABEL_CIPHER_KEY);
+    let key = Zeroizing::new(*k_hasher.finalize().as_bytes());
+
+    Ok((next_ck, temp_h, key))
+}
+
 fn derive_purpose_key(context: &str, ck: &[u8; 32], h: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut material = Zeroizing::new([0u8; 64]);
     material[..32].copy_from_slice(ck);
@@ -490,10 +519,11 @@ pub struct RelayNoiseInitiator {
 }
 
 impl RelayNoiseInitiator {
-    /// Builds `Noise_IK` Message 1 bytes (`e_i:32B | enc_s_i:48B | enc_pt:(pt.len()+16)B`).
+    /// Builds `Noise_IKpsk1` Message 1 bytes (`e_i:32B | enc_s_i:48B | enc_pt:(pt.len()+16)B`).
     pub fn build_msg1(
         client_kp: &RelayKeypair,
         relay_pk: &PublicKey,
+        psk: &PresharedKey,
         plaintext: &[u8],
     ) -> Result<(Self, Vec<u8>), RelayError> {
         if !is_canonical_public_key(relay_pk) {
@@ -516,8 +546,10 @@ impl RelayNoiseInitiator {
         let ss = client_kp
             .dh(relay_pk.as_bytes())
             .ok_or(RelayError::Authentication)?;
-        let (next_ck, k2) = kdf2(&ck, &*ss);
+        let (ck_after_ss, _) = kdf2(&ck, &*ss);
+        let (next_ck, temp_h, k2) = kdf3_psk(&ck_after_ss, psk)?;
         ck = next_ck;
+        h = mix_hash(&h, &*temp_h);
 
         let mut enc_pt = plaintext.to_vec();
         aead_seal_nonce0(&k2, &h, &mut enc_pt)?;
@@ -693,9 +725,13 @@ pub struct RelayNoiseResponder {
 pub type OpenedMsg1 = (RelayNoiseResponder, PeerPoP, [u8; 32], Zeroizing<Vec<u8>>);
 
 impl RelayNoiseResponder {
-    /// Opens and authenticates `Noise_IK` Message 1, returning the responder state, verified
+    /// Opens and authenticates `Noise_IKpsk1` Message 1, returning the responder state, verified
     /// [`PeerPoP`], ephemeral key `e_i`, and decrypted registration plaintext.
-    pub fn open_msg1(relay_kp: &RelayKeypair, msg1: &[u8]) -> Result<OpenedMsg1, RelayError> {
+    pub fn open_msg1(
+        relay_kp: &RelayKeypair,
+        psk_provider: &dyn PskProvider,
+        msg1: &[u8],
+    ) -> Result<OpenedMsg1, RelayError> {
         // 32 (e_i) + 48 (enc_s_i) + 16 (min tag) = 96 B
         if msg1.len() < 96 {
             return Err(RelayError::Malformed);
@@ -724,15 +760,21 @@ impl RelayNoiseResponder {
         }
         h = mix_hash(&h, enc_s_i);
 
+        let peer_pk = PublicKey::from_bytes(s_i_pub);
         let ss = relay_kp.dh(&s_i_pub).ok_or(RelayError::Authentication)?;
-        let (next_ck, k2) = kdf2(&ck, &*ss);
+        let (ck_after_ss, _) = kdf2(&ck, &*ss);
+        let psk = psk_provider
+            .psk_for(&peer_pk)
+            .ok_or(RelayError::Authentication)?;
+        let (next_ck, temp_h, k2) = kdf3_psk(&ck_after_ss, &psk)?;
         ck = next_ck;
+        h = mix_hash(&h, &*temp_h);
 
         let enc_pt = &msg1[80..];
         let pt = aead_open_nonce0(&k2, &h, enc_pt)?;
         h = mix_hash(&h, enc_pt);
 
-        let pop = PeerPoP::from_public_key(PublicKey::from_bytes(s_i_pub));
+        let pop = PeerPoP::from_public_key(peer_pk);
         let responder = Self {
             ck,
             h,
@@ -1048,13 +1090,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn noise_ik_single_forward_secret_reply_and_purpose_keys() {
+    fn noise_ikpsk1_single_forward_secret_reply_and_purpose_keys() {
         let relay = RelayKeypair::generate();
         let client = RelayKeypair::generate();
+        let psk = PresharedKey::generate();
+        let psks = confluence_core::PskStore::new().with_pair(client.public_key(), psk.clone());
 
         let (init, msg1) =
-            RelayNoiseInitiator::build_msg1(&client, &relay.public_key(), b"hello-reg").unwrap();
-        let (resp, pop, e_i, pt) = RelayNoiseResponder::open_msg1(&relay, &msg1).unwrap();
+            RelayNoiseInitiator::build_msg1(&client, &relay.public_key(), &psk, b"hello-reg")
+                .unwrap();
+        // Missing PSK fails closed.
+        assert!(RelayNoiseResponder::open_msg1(&relay, &confluence_core::NoPsk, &msg1).is_err());
+
+        let (resp, pop, e_i, pt) = RelayNoiseResponder::open_msg1(&relay, &psks, &msg1).unwrap();
         assert_eq!(pop.peer_public_key, client.public_key());
         assert_eq!(pop.scope_kid, client.public_key().scope_kid());
         assert_eq!(&*pt, b"hello-reg");
@@ -1166,10 +1214,12 @@ mod tests {
     fn sp10_open_reply_non_consuming_survives_forged_packets() {
         let relay = RelayKeypair::generate();
         let client = RelayKeypair::generate();
+        let psk = PresharedKey::generate();
+        let psks = confluence_core::PskStore::new().with_pair(client.public_key(), psk.clone());
 
         let (init, msg1) =
-            RelayNoiseInitiator::build_msg1(&client, &relay.public_key(), b"hello").unwrap();
-        let (resp, _, _, _) = RelayNoiseResponder::open_msg1(&relay, &msg1).unwrap();
+            RelayNoiseInitiator::build_msg1(&client, &relay.public_key(), &psk, b"hello").unwrap();
+        let (resp, _, _, _) = RelayNoiseResponder::open_msg1(&relay, &psks, &msg1).unwrap();
 
         // Forged packets fail without consuming `init`.
         assert!(init.open_reply(&[RELAY_REGISTER_OK]).is_err());

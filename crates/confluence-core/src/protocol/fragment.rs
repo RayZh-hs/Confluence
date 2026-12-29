@@ -461,13 +461,19 @@ mod tests {
     use core::time::Duration;
 
     use super::*;
-    use crate::crypto::identity::ScopeKeypair;
+    use crate::crypto::identity::{PresharedKey, ScopeKeypair};
     use crate::protocol::setup::{HopFlightInput, SetupFlightBuilder, SetupFlightParams};
+    use crate::seam::auth::PskStore;
 
     fn build_large_flight(hop_count: usize, cid: Cid) -> (ScopeKeypair, Vec<u8>) {
         let origin = ScopeKeypair::generate();
         let dest = ScopeKeypair::generate();
         let hop_kps: Vec<ScopeKeypair> = (0..hop_count).map(|_| ScopeKeypair::generate()).collect();
+        let psks = PskStore::new();
+        psks.insert(dest.public_key(), PresharedKey::generate());
+        for kp in &hop_kps {
+            psks.insert(kp.public_key(), PresharedKey::generate());
+        }
         let hops: Vec<HopFlightInput<'_>> = hop_kps
             .iter()
             .map(|kp| HopFlightInput {
@@ -479,6 +485,7 @@ mod tests {
         let cookies = HashMap::new();
         let (_st, wire) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin,
+            psk_provider: &psks,
             plane: Plane::Datagram,
             origin_local_mtu: 1200,
             min_mtu: 1152,

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use confluence_core::auth::Credential;
 use confluence_core::constants::DATAGRAM_MIN_MTU;
 use confluence_core::path::{ExplicitPath, HopSpec};
-use confluence_core::{Node, Plane, ScopeInstance, ScopeKeypair, StaticTransit};
+use confluence_core::{Node, Plane, ScopeKeypair, StaticTransit};
 use confluence_egress::{
     EgressAcl, EgressConfig, EgressDatagramEndpoint, EgressEndpointStats, EgressStreamEndpoint,
     Ipv4Cidr, Socks5EgressConfig, Socks5EgressProxy, StreamPoolConfig,
@@ -119,7 +119,7 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
     let transit_link_kp = LinkKeypair::generate();
     let transit_link_pk = transit_link_kp.public_key();
     let exit_link_kp = LinkKeypair::generate();
-    let exit_link_pk = exit_link_kp.public_key();
+    let _exit_link_pk = exit_link_kp.public_key();
 
     let transit_cred = Credential::from_slice(b"transit-hop-secret").unwrap();
     let exit_cred = Credential::from_slice(b"exit-node-secret").unwrap();
@@ -139,7 +139,7 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
             .unwrap();
     }
     let exit_node = Node::builder(rt.clone()).build();
-    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+    let exit_scope = confluence_core::testing::test_scope_builder(exit_kp, rt.clone())
         .with_authorizer(exit_auth)
         .build();
     exit_node.add_scope(Arc::clone(&exit_scope)).unwrap();
@@ -177,10 +177,14 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
     .await
     .unwrap();
     let exit_noise_tcp_addr = exit_raw_tcp.local_addr();
+    let exit_link_pk = exit_link_kp.public_key();
+    let exit_link_psks: Arc<dyn confluence_core::PskProvider> =
+        Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(exit_link_pk));
     let exit_noise_st = NoiseLinkStreamListener::new(
         exit_raw_tcp,
         exit_link_kp.clone(),
         link_policy.clone(),
+        Arc::clone(&exit_link_psks),
         NoiseLinkConfig::default(),
         rt.clone(),
     );
@@ -204,6 +208,7 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
         exit_udp.clone(),
         exit_link_kp,
         link_policy,
+        exit_link_psks,
         NoiseLinkConfig::default(),
         rt.clone(),
     );
@@ -238,16 +243,19 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
         )
         .unwrap();
     let transit_node = Node::builder(rt.clone()).build();
-    let transit_scope = ScopeInstance::builder(transit_kp, rt.clone())
+    let transit_scope = confluence_core::testing::test_scope_builder(transit_kp, rt.clone())
         .with_authorizer(transit_auth)
         .build();
     transit_node.add_scope(Arc::clone(&transit_scope)).unwrap();
 
+    let transit_exit_link_psk =
+        confluence_core::testing::TestPairwisePsks::pair_psk(transit_link_kp.public_key(), exit_link_pk);
     let transit_out_st = MuxStreamCarrier::new(
         NoiseLinkStreamCarrier::new(
             TcpCarrier::with_defaults(Arc::clone(&rt.clock)),
             transit_link_kp.clone(),
             exit_link_pk,
+            transit_exit_link_psk.clone(),
             NoiseLinkConfig::default(),
             rt.clone(),
         ),
@@ -276,6 +284,7 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
         transit_out_udp.clone(),
         transit_link_kp,
         exit_link_pk,
+        transit_exit_link_psk,
         NoiseLinkConfig::default(),
         rt.clone(),
     );
@@ -360,7 +369,7 @@ async fn two_hop_egress_tcp_udp_tls_pad_acl_and_failover() {
     ));
     failover.sync_from_static_table(&table).unwrap();
 
-    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+    let client_scope = confluence_core::testing::test_scope_builder(client_kp, rt.clone())
         .with_credentials(creds)
         .with_path_source(failover)
         .build();
@@ -599,7 +608,7 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             .with_credential(Credential::from_slice(b"exit-caller-cred").unwrap()),
         )
         .unwrap();
-    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+    let exit_scope = confluence_core::testing::test_scope_builder(exit_kp, rt.clone())
         .with_authorizer(exit_auth)
         .build();
     let exit_node = Node::builder(rt.clone()).build();
@@ -615,7 +624,9 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             .with_credential(Credential::from_slice(b"exit-reg-cred").unwrap()),
         )
         .unwrap();
+    let exit_relay_pk = exit_relay_kp.public_key();
     let exit_relay = RelayServer::builder(exit_relay_kp, rt.clone())
+        .with_psk_provider(Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(exit_relay_pk)))
         .with_authorizer(exit_reg_auth)
         .with_config(RelayServerConfig::default().with_require_scope_kid_target(true))
         .with_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(24))))
@@ -672,7 +683,7 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             .with_credential(Credential::from_slice(b"transit-exit-cred").unwrap()),
         )
         .unwrap();
-    let transit_scope = ScopeInstance::builder(transit_kp, rt.clone())
+    let transit_scope = confluence_core::testing::test_scope_builder(transit_kp, rt.clone())
         .with_authorizer(transit_auth)
         .build();
     let transit_node = Node::builder(rt.clone()).build();
@@ -697,7 +708,9 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             .with_credential(Credential::from_slice(b"transit-reg-cred").unwrap()),
         )
         .unwrap();
+    let transit_relay_pk = transit_relay_kp.public_key();
     let transit_relay = RelayServer::builder(transit_relay_kp, rt.clone())
+        .with_psk_provider(Arc::new(confluence_core::testing::TestPairwisePsks::for_scope(transit_relay_pk)))
         .with_authorizer(transit_reg_auth)
         .with_config(RelayServerConfig::default().with_require_scope_kid_target(true))
         .with_pad_policy(Some(Arc::new(FixedPadPolicy::uniform(24))))
@@ -745,7 +758,7 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             .with_credential(Credential::from_slice(b"passive-ssh-cred").unwrap()),
         )
         .unwrap();
-    let passive_scope = ScopeInstance::builder(passive_scope_kp, rt.clone())
+    let passive_scope = confluence_core::testing::test_scope_builder(passive_scope_kp, rt.clone())
         .with_authorizer(passive_auth)
         .build();
     let passive_node = Node::builder(rt.clone()).build();
@@ -777,6 +790,10 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
             transit_relay_addr.to_string().into_bytes(),
             transit_relay.public_key(),
             passive_relay_kp.clone_keypair(),
+            confluence_core::testing::TestPairwisePsks::pair_psk(
+                passive_relay_kp.public_key(),
+                transit_relay.public_key(),
+            ),
             transit_reg_creds,
             rt.clone(),
         )
@@ -808,7 +825,11 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
         PassiveStreamPoolConfig::new(
             exit_relay_addr.to_string().into_bytes(),
             exit_relay.public_key(),
-            passive_relay_kp,
+            passive_relay_kp.clone_keypair(),
+            confluence_core::testing::TestPairwisePsks::pair_psk(
+                passive_relay_kp.public_key(),
+                exit_relay.public_key(),
+            ),
             exit_reg_creds,
             rt.clone(),
         )
@@ -898,7 +919,7 @@ async fn dual_relay_passive_endpoint_failover_and_chained_path_inner() {
     ));
     failover.sync_from_static_table(&table).unwrap();
 
-    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+    let client_scope = confluence_core::testing::test_scope_builder(client_kp, rt.clone())
         .with_credentials(client_creds)
         .with_path_source(failover)
         .build();
@@ -1052,7 +1073,7 @@ async fn cold_miss_confirm_with_data_padded_tls_and_banner() {
         )
         .unwrap();
     let exit_node = Node::builder(rt.clone()).build();
-    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+    let exit_scope = confluence_core::testing::test_scope_builder(exit_kp, rt.clone())
         .with_authorizer(exit_auth)
         .build();
     exit_node.add_scope(Arc::clone(&exit_scope)).unwrap();
@@ -1097,7 +1118,7 @@ async fn cold_miss_confirm_with_data_padded_tls_and_banner() {
             ))],
         )
         .unwrap();
-    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+    let client_scope = confluence_core::testing::test_scope_builder(client_kp, rt.clone())
         .with_credentials(client_creds)
         .with_path_source(paths)
         .build();
@@ -1203,7 +1224,7 @@ async fn stream_pool_adaptive_idle_scale_down_and_burst_recovery() {
         )
         .unwrap();
     let exit_node = Node::builder(rt.clone()).build();
-    let exit_scope = ScopeInstance::builder(exit_kp, rt.clone())
+    let exit_scope = confluence_core::testing::test_scope_builder(exit_kp, rt.clone())
         .with_authorizer(exit_auth)
         .build();
     exit_node.add_scope(Arc::clone(&exit_scope)).unwrap();
@@ -1248,7 +1269,7 @@ async fn stream_pool_adaptive_idle_scale_down_and_burst_recovery() {
             ))],
         )
         .unwrap();
-    let client_scope = ScopeInstance::builder(client_kp, rt.clone())
+    let client_scope = confluence_core::testing::test_scope_builder(client_kp, rt.clone())
         .with_credentials(client_creds)
         .with_path_source(paths)
         .build();

@@ -17,7 +17,8 @@ use crate::error::CoreError;
 use crate::protocol::setup::precheck_datagram_setup_frame;
 use crate::runtime::Runtime;
 use crate::seam::auth::{
-    Authorizer, CredentialProvider, DenyAllAuthorizer, EmptyCredentials, RevocationReceiver,
+    Authorizer, CredentialProvider, DenyAllAuthorizer, EmptyCredentials, NoPsk, PskProvider,
+    RevocationReceiver,
 };
 use crate::seam::channel::{
     BoxedStream, DatagramCarrier, DatagramIngress, DatagramLink, DatagramListener,
@@ -33,9 +34,10 @@ use crate::trust::registry::PublishGuard;
 use crate::types::{LinkId, PublicKey, ScopeKid};
 
 /// Builder configuring a [`ScopeInstance`] with fail-closed defaults
-/// (`DenyAllAuthorizer`, `EmptyCredentials`, `NoRoutes`).
+/// (`DenyAllAuthorizer`, `EmptyCredentials`, `NoPsk`, `NoRoutes`).
 pub struct ScopeBuilder {
     keypair: ScopeKeypair,
+    psk_provider: Arc<dyn PskProvider>,
     runtime: Runtime,
     limits: ScopeLimits,
     auth_limits: AuthLimits,
@@ -53,6 +55,7 @@ impl ScopeBuilder {
     pub fn new(keypair: ScopeKeypair, runtime: Runtime) -> Self {
         Self {
             keypair,
+            psk_provider: Arc::new(NoPsk),
             runtime,
             limits: ScopeLimits::default(),
             auth_limits: AuthLimits::default(),
@@ -63,6 +66,14 @@ impl ScopeBuilder {
             path_source: Arc::new(NoRoutes),
             pad_policy: None,
         }
+    }
+
+    /// Configures the pairwise [`PskProvider`] for `Noise_IKpsk1` (v2) handshakes
+    /// (default: [`NoPsk`], fail-closed).
+    #[must_use]
+    pub fn with_psk_provider(mut self, psk_provider: Arc<dyn PskProvider>) -> Self {
+        self.psk_provider = psk_provider;
+        self
     }
 
     /// Configures the verifier [`Authorizer`] (default: [`DenyAllAuthorizer`]).
@@ -158,6 +169,7 @@ impl ScopeBuilder {
     pub fn build(self) -> Arc<ScopeInstance> {
         let core = ScopeCore::new(
             self.keypair,
+            self.psk_provider,
             self.runtime,
             self.limits,
             self.auth_limits,

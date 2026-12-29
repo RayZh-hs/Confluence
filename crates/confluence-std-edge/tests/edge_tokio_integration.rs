@@ -259,13 +259,13 @@ mod tokio_edge_tests {
         cred: Option<&str>,
     ) -> (Arc<ScopeInstance>, Arc<ScopeInstance>, Arc<Node>) {
         let paths = MapPathSource::new();
-        let mut ob = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let mut ob = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_path_source(Arc::clone(&paths) as Arc<dyn PathSource>);
         if let Some(c) = cred {
             ob = ob.with_credentials(Arc::new(StaticCred(c.to_owned())));
         }
         let origin = ob.build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), rt.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), rt.clone())
             .with_authorizer(authorizer)
             .build();
         let node = Node::builder(rt.clone()).build();
@@ -606,7 +606,7 @@ mod tokio_edge_tests {
                 dest_kp.scope_kid(),
                 Arc::clone(rt.wall_clock()),
             )
-            .with_issuer(ca_issuer.verifying_key())
+            .with_issuer(ca_issuer.derive_verifier_key(dest_kp.scope_kid()))
             .unwrap();
             let orig_kp = ScopeKeypair::generate();
             let now_secs = rt.wall_time_ms() / 1_000;
@@ -634,11 +634,11 @@ mod tokio_edge_tests {
             }
 
             let paths = MapPathSource::new();
-            let ca_orig = ScopeInstance::builder(orig_kp, rt.clone())
+            let ca_orig = confluence_core::testing::test_scope_builder(orig_kp, rt.clone())
                 .with_path_source(Arc::clone(&paths) as Arc<dyn PathSource>)
                 .with_credentials(Arc::new(FixedTokCred(tok.to_credential().unwrap())))
                 .build();
-            let ca_dest = ScopeInstance::builder(dest_kp, rt.clone())
+            let ca_dest = confluence_core::testing::test_scope_builder(dest_kp, rt.clone())
                 .with_authorizer(Arc::new(ca_auth))
                 .build();
             let ca_node = Node::builder(rt.clone()).build();

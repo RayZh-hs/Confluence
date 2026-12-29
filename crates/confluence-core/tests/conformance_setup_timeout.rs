@@ -779,11 +779,11 @@ fn pr0011_builder_clamping_default_and_debug() {
     let tr = TestRuntime::new();
 
     // Default = 3 s
-    let s_default = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+    let s_default = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     assert_eq!(s_default.setup_timeout(), SETUP_TIMEOUT);
 
     // Below minimum -> clamped to 1 s
-    let b_low = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let b_low = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::from_millis(100));
     let dbg_low = format!("{b_low:?}");
     assert!(
@@ -793,19 +793,19 @@ fn pr0011_builder_clamping_default_and_debug() {
     assert!(dbg_low.contains("100ms"), "Debug must format configured duration: {dbg_low}");
     assert_eq!(b_low.build().setup_timeout(), MIN_SETUP_TIMEOUT);
 
-    let s_zero = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let s_zero = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::ZERO)
         .build();
     assert_eq!(s_zero.setup_timeout(), MIN_SETUP_TIMEOUT);
 
     // Above maximum -> clamped to 15 s
-    let s_high = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let s_high = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::from_secs(60))
         .build();
     assert_eq!(s_high.setup_timeout(), MAX_SETUP_TIMEOUT);
 
     // In-range -> preserved
-    let s_mid = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let s_mid = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::from_secs(10))
         .build();
     assert_eq!(s_mid.setup_timeout(), Duration::from_secs(10));
@@ -830,10 +830,10 @@ fn pr0011_resolves_auth_timeout_contradiction_direct_and_multihop() {
         // Stream
         {
             let tr = TestRuntime::new();
-            let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_setup_timeout(setup_timeout)
                 .build();
-            let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_auth_limits(auth_limits)
                 .with_setup_timeout(setup_timeout)
                 .with_authorizer(DelayedAuthorizer::new(
@@ -881,10 +881,10 @@ fn pr0011_resolves_auth_timeout_contradiction_direct_and_multihop() {
         // Datagram
         {
             let tr = TestRuntime::new();
-            let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_setup_timeout(setup_timeout)
                 .build();
-            let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_auth_limits(auth_limits)
                 .with_setup_timeout(setup_timeout)
                 .with_authorizer(DelayedAuthorizer::new(
@@ -931,11 +931,11 @@ fn pr0011_resolves_auth_timeout_contradiction_direct_and_multihop() {
     // Succeeds cleanly with setup_timeout = 12 s on BOTH Stream and Datagram!
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(12))
             .build();
         let make_verifier = || {
-            ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_auth_limits(auth_limits)
                 .with_setup_timeout(Duration::from_secs(12))
                 .with_authorizer(DelayedAuthorizer::new(
@@ -1049,11 +1049,11 @@ fn pr0011_category_i_extended_and_tightened_deadlines() {
             delay: Duration::from_secs(5),
             path,
         });
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .with_path_source(ps)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 
@@ -1102,14 +1102,14 @@ fn pr0011_category_i_extended_and_tightened_deadlines() {
     //     on BOTH Stream and Datagram with setup_timeout = 10 s (vs failing at default 3 s).
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -1221,10 +1221,10 @@ fn pr0011_category_i_extended_and_tightened_deadlines() {
     //     Datagram CookieRetryCache Binding + OutboundPortHold at exact 1 s (and 10 s when extended).
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(1))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -1284,14 +1284,14 @@ fn pr0011_category_i_extended_and_tightened_deadlines() {
     // 3D: Multi-hop Datagram CookieRetryCache + hold_for_cookie_retry scales to 1 s AND 10 s!
     for hold_timeout in [Duration::from_secs(1), Duration::from_secs(10)] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(hold_timeout)
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(hold_timeout)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(hold_timeout)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -1338,10 +1338,10 @@ fn pr0011_category_i_extended_and_tightened_deadlines() {
 #[test]
 fn pr0011_unified_post_confirm_stream_destination_budget() {
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::from_secs(10))
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(Duration::from_secs(4))
         .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
         .build();
@@ -1433,14 +1433,14 @@ fn pr0011_stream_splice_partial_setup_ok_non_corruption() {
 
     for mode in [Mode::Timeout, Mode::IoError, Mode::Shutdown] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(4))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(Duration::from_secs(10))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -1551,8 +1551,8 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
 
     // 6A: stream/mod.rs admit_endpoint Denied -> Origin receives CoreError::Denied via SETUP_ERR.
     {
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(DenyAllAuth))
             .build();
         let (c, l, _) = memory_stream_channel(16_384);
@@ -1575,11 +1575,11 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
 
     // 6B: stream/splice.rs Transit handler.open TargetUnreachable -> HopRejected(0, TargetUnreachable).
     {
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let (c0, l0, _) = memory_stream_channel(16_384);
         let (c1, _l1, _) = memory_stream_channel(16_384);
         origin.register_stream_carrier("to_h0", c0).unwrap();
@@ -1610,8 +1610,8 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
 
     // 6C: stream/serve.rs Destination handler.open TargetRefused -> Origin gets TargetRefused.
     {
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let (c, l, _) = memory_stream_channel(16_384);
@@ -1636,8 +1636,8 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
 
     // 6D: datagram/serve.rs Destination handler.open TargetRefused -> Origin receives e2e::DG_CLOSE(TargetRefused).
     {
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
         let ch = shared_dg_channel(1_500);
@@ -1671,11 +1671,11 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
 
     // 6E: datagram/inbound.rs Transit admit_transit Denied -> Origin receives HopRejected(0, Denied).
     {
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(DenyAllAuth))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
         let c0 = shared_dg_channel(1_500);
         let c1 = shared_dg_channel(1_500);
         origin.register_datagram_carrier("to_h0", c0.carrier).unwrap();
@@ -1699,7 +1699,7 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
     //     still delivers authenticated hop::ST_CLOSE(Denied) to peer!
     {
         let origin_kp = ScopeKeypair::generate();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_authorizer(Arc::new(TrafficGateAuthorizer {
                 ttl: Duration::from_secs(60),
                 gate: Arc::new(CloseStreamGate(CoreError::Denied)),
@@ -1712,8 +1712,10 @@ fn pr0011_non_shutdown_best_effort_error_notifications_preserved() {
         tr.drive_until_idle();
 
         let cookies = HashMap::new();
+        let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key());
         let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin_kp,
+            psk_provider: &origin_psks,
             plane: Plane::Stream,
             origin_local_mtu: 16_384,
             min_mtu: 20,
@@ -1780,10 +1782,10 @@ fn pr0011_category_ii_fixed_3s_isolation() {
     //     ScopeInstance::accept_stream AND Node::accept_stream even with setup_timeout = 15 s!
     {
         let tr = TestRuntime::new();
-        let standalone = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let standalone = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let mounted = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let mounted = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
         let node = Node::builder(tr.runtime.clone()).build();
@@ -1829,8 +1831,10 @@ fn pr0011_category_ii_fixed_3s_isolation() {
             })
             .collect();
         let cookies = HashMap::new();
+        let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin.public_key());
         let (_st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin,
+            psk_provider: &origin_psks,
             plane: Plane::Datagram,
             origin_local_mtu: 1_200,
             min_mtu: 1_152,
@@ -1900,10 +1904,10 @@ fn pr0011_active_draining_stream_dest_st_renew_preserved_across_shutdown_with_sa
         renewal_calls: Arc::clone(&renewal_calls),
     });
 
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(MAX_SETUP_TIMEOUT)
         .build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
         .with_setup_timeout(MAX_SETUP_TIMEOUT)
         .with_auth_limits(AuthLimits {
             auth_concurrency: 2,
@@ -2082,10 +2086,10 @@ fn pr0011_0ms_shutdown_drain_verifier_admission_stream_and_datagram() {
             let tr = TestRuntime::new();
             let delayed_auth =
                 DelayedAuthorizer::new(tr.clock.clone(), MAX_AUTH_TIMEOUT, Duration::from_secs(60));
-            let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_setup_timeout(MAX_SETUP_TIMEOUT)
                 .build();
-            let verifier = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            let verifier = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_setup_timeout(MAX_SETUP_TIMEOUT)
                 .with_auth_limits(auth_limits)
                 .with_authorizer(Arc::clone(&delayed_auth) as Arc<dyn Authorizer>)
@@ -2219,7 +2223,7 @@ fn pr0011_0ms_shutdown_drain_originator_phases() {
     // 10A: Stalled CredentialProvider (both Stream and Datagram).
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_auth_limits(AuthLimits {
                 auth_timeout: MAX_AUTH_TIMEOUT,
@@ -2268,7 +2272,7 @@ fn pr0011_0ms_shutdown_drain_originator_phases() {
     // 10B: Stalled carrier.dial_stream / carrier.open_link.
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
         origin
@@ -2311,7 +2315,7 @@ fn pr0011_0ms_shutdown_drain_originator_phases() {
     // 10C: Stalled setup reply wait (read_setup_reply / replies.next_reply).
     for plane in [Plane::Stream, Plane::Datagram] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
         let (cs, _ls_never_polled, _) = memory_stream_channel(16_384);
@@ -2354,10 +2358,10 @@ fn pr0011_0ms_shutdown_drain_originator_phases() {
     // 10D: StagedStream::confirm (stalled awaiting OPEN_OK) & StagedDatagram::confirm (stalled link).
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2391,10 +2395,10 @@ fn pr0011_0ms_shutdown_drain_originator_phases() {
     }
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2461,8 +2465,8 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
     // 11A: Stream Destination stalled in write_frame(SETUP_OK) with AlwaysStall writer.
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2493,7 +2497,7 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
     {
         let tr = TestRuntime::new();
         let origin_kp = ScopeKeypair::generate();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(TrafficGateAuthorizer {
                 ttl: Duration::from_secs(60),
@@ -2515,8 +2519,10 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
         tr.drive_until_idle();
 
         let cookies = HashMap::new();
+        let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key());
         let (st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin_kp,
+            psk_provider: &origin_psks,
             plane: Plane::Stream,
             origin_local_mtu: 16_384,
             min_mtu: 20,
@@ -2566,10 +2572,10 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
     // 11C: Stream Destination stalled in handler.open AND in OPEN_OK write (both with stalled writers!).
     for stall_in_open in [true, false] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2614,10 +2620,10 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
     // 11D: Stream Transit stalled in handler.open AND downstream reply wait (both with AlwaysStall left_w).
     for stall_in_open in [true, false] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2668,8 +2674,8 @@ fn pr0011_0ms_shutdown_drain_stream_dest_and_transit_including_stalled_writers()
     //      cancels immediately on `begin_shutdown()` in 0 ms!
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(DenyAllAuth))
             .build();
@@ -2713,10 +2719,10 @@ fn pr0011_0ms_shutdown_drain_datagram_dest_and_transit_including_stalled_writers
     //      with stalled carrier links -> 0 ms drain (synchronous send_now on post-SETUP_OK)!
     for stage in 0..3u8 {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2808,10 +2814,10 @@ fn pr0011_0ms_shutdown_drain_datagram_dest_and_transit_including_stalled_writers
         DgTransitCase::Mid50msSetupCookie,
     ] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2861,11 +2867,11 @@ fn pr0011_0ms_shutdown_drain_datagram_dest_and_transit_including_stalled_writers
 
         let dest = match case {
             DgTransitCase::Mid50msSetupErr => {
-                ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+                confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                     .with_authorizer(Arc::new(DenyAllAuth))
                     .build()
             }
-            _ => ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+            _ => confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
                 .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
                 .build(),
         };
@@ -2919,14 +2925,14 @@ fn pr0011_0ms_shutdown_drain_datagram_dest_and_transit_including_stalled_writers
     // 12C: Post-SETUP_COOKIE hold_for_cookie_retry (15 s) releases outbound port in 0 ms on begin_shutdown().
     {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -2972,14 +2978,14 @@ fn pr0011_0ms_shutdown_drain_datagram_dest_and_transit_including_stalled_writers
 fn pr0011_scope_instance_drop_without_begin_shutdown_releases_cookie_retry_hold_in_0ms() {
     for consume_retry in [false, true] {
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .build();
-        let hop0 = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let hop0 = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let dest = confluence_core::testing::test_scope_builder(ScopeKeypair::generate(), tr.runtime.clone())
             .with_setup_timeout(MAX_SETUP_TIMEOUT)
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
@@ -3042,9 +3048,11 @@ fn pr0011_scope_instance_drop_without_begin_shutdown_releases_cookie_retry_hold_
             // caches `Binding` in `CookieRetryCache` AND spawns `hold_for_cookie_retry` (15 s),
             // and Origin NEVER retries!
             let origin_kp = ScopeKeypair::generate();
+            let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key());
             let cookies = HashMap::new();
             let (_st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
                 local: &origin_kp,
+                psk_provider: &origin_psks,
                 plane: Plane::Datagram,
                 origin_local_mtu: 1_500,
                 min_mtu: 1_200,

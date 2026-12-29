@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+use confluence_core::auth::{PresharedKey, PskProvider};
 use confluence_core::channel::{
     ChannelCaps, DatagramCarrier, DatagramLink, DatagramListener, IntoStreamHalves, PadFrameKind,
     PadPolicy, StreamCarrier, StreamListener, StreamRead, StreamReadExt, StreamWrite,
@@ -105,9 +106,10 @@ const _: () = {
     assert!((NOISE_LINK_MAX_STREAM_PLAINTEXT >> 8) < EXT_PAD_OPCODE as usize);
 };
 
-const LINK_PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-link-v1";
+const LINK_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk1_25519_ChaChaPoly_BLAKE3+confluence-link-v2";
 const MAC1_DERIVE_CONTEXT: &str = "confluence-link-v1-mac1";
 const LABEL_CK: &[u8] = b"confluence-link-v1 ck";
+const LABEL_PSK_HASH: &[u8] = b"confluence-link-v2 psk hash";
 const LABEL_K: &[u8] = b"confluence-link-v1 k";
 const LABEL_I2R: &[u8] = b"confluence-link-v1 i2r";
 const LABEL_R2I: &[u8] = b"confluence-link-v1 r2i";
@@ -481,6 +483,20 @@ impl NoiseState {
         Ok(())
     }
 
+    fn mix_key_and_hash(&mut self, psk: &PresharedKey) -> Result<(), CoreError> {
+        let raw = psk.as_bytes();
+        if bool::from(raw.ct_eq(&[0u8; 32])) {
+            return Err(CoreError::Authentication);
+        }
+        let prk = Zeroizing::new(*blake3::keyed_hash(&self.ck, raw).as_bytes());
+        self.ck = *blake3::keyed_hash(&prk, LABEL_CK).as_bytes();
+        let temp_h = Zeroizing::new(*blake3::keyed_hash(&prk, LABEL_PSK_HASH).as_bytes());
+        self.k = *blake3::keyed_hash(&prk, LABEL_K).as_bytes();
+        self.mix_hash(&*temp_h);
+        self.n = 0;
+        Ok(())
+    }
+
     fn encrypt_into(&mut self, pt: &[u8], out_ct: &mut [u8]) -> Result<[u8; TAG_LEN], CoreError> {
         let seq = take_seq(&mut self.n)?;
         out_ct.copy_from_slice(pt);
@@ -550,6 +566,7 @@ impl InitiatorHandshake {
     fn start(
         local: &LinkKeypair,
         responder_pk: PublicKey,
+        psk: &PresharedKey,
     ) -> Result<(Self, [u8; HS_INIT_WIRE_LEN]), CoreError> {
         let mut state = NoiseState::initialize(&responder_pk);
         let ephemeral = StaticSecret::random_from_rng(OsRng);
@@ -571,6 +588,7 @@ impl InitiatorHandshake {
 
         let ss = local.dh(responder_pk.as_bytes());
         state.mix_key(ss)?;
+        state.mix_key_and_hash(psk)?;
 
         let mut payload = Zeroizing::new([0u8; HS_PAYLOAD_LEN]);
         let hint_sid = random_nonzero_sid(None);
@@ -633,6 +651,7 @@ impl InitiatorHandshake {
 fn respond_handshake(
     local: &LinkKeypair,
     policy: &PeerKeyPolicy,
+    psk_provider: &dyn PskProvider,
     init_wire: &[u8],
 ) -> Result<(PublicKey, LinkSessionKeys, [u8; HS_RESP_WIRE_LEN]), CoreError> {
     let mac1_key = Zeroizing::new(derive_mac1_key(&local.public_key()));
@@ -660,6 +679,11 @@ fn respond_handshake(
 
     let ss = local.dh(&peer_pk_bytes);
     state.mix_key(ss)?;
+
+    let psk = psk_provider
+        .psk_for(&peer_pk)
+        .ok_or(CoreError::Authentication)?;
+    state.mix_key_and_hash(&psk)?;
 
     let mut tag_pl = [0u8; TAG_LEN];
     tag_pl.copy_from_slice(&init_wire[101..117]);
@@ -789,6 +813,7 @@ struct ResponderRehandshaker {
     local_key: LinkKeypair,
     mac1_key: Zeroizing<[u8; 32]>,
     policy: PeerKeyPolicy,
+    psk_provider: Arc<dyn PskProvider>,
     replay_cache: Arc<Mutex<HsInitReplayCache>>,
 }
 
@@ -1650,9 +1675,12 @@ impl<D: DatagramLink> DatagramLink for NoiseDatagramLink<D> {
                         if lock_unpoisoned(&resp_ctx.replay_cache).contains(&hash) {
                             continue;
                         }
-                        if let Ok((peer_pk, keys, resp_wire)) =
-                            respond_handshake(&resp_ctx.local_key, &resp_ctx.policy, payload)
-                        {
+                        if let Ok((peer_pk, keys, resp_wire)) = respond_handshake(
+                            &resp_ctx.local_key,
+                            &resp_ctx.policy,
+                            &*resp_ctx.psk_provider,
+                            payload,
+                        ) {
                             // Strictly require the reconnecting peer to authenticate with the
                             // exact same static key as the existing link.
                             if !bool::from(peer_pk.as_bytes().ct_eq(self.shared.peer_pk.as_bytes()))
@@ -1763,12 +1791,13 @@ impl<D: DatagramLink> Drop for ConnectingDgGuard<D> {
     }
 }
 
-/// Composable Seam 1 [`DatagramCarrier`] layering 1-RTT `Noise_IK` link encryption over any
+/// Composable Seam 1 [`DatagramCarrier`] layering 1-RTT `Noise_IKpsk1` link encryption over any
 /// inner [`DatagramCarrier`].
 pub struct NoiseLinkDatagramCarrier<C: DatagramCarrier> {
     inner: C,
     local_key: LinkKeypair,
     responder_pk: PublicKey,
+    psk: PresharedKey,
     config: NoiseLinkConfig,
     runtime: Runtime,
     pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
@@ -1782,6 +1811,7 @@ impl<C: DatagramCarrier + Clone> Clone for NoiseLinkDatagramCarrier<C> {
             inner: self.inner.clone(),
             local_key: self.local_key.clone(),
             responder_pk: self.responder_pk,
+            psk: self.psk.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
             pad_policy_override: self.pad_policy_override.clone(),
@@ -1792,12 +1822,14 @@ impl<C: DatagramCarrier + Clone> Clone for NoiseLinkDatagramCarrier<C> {
 }
 
 impl<C: DatagramCarrier> NoiseLinkDatagramCarrier<C> {
-    /// Wraps `inner` with `Noise_IK` Datagram encryption authenticated to `responder_pk`.
+    /// Wraps `inner` with `Noise_IKpsk1` Datagram encryption authenticated to `responder_pk`
+    /// using pairwise `psk`.
     #[must_use]
     pub fn new(
         inner: C,
         local_key: LinkKeypair,
         responder_pk: PublicKey,
+        psk: PresharedKey,
         config: NoiseLinkConfig,
         runtime: Runtime,
     ) -> Self {
@@ -1805,6 +1837,7 @@ impl<C: DatagramCarrier> NoiseLinkDatagramCarrier<C> {
             inner,
             local_key,
             responder_pk,
+            psk,
             config: config.clamped(),
             runtime,
             pad_policy_override: None,
@@ -1865,11 +1898,12 @@ async fn perform_dg_initiator_handshake<D: DatagramLink>(
     inner: &D,
     local_key: &LinkKeypair,
     responder_pk: PublicKey,
+    psk: &PresharedKey,
     config: NoiseLinkConfig,
     clock: &dyn Clock,
     ext_pad: Option<&ExtPadPolicy>,
 ) -> Result<LinkSessionKeys, CoreError> {
-    let (hs, init_wire) = InitiatorHandshake::start(local_key, responder_pk)?;
+    let (hs, init_wire) = InitiatorHandshake::start(local_key, responder_pk, psk)?;
     let init_pkt = maybe_wrap_dg_control(
         PacketBuf::from_payload(&init_wire),
         ext_pad,
@@ -2006,6 +2040,7 @@ impl<C: DatagramCarrier> DatagramCarrier for NoiseLinkDatagramCarrier<C> {
                 &inner_link,
                 &self.local_key,
                 self.responder_pk,
+                &self.psk,
                 self.config,
                 self.runtime.clock.as_ref(),
                 self.ext_pad.as_ref(),
@@ -2053,6 +2088,7 @@ struct DgListenerShared<L: DatagramListener> {
     inner: Arc<L>,
     local_key: LinkKeypair,
     policy: PeerKeyPolicy,
+    psk_provider: Arc<dyn PskProvider>,
     config: NoiseLinkConfig,
     runtime: Runtime,
     pad_policy_override: SharedPadPolicyOverride,
@@ -2071,7 +2107,7 @@ impl<L: DatagramListener> Drop for DgListenerShared<L> {
     }
 }
 
-/// Composable Seam 1 [`DatagramListener`] terminating inbound `Noise_IK` Datagram handshakes.
+/// Composable Seam 1 [`DatagramListener`] terminating inbound `Noise_IKpsk1` Datagram handshakes.
 pub struct NoiseLinkDatagramListener<L: DatagramListener> {
     shared: Arc<DgListenerShared<L>>,
 }
@@ -2085,12 +2121,13 @@ impl<L: DatagramListener> Clone for NoiseLinkDatagramListener<L> {
 }
 
 impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
-    /// Wraps `inner` with a `Noise_IK` Datagram handshake listener driven on `runtime`.
+    /// Wraps `inner` with a `Noise_IKpsk1` Datagram handshake listener driven on `runtime`.
     #[must_use]
     pub fn new(
         inner: L,
         local_key: LinkKeypair,
         policy: PeerKeyPolicy,
+        psk_provider: Arc<dyn PskProvider>,
         config: NoiseLinkConfig,
         runtime: Runtime,
     ) -> Self {
@@ -2100,6 +2137,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 inner: Arc::new(inner),
                 local_key,
                 policy,
+                psk_provider,
                 config,
                 runtime,
                 pad_policy_override: Arc::new(Mutex::new(None)),
@@ -2155,6 +2193,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
         let inner = Arc::clone(&self.shared.inner);
         let local_key = self.shared.local_key.clone();
         let policy = self.shared.policy.clone();
+        let psk_provider = Arc::clone(&self.shared.psk_provider);
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
         let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
@@ -2217,6 +2256,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                 let local_key_t = local_key.clone();
                 let mac1_key_t = mac1_key.clone();
                 let policy_t = policy.clone();
+                let psk_provider_t = Arc::clone(&psk_provider);
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
                 let replay_cache_t = Arc::clone(&replay_cache);
@@ -2244,9 +2284,12 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                                     if lock_unpoisoned(&replay_cache_t).contains(&init_hash) {
                                         continue;
                                     }
-                                    if let Ok((peer_pk, keys, resp_wire)) =
-                                        respond_handshake(&local_key_t, &policy_t, wire)
-                                    {
+                                    if let Ok((peer_pk, keys, resp_wire)) = respond_handshake(
+                                        &local_key_t,
+                                        &policy_t,
+                                        &*psk_provider_t,
+                                        wire,
+                                    ) {
                                         if !lock_unpoisoned(&replay_cache_t)
                                             .insert_if_absent(init_hash)
                                         {
@@ -2274,6 +2317,7 @@ impl<L: DatagramListener> NoiseLinkDatagramListener<L> {
                                 local_key: local_key_t,
                                 mac1_key: mac1_key_t,
                                 policy: policy_t,
+                                psk_provider: psk_provider_t,
                                 replay_cache: replay_cache_t,
                             };
                             let noise_link = NoiseDatagramLink::from_keys(
@@ -2820,12 +2864,13 @@ impl<S: IntoStreamHalves> fmt::Debug for NoiseStream<S> {
     }
 }
 
-/// Composable Seam 1 [`StreamCarrier`] layering `Noise_IK` link encryption over any inner
+/// Composable Seam 1 [`StreamCarrier`] layering `Noise_IKpsk1` link encryption over any inner
 /// [`StreamCarrier`].
 pub struct NoiseLinkStreamCarrier<C: StreamCarrier> {
     inner: C,
     local_key: LinkKeypair,
     responder_pk: PublicKey,
+    psk: PresharedKey,
     config: NoiseLinkConfig,
     runtime: Runtime,
     pad_policy_override: Option<Option<Arc<dyn PadPolicy>>>,
@@ -2838,6 +2883,7 @@ impl<C: StreamCarrier + Clone> Clone for NoiseLinkStreamCarrier<C> {
             inner: self.inner.clone(),
             local_key: self.local_key.clone(),
             responder_pk: self.responder_pk,
+            psk: self.psk.clone(),
             config: self.config,
             runtime: self.runtime.clone(),
             pad_policy_override: self.pad_policy_override.clone(),
@@ -2847,12 +2893,14 @@ impl<C: StreamCarrier + Clone> Clone for NoiseLinkStreamCarrier<C> {
 }
 
 impl<C: StreamCarrier> NoiseLinkStreamCarrier<C> {
-    /// Wraps `inner` with `Noise_IK` Stream encryption authenticated to `responder_pk`.
+    /// Wraps `inner` with `Noise_IKpsk1` Stream encryption authenticated to `responder_pk`
+    /// using pairwise `psk`.
     #[must_use]
     pub fn new(
         inner: C,
         local_key: LinkKeypair,
         responder_pk: PublicKey,
+        psk: PresharedKey,
         config: NoiseLinkConfig,
         runtime: Runtime,
     ) -> Self {
@@ -2860,6 +2908,7 @@ impl<C: StreamCarrier> NoiseLinkStreamCarrier<C> {
             inner,
             local_key,
             responder_pk,
+            psk,
             config: config.clamped(),
             runtime,
             pad_policy_override: None,
@@ -2919,7 +2968,8 @@ impl<C: StreamCarrier> StreamCarrier for NoiseLinkStreamCarrier<C> {
         };
         let (mut rd, mut wr) = raw.into_halves();
 
-        let (hs, init_wire) = InitiatorHandshake::start(&self.local_key, self.responder_pk)?;
+        let (hs, init_wire) =
+            InitiatorHandshake::start(&self.local_key, self.responder_pk, &self.psk)?;
         let hs_pad_len = self
             .ext_pad
             .as_ref()
@@ -2972,6 +3022,7 @@ struct StreamListenerShared<L: StreamListener> {
     inner: Arc<L>,
     local_key: LinkKeypair,
     policy: PeerKeyPolicy,
+    psk_provider: Arc<dyn PskProvider>,
     config: NoiseLinkConfig,
     runtime: Runtime,
     pad_policy_override: SharedPadPolicyOverride,
@@ -2990,7 +3041,7 @@ impl<L: StreamListener> Drop for StreamListenerShared<L> {
     }
 }
 
-/// Composable Seam 1 [`StreamListener`] terminating inbound `Noise_IK` Stream handshakes.
+/// Composable Seam 1 [`StreamListener`] terminating inbound `Noise_IKpsk1` Stream handshakes.
 pub struct NoiseLinkStreamListener<L: StreamListener> {
     shared: Arc<StreamListenerShared<L>>,
 }
@@ -3004,12 +3055,13 @@ impl<L: StreamListener> Clone for NoiseLinkStreamListener<L> {
 }
 
 impl<L: StreamListener> NoiseLinkStreamListener<L> {
-    /// Wraps `inner` with a `Noise_IK` Stream handshake listener driven on `runtime`.
+    /// Wraps `inner` with a `Noise_IKpsk1` Stream handshake listener driven on `runtime`.
     #[must_use]
     pub fn new(
         inner: L,
         local_key: LinkKeypair,
         policy: PeerKeyPolicy,
+        psk_provider: Arc<dyn PskProvider>,
         config: NoiseLinkConfig,
         runtime: Runtime,
     ) -> Self {
@@ -3019,6 +3071,7 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 inner: Arc::new(inner),
                 local_key,
                 policy,
+                psk_provider,
                 config,
                 runtime,
                 pad_policy_override: Arc::new(Mutex::new(None)),
@@ -3067,6 +3120,7 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
         let inner = Arc::clone(&self.shared.inner);
         let local_key = self.shared.local_key.clone();
         let policy = self.shared.policy.clone();
+        let psk_provider = Arc::clone(&self.shared.psk_provider);
         let config = self.shared.config;
         let runtime = self.shared.runtime.clone();
         let pad_policy_override = Arc::clone(&self.shared.pad_policy_override);
@@ -3129,6 +3183,7 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                 let local_key_t = local_key.clone();
                 let mac1_key_t = mac1_key.clone();
                 let policy_t = policy.clone();
+                let psk_provider_t = Arc::clone(&psk_provider);
                 let clock_t = Arc::clone(&runtime.clock);
                 let ready_t = Arc::clone(&ready);
                 let replay_cache_t = Arc::clone(&replay_cache);
@@ -3161,8 +3216,12 @@ impl<L: StreamListener> NoiseLinkStreamListener<L> {
                             if lock_unpoisoned(&replay_cache_t).contains(&init_hash) {
                                 return Err(CoreError::Authentication);
                             }
-                            let (peer_pk, keys, resp_wire) =
-                                respond_handshake(&local_key_t, &policy_t, &init_wire)?;
+                            let (peer_pk, keys, resp_wire) = respond_handshake(
+                                &local_key_t,
+                                &policy_t,
+                                &*psk_provider_t,
+                                &init_wire,
+                            )?;
                             if !lock_unpoisoned(&replay_cache_t).insert_if_absent(init_hash) {
                                 return Err(CoreError::Authentication);
                             }

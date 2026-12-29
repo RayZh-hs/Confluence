@@ -3334,7 +3334,7 @@ mod tests {
     use confluence_core::testing::{
         MemoryDatagramLink, MemoryDatagramPair, TestRuntime, memory_datagram_channel,
     };
-    use confluence_core::{ScopeInstance, ScopeKeypair};
+    use confluence_core::ScopeKeypair;
 
     struct AllowAllAuth;
     impl Authorizer for AllowAllAuth {
@@ -3415,7 +3415,7 @@ mod tests {
         let dest_kp = ScopeKeypair::generate();
         let dest_pk = dest_kp.public_key();
         let dest_node = Node::builder(tr.runtime.clone()).build();
-        let dest_scope = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+        let dest_scope = confluence_core::testing::test_scope_builder(dest_kp, tr.runtime.clone())
             .with_authorizer(Arc::new(AllowAllAuth))
             .build();
         dest_node.add_scope(Arc::clone(&dest_scope)).unwrap();
@@ -3436,9 +3436,12 @@ mod tests {
             .unwrap();
 
         let node = Node::builder(tr.runtime.clone()).build();
-        let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
-            .with_authorizer(Arc::new(AllowAllAuth))
-            .build();
+        let scope = confluence_core::testing::test_scope_builder(
+            ScopeKeypair::generate(),
+            tr.runtime.clone(),
+        )
+        .with_authorizer(Arc::new(AllowAllAuth))
+        .build();
         scope
             .register_datagram_carrier(
                 "shared",
@@ -3528,9 +3531,10 @@ mod tests {
         let server_kp = ScopeKeypair::generate();
         let server_pk = server_kp.public_key();
         let server_node = Node::builder(tr.runtime.clone()).build();
-        let server_scope = ScopeInstance::builder(server_kp, tr.runtime.clone())
-            .with_authorizer(Arc::new(AllowAllAuth))
-            .build();
+        let server_scope =
+            confluence_core::testing::test_scope_builder(server_kp, tr.runtime.clone())
+                .with_authorizer(Arc::new(AllowAllAuth))
+                .build();
         server_node.add_scope(Arc::clone(&server_scope)).unwrap();
         let _guard = server_scope
             .publish_datagram_endpoint(
@@ -3563,8 +3567,11 @@ mod tests {
             let pair = MemoryDatagramPair::pair(1500);
             tx.send(Arc::clone(&pair.b)).unwrap();
 
-            let client_scope =
-                ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
+            let client_scope = confluence_core::testing::test_scope_builder(
+                ScopeKeypair::generate(),
+                tr.runtime.clone(),
+            )
+            .build();
             client_scope
                 .register_datagram_carrier(
                     "mem",

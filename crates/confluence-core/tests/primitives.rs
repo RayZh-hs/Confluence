@@ -256,6 +256,9 @@ fn zero_alloc_invalid_mac1_and_unknown_scope_kid_rejection() {
     let origin = ScopeKeypair::generate();
     let dest = ScopeKeypair::generate();
     let other_scope = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin.public_key());
+    let dest_psks = confluence_core::testing::TestPairwisePsks::for_scope(dest.public_key());
+    let other_psks = confluence_core::testing::TestPairwisePsks::for_scope(other_scope.public_key());
     let t0 = MonotonicTime::ZERO;
     let wall = 1_700_000_000_000u64;
     let cid = Cid::from_parts(1, 12).unwrap();
@@ -263,6 +266,7 @@ fn zero_alloc_invalid_mac1_and_unknown_scope_kid_rejection() {
     let cookies = HashMap::new();
     let (_st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1232,
         min_mtu: 1152,
@@ -293,6 +297,7 @@ fn zero_alloc_invalid_mac1_and_unknown_scope_kid_rejection() {
         .collect();
     let (_st2, large_flight) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1200,
         min_mtu: 1152,
@@ -327,12 +332,12 @@ fn zero_alloc_invalid_mac1_and_unknown_scope_kid_rejection() {
     let (allocs, deallocs, ()) = measure_allocs(|| {
         // 1. Responder::authenticate on invalid mac1 -> BadMac.
         assert!(matches!(
-            Responder::authenticate(&dest, &replay, seg_bad_mac1.encrypted, &aad, t0, wall),
+            Responder::authenticate(&dest, &dest_psks, &replay, seg_bad_mac1.encrypted, &aad, t0, wall),
             Err(CoreError::BadMac)
         ));
         // 2. Responder::authenticate on unknown ScopeKid -> BadMac.
         assert!(matches!(
-            Responder::authenticate(&other_scope, &replay, seg_valid.encrypted, &aad, t0, wall),
+            Responder::authenticate(&other_scope, &other_psks, &replay, seg_valid.encrypted, &aad, t0, wall),
             Err(CoreError::BadMac)
         ));
         // 3. CookieProtector::verify_segment (both !under_load and under_load) -> Drop.
@@ -400,14 +405,18 @@ fn noise_ik_asymmetry_all_zero_dh_and_prefix_tail_bit_flips() {
     let origin = ScopeKeypair::generate();
     let hop0 = ScopeKeypair::generate();
     let dest = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin.public_key());
+    let hop0_psks = confluence_core::testing::TestPairwisePsks::for_scope(hop0.public_key());
+    let dest_psks = confluence_core::testing::TestPairwisePsks::for_scope(dest.public_key());
     let t0 = MonotonicTime::ZERO;
     let wall = 1_700_000_000_000u64;
 
     // Low-order all-zero X25519 public key MUST be rejected with Authentication.
     let zero_pk = PublicKey::from_bytes([0u8; 32]);
+    let dummy_psk = confluence_core::PresharedKey::generate();
     let pt = SetupPlaintext::encode(wall, "ep", &[]).unwrap();
     assert!(matches!(
-        Initiator::build_message1(&origin, zero_pk, &[0u8; 32], &pt, None),
+        Initiator::build_message1(&origin, zero_pk, &dummy_psk, &[0u8; 32], &pt, None),
         Err(CoreError::Authentication)
     ));
 
@@ -420,6 +429,7 @@ fn noise_ik_asymmetry_all_zero_dh_and_prefix_tail_bit_flips() {
     }];
     let (_st, flight) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin,
+        psk_provider: &origin_psks,
         plane: Plane::Stream,
         origin_local_mtu: 16_384,
         min_mtu: 20,
@@ -443,7 +453,7 @@ fn noise_ik_asymmetry_all_zero_dh_and_prefix_tail_bit_flips() {
             mutated_prefix[byte_idx] ^= 1u8 << bit;
             let bad_aad = compute_tail_aad(&mutated_prefix, seg.tail);
             assert!(matches!(
-                Responder::authenticate(&hop0, &replay, seg.encrypted, &bad_aad, t0, wall),
+                Responder::authenticate(&hop0, &hop0_psks, &replay, seg.encrypted, &bad_aad, t0, wall),
                 Err(CoreError::Authentication)
             ));
         }
@@ -455,7 +465,7 @@ fn noise_ik_asymmetry_all_zero_dh_and_prefix_tail_bit_flips() {
         mutated_tail[idx] ^= 0x01;
         let bad_aad = compute_tail_aad(seg.prefix_bytes, &mutated_tail);
         assert!(matches!(
-            Responder::authenticate(&hop0, &replay, seg.encrypted, &bad_aad, t0, wall),
+            Responder::authenticate(&hop0, &hop0_psks, &replay, seg.encrypted, &bad_aad, t0, wall),
             Err(CoreError::Authentication)
         ));
     }
@@ -463,15 +473,17 @@ fn noise_ik_asymmetry_all_zero_dh_and_prefix_tail_bit_flips() {
     // Genuine AAD succeeds and establishes asymmetric keys on Message 2.
     let aad = compute_tail_aad(seg.prefix_bytes, seg.tail);
     let (mut resp, _) =
-        Responder::authenticate(&hop0, &replay, seg.encrypted, &aad, t0, wall).unwrap();
+        Responder::authenticate(&hop0, &hop0_psks, &replay, seg.encrypted, &aad, t0, wall).unwrap();
     resp.commit(&replay, t0, wall).unwrap();
 
     // Verify independent Message 1 + Message 2 on dest.
+    let dest_pair_psk = origin_psks.psk_with(&dest.public_key());
     let (init_d, seg_d) =
-        Initiator::build_message1(&origin, dest.public_key(), &aad, &pt, None).unwrap();
+        Initiator::build_message1(&origin, dest.public_key(), &dest_pair_psk, &aad, &pt, None)
+            .unwrap();
     let replay_d = SetupReplay::new(t0);
     let (mut resp_d, _) =
-        Responder::authenticate(&dest, &replay_d, &seg_d, &aad, t0, wall).unwrap();
+        Responder::authenticate(&dest, &dest_psks, &replay_d, &seg_d, &aad, t0, wall).unwrap();
     resp_d.commit(&replay_d, t0, wall).unwrap();
     let (reply, resp_keys, _) = resp_d.build_message2(16_384, 60_000).unwrap();
     let (_, _, init_keys, _) = init_d.finish_message2(&reply).unwrap();
@@ -485,24 +497,31 @@ fn setup_replay_monotonic_wall_jump_two_phase_and_concurrent_race() {
     let rt = TestRuntime::new();
     let origin = ScopeKeypair::generate();
     let dest = ScopeKeypair::generate();
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(
+        origin.public_key(),
+        dest.public_key(),
+    );
+    let dest_psks = confluence_core::testing::TestPairwisePsks::for_scope(dest.public_key());
     let replay = Arc::new(SetupReplay::new(rt.clock.now()));
 
     let wall0 = rt.wall_clock.unix_millis();
     let pt = SetupPlaintext::encode(wall0, "ep", &[]).unwrap();
     let aad = [0x55u8; 32];
     let (_init, seg) =
-        Initiator::build_message1(&origin, dest.public_key(), &aad, &pt, None).unwrap();
+        Initiator::build_message1(&origin, dest.public_key(), &psk, &aad, &pt, None).unwrap();
 
     // Authenticate without committing (simulating Authorizer denial): MUST NOT consume replay slot!
     let (_resp_aborted, _) =
-        Responder::authenticate(&dest, &replay, &seg, &aad, rt.clock.now(), wall0).unwrap();
+        Responder::authenticate(&dest, &dest_psks, &replay, &seg, &aad, rt.clock.now(), wall0)
+            .unwrap();
     drop(_resp_aborted);
 
     // Concurrent commit race across 8 OS threads for the EXACT same E_i: exactly 1 winner!
     let mut responders = Vec::new();
     for _ in 0..8 {
         let (r, _) =
-            Responder::authenticate(&dest, &replay, &seg, &aad, rt.clock.now(), wall0).unwrap();
+            Responder::authenticate(&dest, &dest_psks, &replay, &seg, &aad, rt.clock.now(), wall0)
+                .unwrap();
         responders.push(r);
     }
 
@@ -529,7 +548,7 @@ fn setup_replay_monotonic_wall_jump_two_phase_and_concurrent_race() {
     // Backward wall-clock jump of 1 hour MUST NOT flush live replay entry!
     rt.wall_clock.step_back_ms(3_600_000);
     assert!(matches!(
-        Responder::authenticate(&dest, &replay, &seg, &aad, rt.clock.now(), wall0),
+        Responder::authenticate(&dest, &dest_psks, &replay, &seg, &aad, rt.clock.now(), wall0),
         Err(CoreError::Replay)
     ));
 }
@@ -556,14 +575,27 @@ fn replay_window_and_hop_key_tamper_resistance() {
     // HopKey tamper resistance across EVERY byte of setup_hop_ack (26 B) and setup_error (28 B).
     let origin = ScopeKeypair::generate();
     let dest = ScopeKeypair::generate();
+    let psk = confluence_core::testing::TestPairwisePsks::pair_psk(
+        origin.public_key(),
+        dest.public_key(),
+    );
+    let dest_psks = confluence_core::testing::TestPairwisePsks::for_scope(dest.public_key());
     let wall = 1_700_000_000_000u64;
     let pt = SetupPlaintext::encode(wall, "svc", &[]).unwrap();
     let (init, seg) =
-        Initiator::build_message1(&origin, dest.public_key(), &[0x11; 32], &pt, None).unwrap();
-    let replay = SetupReplay::new(MonotonicTime::ZERO);
-    let (resp, _) =
-        Responder::authenticate(&dest, &replay, &seg, &[0x11; 32], MonotonicTime::ZERO, wall)
+        Initiator::build_message1(&origin, dest.public_key(), &psk, &[0x11; 32], &pt, None)
             .unwrap();
+    let replay = SetupReplay::new(MonotonicTime::ZERO);
+    let (resp, _) = Responder::authenticate(
+        &dest,
+        &dest_psks,
+        &replay,
+        &seg,
+        &[0x11; 32],
+        MonotonicTime::ZERO,
+        wall,
+    )
+    .unwrap();
 
     let ack = resp.hop_key().seal_setup_hop_ack(1232, 45_000);
     assert_eq!(init.hop_key().open_setup_hop_ack(&ack), Ok((1232, 45_000)));
@@ -631,9 +663,11 @@ fn cookie_protector_rotation_and_hysteresis_conformance() {
 
     // Challenge -> unseal -> accept across 1 rotation -> reject after 2 rotations.
     protector.set_under_load(Some(true));
+    let psk = confluence_core::PresharedKey::generate();
     let pt = SetupPlaintext::encode(1_700_000_000_000, "ep", &[]).unwrap();
     let (init0, seg0) =
-        Initiator::build_message1(&origin, dest.public_key(), &[0x22; 32], &pt, None).unwrap();
+        Initiator::build_message1(&origin, dest.public_key(), &psk, &[0x22; 32], &pt, None)
+            .unwrap();
     let src = [0x12; 16];
     let challenge = match protector.verify_segment(&src, &seg0, false, clock.now()) {
         CookieDecision::Challenge(c) => c,
@@ -642,7 +676,7 @@ fn cookie_protector_rotation_and_hysteresis_conformance() {
     let cookie =
         unseal_cookie_challenge(&dest.public_key(), init0.sent_mac1(), &challenge).unwrap();
     let (_init1, seg1) =
-        Initiator::build_message1(&origin, dest.public_key(), &[0x22; 32], &pt, Some(&cookie))
+        Initiator::build_message1(&origin, dest.public_key(), &psk, &[0x22; 32], &pt, Some(&cookie))
             .unwrap();
     assert!(matches!(
         protector.verify_segment(&src, &seg1, true, clock.now()),
@@ -674,6 +708,7 @@ fn cookie_protector_rotation_and_hysteresis_conformance() {
 #[test]
 fn fragment_reassembler_enforces_16_active_max_setup_and_32_completed_caps() {
     let origin = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin.public_key());
     let dest = ScopeKeypair::generate();
     let hop_kps: Vec<ScopeKeypair> = (0..5).map(|_| ScopeKeypair::generate()).collect();
     let hops: Vec<HopFlightInput<'_>> = hop_kps
@@ -693,6 +728,7 @@ fn fragment_reassembler_enforces_16_active_max_setup_and_32_completed_caps() {
         let cid = Cid::from_parts(1, msg_id as u32).unwrap();
         let (_st, wire) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &origin,
+            psk_provider: &origin_psks,
             plane: Plane::Datagram,
             origin_local_mtu: 1200,
             min_mtu: 1152,
@@ -732,6 +768,7 @@ fn fragment_reassembler_enforces_16_active_max_setup_and_32_completed_caps() {
     let cid = Cid::from_parts(1, 1).unwrap();
     let (_st, wire) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1200,
         min_mtu: 1152,
@@ -767,6 +804,7 @@ fn fragment_reassembler_enforces_16_active_max_setup_and_32_completed_caps() {
 #[test]
 fn three_hop_setup_error_cookie_distance_and_wire_error_codes() {
     let origin = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin.public_key());
     let hop0 = ScopeKeypair::generate();
     let hop1 = ScopeKeypair::generate();
     let hop2 = ScopeKeypair::generate();
@@ -784,6 +822,7 @@ fn three_hop_setup_error_cookie_distance_and_wire_error_codes() {
 
     let (origin_st, flight0) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1500,
         min_mtu: DATAGRAM_MIN_MTU,
@@ -803,7 +842,9 @@ fn three_hop_setup_error_cookie_distance_and_wire_error_codes() {
         let seg = ParsedSegment::parse_full(&flight[8..]).unwrap();
         let aad = compute_tail_aad(seg.prefix_bytes, seg.tail);
         let replay = SetupReplay::new(t0);
-        let (resp, _) = Responder::authenticate(kp, &replay, seg.encrypted, &aad, t0, wall).unwrap();
+        let kp_psks = confluence_core::testing::TestPairwisePsks::for_scope(kp.public_key());
+        let (resp, _) =
+            Responder::authenticate(kp, &kp_psks, &replay, seg.encrypted, &aad, t0, wall).unwrap();
         let next_flight = HopSetupRewrite::rewrite_forward(hdr.max_mtu, 1400, 1300, out_cid, seg.tail);
         (resp, next_flight, hdr.upstream)
     };
@@ -846,7 +887,10 @@ fn three_hop_setup_error_cookie_distance_and_wire_error_codes() {
     // Finish full 3-hop SETUP_OK with distinct MTUs and spoofed reverse_mtu.
     let aad_d = compute_tail_aad(seg_d.prefix_bytes, seg_d.tail);
     let replay_d = SetupReplay::new(t0);
-    let (rd, _) = Responder::authenticate(&dest, &replay_d, seg_d.encrypted, &aad_d, t0, wall).unwrap();
+    let dest_psks = confluence_core::testing::TestPairwisePsks::for_scope(dest.public_key());
+    let (rd, _) =
+        Responder::authenticate(&dest, &dest_psks, &replay_d, seg_d.encrypted, &aad_d, t0, wall)
+            .unwrap();
     let (reply, _dk, _) = rd.build_message2(1240, 120_000).unwrap();
     let mut ok = SetupOkHeader {
         hop_acks: 0,
@@ -1218,6 +1262,8 @@ fn independent_noise_ik_transcript_verifies_tail_aad_before_target_pk() {
 
     let origin_secret = [0x11u8; 32];
     let dest_secret = [0x22u8; 32];
+    let psk_bytes = [0x33u8; 32];
+    let psk = confluence_core::PresharedKey::from_bytes(psk_bytes).unwrap();
     let origin = ScopeKeypair::from_secret_bytes(origin_secret);
     let dest = ScopeKeypair::from_secret_bytes(dest_secret);
     let tail_aad = *blake3::hash(b"exact-dispatch-prefix-and-tail").as_bytes();
@@ -1225,7 +1271,7 @@ fn independent_noise_ik_transcript_verifies_tail_aad_before_target_pk() {
     let pt = SetupPlaintext::encode(wall, "verify", b"secret").unwrap();
 
     let (_init, seg) =
-        Initiator::build_message1(&origin, dest.public_key(), &tail_aad, &pt, None).unwrap();
+        Initiator::build_message1(&origin, dest.public_key(), &psk, &tail_aad, &pt, None).unwrap();
 
     // Independently decrypt Message 1 directly from Section 4.4 formulas!
     let mix_hash = |h: &mut [u8; 32], data: &[u8]| {
@@ -1239,8 +1285,16 @@ fn independent_noise_ik_transcript_verifies_tail_aad_before_target_pk() {
         *ck = *blake3::keyed_hash(&prk, b"chaining key").as_bytes();
         *k = *blake3::keyed_hash(&prk, b"cipher key").as_bytes();
     };
+    let mix_key_and_hash = |ck: &mut [u8; 32], h: &mut [u8; 32], k: &mut [u8; 32], psk: &[u8; 32]| {
+        let prk = *blake3::keyed_hash(ck, psk).as_bytes();
+        *ck = *blake3::keyed_hash(&prk, b"chaining key").as_bytes();
+        let temp_h = *blake3::keyed_hash(&prk, b"psk hash").as_bytes();
+        *k = *blake3::keyed_hash(&prk, b"cipher key").as_bytes();
+        mix_hash(h, &temp_h);
+    };
 
-    let init_hash = *blake3::hash(b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-v1").as_bytes();
+    let init_hash =
+        *blake3::hash(b"Noise_IKpsk1_25519_ChaChaPoly_BLAKE3+confluence-v2").as_bytes();
     let mut ck = init_hash;
     let mut h = init_hash;
     let mut k = [0u8; 32];
@@ -1270,6 +1324,7 @@ fn independent_noise_ik_transcript_verifies_tail_aad_before_target_pk() {
     let s_i: [u8; 32] = dec_s.try_into().unwrap();
     let dh_ss = s_r.diffie_hellman(&XPk::from(s_i)).to_bytes();
     mix_key(&mut ck, &mut k, &dh_ss);
+    mix_key_and_hash(&mut ck, &mut h, &mut k, &psk_bytes);
 
     let ct_end = seg.len() - 32;
     let mut dec_pt = seg[88..ct_end].to_vec();
@@ -1836,8 +1891,17 @@ fn pr0008_zero_alloc_e2e_datagram_link_poll_queues_and_nested_sealing() {
     }
 
     let tr = TestRuntime::new();
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-    let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+    let origin_kp = ScopeKeypair::generate();
+    let dest_kp = ScopeKeypair::generate();
+    let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key()),
+        ))
+        .build();
+    let dest = ScopeInstance::builder(dest_kp.clone(), tr.runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::testing::TestPairwisePsks::for_scope(dest_kp.public_key()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let pair = MemoryDatagramPair::pair(1_500);
@@ -2085,11 +2149,13 @@ fn pr0011_zero_alloc_setup_timeout_accessor_and_precheck() {
         .build();
     let other_kp = ScopeKeypair::generate();
     let origin_kp = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key());
 
     // Build a valid flight for `scope` (corrupted mac1) and a flight for an unknown scope.
     let cookies = HashMap::new();
     let (_st1, mut bad_mac1) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin_kp,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1232,
         min_mtu: 1152,
@@ -2107,6 +2173,7 @@ fn pr0011_zero_alloc_setup_timeout_accessor_and_precheck() {
 
     let (_st2, unknown_scope) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin_kp,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1232,
         min_mtu: 1152,
@@ -2172,11 +2239,13 @@ fn pr0012_zero_alloc_dg_padded_precheck_route_cid_stacked_seal_open_and_pad_poli
     let tr = TestRuntime::new();
     let scope = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
     let origin_kp = ScopeKeypair::generate();
+    let origin_psks = confluence_core::testing::TestPairwisePsks::for_scope(origin_kp.public_key());
     let cookies = HashMap::new();
     let cid = Cid::from_parts(1, 42).unwrap();
 
     let (_st1, fwd_wire) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin_kp,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1400,
         min_mtu: 1152,
@@ -2213,6 +2282,7 @@ fn pr0012_zero_alloc_dg_padded_precheck_route_cid_stacked_seal_open_and_pad_poli
         .collect();
     let (_st_big, big_wire) = SetupFlightBuilder::build(&SetupFlightParams {
         local: &origin_kp,
+        psk_provider: &origin_psks,
         plane: Plane::Datagram,
         origin_local_mtu: 1200,
         min_mtu: 1152,

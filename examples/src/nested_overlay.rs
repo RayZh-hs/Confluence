@@ -126,9 +126,19 @@ impl DatagramLink for QueueLink {
 /// Runs an inner Trust Scope (`inner_a -> inner_b`) nested inside an outer Trust Scope
 /// (`outer_a -> outer_b`) on both Stream and Datagram planes.
 pub async fn run_nested_overlay(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    let inner_a_kp = ScopeKeypair::generate();
+    let inner_b_kp = ScopeKeypair::generate();
+    let outer_a_kp = ScopeKeypair::generate();
+    let outer_b_kp = ScopeKeypair::generate();
+    let inner_psk = confluence_core::PresharedKey::generate();
+    let outer_psk = confluence_core::PresharedKey::generate();
+
     // 1. Inner Destination Scope mounted on `inner_b_node`.
     let inner_b_node = Node::builder(runtime.clone()).build();
-    let inner_b_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let inner_b_scope = ScopeInstance::builder(inner_b_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(inner_a_kp.public_key(), inner_psk.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let inner_b_pk = inner_b_scope.public_key();
@@ -149,7 +159,10 @@ pub async fn run_nested_overlay(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
 
     // 2. Outer Destination Scope bridging outer sessions directly into `inner_b_node`!
     let outer_b_node = Node::builder(runtime.clone()).build();
-    let outer_b_scope = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone())
+    let outer_b_scope = ScopeInstance::builder(outer_b_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(outer_a_kp.public_key(), outer_psk.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     let outer_b_pk = outer_b_scope.public_key();
@@ -196,7 +209,11 @@ pub async fn run_nested_overlay(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
     let ob_udp_serve = out_udp.serve_on_node(Arc::clone(&outer_b_node));
 
     // 3. Outer Originator Scope.
-    let outer_a = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone()).build();
+    let outer_a = ScopeInstance::builder(outer_a_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(outer_b_pk, outer_psk),
+        ))
+        .build();
     outer_a
         .register_stream_carrier("tcp", TcpCarrier::with_defaults(Arc::clone(&runtime.clock)))?;
     let oa_udp = UdpSocketMux::bind(
@@ -211,7 +228,11 @@ pub async fn run_nested_overlay(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>), 
     outer_a.register_datagram_carrier("udp", oa_udp.clone())?;
 
     // 4. Inner Originator Scope registering `NestedStreamCarrier` + `NestedDatagramCarrier`.
-    let inner_a = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone()).build();
+    let inner_a = ScopeInstance::builder(inner_a_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(inner_b_pk, inner_psk),
+        ))
+        .build();
     let oa_st = Arc::clone(&outer_a);
     let tcp_loc = out_tcp_addr.to_string().into_bytes();
     let nested_st_carrier = NestedStreamCarrier::fixed(

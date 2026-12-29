@@ -878,6 +878,7 @@ async fn stage_stream_inner(
 
         let (origin_state, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &scope.keypair,
+            psk_provider: &*scope.psk_provider,
             plane: Plane::Stream,
             origin_local_mtu,
             min_mtu,
@@ -1138,6 +1139,7 @@ async fn stage_datagram_inner(
 
         let (origin_state, flight) = SetupFlightBuilder::build(&SetupFlightParams {
             local: &scope.keypair,
+            psk_provider: &*scope.psk_provider,
             plane: Plane::Datagram,
             origin_local_mtu,
             min_mtu,

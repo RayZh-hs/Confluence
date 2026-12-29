@@ -147,6 +147,12 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
     let b_core_kp = ScopeKeypair::generate();
     let b_pk = b_core_kp.public_key();
     let b_relay_kp = relay_keypair_from_scope(&b_core_kp)?;
+    let origin_kp = ScopeKeypair::generate();
+    let origin_pk = origin_kp.public_key();
+
+    let relay_reg_psk = confluence_core::PresharedKey::generate();
+    let core_psk_a_relay = confluence_core::PresharedKey::generate();
+    let core_psk_a_b = confluence_core::PresharedKey::generate();
 
     // Separate registration Authorizer on RelayServer!
     let reg_target = format!("relay/{}", b_pk.scope_kid());
@@ -162,6 +168,9 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
         .map_err(|_| CoreError::InvalidParameter)?;
 
     let relay_srv = RelayServer::builder(relay_srv_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(b_pk, relay_reg_psk.clone()),
+        ))
         .with_authorizer(reg_auth)
         .with_config(RelayServerConfig::default())
         .build()
@@ -170,6 +179,9 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
     // Relay Core Node + Scope publishing "relay/" prefix transit.
     let relay_node = Node::builder(runtime.clone()).build();
     let relay_scope = ScopeInstance::builder(relay_core_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, core_psk_a_relay.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     relay_node.add_scope(Arc::clone(&relay_scope))?;
@@ -208,6 +220,9 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
     // NAT-behind Destination B: zero inbound OS ports! Opens outbound presence only.
     let b_node = Node::builder(runtime.clone()).build();
     let b_scope = ScopeInstance::builder(b_core_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new().with_pair(origin_pk, core_psk_a_b.clone()),
+        ))
         .with_authorizer(Arc::new(AllowAll))
         .build();
     b_node.add_scope(Arc::clone(&b_scope))?;
@@ -249,6 +264,7 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
                 relay_tcp_addr.to_string().into_bytes(),
                 relay_pk,
                 b_relay_kp.clone_keypair(),
+                relay_reg_psk.clone(),
                 Arc::clone(&b_creds) as Arc<dyn confluence_core::auth::CredentialProvider>,
                 runtime.clone(),
             )
@@ -259,6 +275,7 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
                 relay_udp_addr.to_string().into_bytes(),
                 relay_pk,
                 b_relay_kp,
+                relay_reg_psk,
                 b_creds,
                 runtime.clone(),
             )
@@ -282,7 +299,13 @@ pub async fn run_passive_relay_nat(runtime: Runtime) -> Result<(Vec<u8>, Vec<u8>
     }
 
     // Originator A dials Destination B via "relay/<B.scope_kid()>"!
-    let origin = ScopeInstance::builder(ScopeKeypair::generate(), runtime.clone()).build();
+    let origin = ScopeInstance::builder(origin_kp, runtime.clone())
+        .with_psk_provider(Arc::new(
+            confluence_core::PskStore::new()
+                .with_pair(relay_pk, core_psk_a_relay)
+                .with_pair(b_pk, core_psk_a_b),
+        ))
+        .build();
     origin.register_stream_carrier("tcp", TcpCarrier::with_defaults(Arc::clone(&runtime.clock)))?;
     let a_udp = UdpSocketMux::bind(
         "127.0.0.1:0"

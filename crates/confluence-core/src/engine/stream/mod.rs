@@ -116,6 +116,7 @@ pub(crate) fn spawn_inbound_stream(
         let tail_aad = compute_tail_aad(&parsed.prefix_bytes[..parsed.prefix_len], &parsed.tail);
         let (responder, plaintext) = match Responder::authenticate(
             &scope.keypair,
+            &*scope.psk_provider,
             &scope.replay,
             base_seg,
             &tail_aad,

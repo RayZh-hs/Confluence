@@ -2763,8 +2763,18 @@ mod tests {
         use crate::testing::{TestRuntime, memory_stream_channel};
 
         let tr = TestRuntime::new();
-        let origin = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone()).build();
-        let dest = ScopeInstance::builder(ScopeKeypair::generate(), tr.runtime.clone())
+        let origin_kp = ScopeKeypair::generate();
+        let dest_kp = ScopeKeypair::generate();
+        let psk = crate::crypto::identity::PresharedKey::generate();
+        let origin = ScopeInstance::builder(origin_kp.clone(), tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                crate::seam::auth::PskStore::new().with_pair(dest_kp.public_key(), psk.clone()),
+            ))
+            .build();
+        let dest = ScopeInstance::builder(dest_kp, tr.runtime.clone())
+            .with_psk_provider(Arc::new(
+                crate::seam::auth::PskStore::new().with_pair(origin_kp.public_key(), psk),
+            ))
             .with_authorizer(Arc::new(AllowAll(Duration::from_secs(60))))
             .build();
 

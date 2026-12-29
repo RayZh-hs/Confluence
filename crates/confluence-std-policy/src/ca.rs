@@ -1,9 +1,10 @@
-//! 125-byte Ed25519 capability tokens (`CapabilityToken`, `TokenIssuer`, `CaAuthorizer`,
-//! `CapabilityClaims`).
+//! 93-byte per-verifier derived symmetric BLAKE3 MAC capability tokens (`CapabilityToken`,
+//! `TokenIssuer`, `VerifierKey`, `CaAuthorizer`, `CapabilityClaims`).
 //!
-//! Fits natively within Confluence Core's `CREDENTIAL_MAX = 128` byte credential budget while
-//! implicitly binding `verifier_scope_kid` and `subject_peer_pubkey` inside the signed transcript
-//! so leaked tokens cannot be replayed by another peer or against another Trust Scope.
+//! Fits natively within Confluence Core's `CREDENTIAL_MAX = 128` byte credential budget with zero
+//! asymmetric signature overhead while implicitly binding `verifier_scope_kid` and
+//! `subject_peer_pubkey` inside the MAC transcript and deriving a distinct [`VerifierKey`] per
+//! `verifier_scope_kid` so a compromised verifier cannot forge tokens for any other Trust Scope.
 
 use core::fmt;
 use core::time::Duration;
@@ -18,31 +19,36 @@ use confluence_core::auth::{
 use confluence_core::constants::MAX_WIRE_LEASE_TTL;
 use confluence_core::runtime::{BoxFuture, WallClock};
 use confluence_core::{Credential, Plane, PublicKey, ScopeKid, TargetRef, ValidatedName};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use parking_lot::RwLock;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::PolicyError;
 
 /// Exact canonical wire length of a [`CapabilityToken`] in bytes (`<= CREDENTIAL_MAX = 128`).
-pub const CAPABILITY_TOKEN_LEN: usize = 125;
+pub const CAPABILITY_TOKEN_LEN: usize = 93;
 
-/// Byte length of the signed header prefix (`token[0..61]`) preceding the 64-byte Ed25519 signature.
+/// Byte length of the authenticated header prefix (`token[0..61]`) preceding the 32-byte MAC.
 pub const CAPABILITY_TOKEN_HEADER_LEN: usize = 61;
 
-/// Normative capability token wire format version (`0x01`).
-pub const CAPABILITY_TOKEN_VERSION: u8 = 0x01;
+/// Byte length of the trailing BLAKE3 keyed MAC tag (`token[61..93]`).
+pub const CAPABILITY_TOKEN_MAC_LEN: usize = 32;
 
-/// Domain separation prefix for Ed25519 capability token signatures.
-const SIGNING_DOMAIN: &[u8; 17] = b"confluence-cap-v1";
+/// Normative capability token wire format version (`0x02`, symmetric BLAKE3 MAC).
+pub const CAPABILITY_TOKEN_VERSION: u8 = 0x02;
 
-/// Length of the stack-allocated signing transcript (`17 + 8 + 32 + 61 = 118` bytes).
-const TRANSCRIPT_LEN: usize = SIGNING_DOMAIN.len() + 8 + 32 + CAPABILITY_TOKEN_HEADER_LEN;
+/// Domain separation prefix for v2 symmetric capability token MAC transcripts.
+const MAC_DOMAIN: &[u8; 17] = b"confluence-cap-v2";
 
-/// BLAKE3 KDF context for deriving 8-byte issuer CA key identifiers.
-const ISSUER_KID_CONTEXT: &str = "confluence-cap-v1-issuer";
+/// Length of the stack-allocated MAC transcript (`17 + 8 + 32 + 61 = 118` bytes).
+const TRANSCRIPT_LEN: usize = MAC_DOMAIN.len() + 8 + 32 + CAPABILITY_TOKEN_HEADER_LEN;
+
+/// BLAKE3 KDF context for deriving 8-byte issuer key identifiers from the issuer root key.
+const ISSUER_KID_CONTEXT: &str = "confluence-cap-v2-issuer";
+
+/// BLAKE3 KDF context for deriving isolated 32-byte per-verifier symmetric MAC keys.
+const VERIFIER_KEY_CONTEXT: &str = "confluence-cap-v2-verifier";
 
 /// BLAKE3 KDF context for deriving 16-byte truncated target hashes.
 const TARGET_HASH_CONTEXT: &str = "confluence-cap-target-v1";
@@ -72,14 +78,24 @@ pub const DEFAULT_MAX_CRL_ENTRIES: usize = 65_536;
 // Normative Cryptographic Helpers
 // ---------------------------------------------------------------------------
 
-/// Derives the 8-byte issuer key identifier for an Ed25519 CA public key:
-/// `BLAKE3_derive_key("confluence-cap-v1-issuer", ca_pk)[0..8]`.
+/// Derives the 8-byte issuer key identifier for a 32-byte issuer root secret:
+/// `BLAKE3_derive_key("confluence-cap-v2-issuer", root_key)[0..8]`.
 #[must_use]
-pub fn derive_issuer_kid(ca_pk: &[u8; 32]) -> [u8; 8] {
-    let full = blake3::derive_key(ISSUER_KID_CONTEXT, ca_pk);
+pub fn derive_issuer_kid(root_key: &[u8; 32]) -> [u8; 8] {
+    let full = blake3::derive_key(ISSUER_KID_CONTEXT, root_key);
     let mut kid = [0u8; 8];
     kid.copy_from_slice(&full[0..8]);
     kid
+}
+
+/// Derives the isolated 32-byte per-verifier symmetric MAC key:
+/// `BLAKE3_derive_key("confluence-cap-v2-verifier", root_key || verifier_scope_kid)`.
+#[must_use]
+pub fn derive_verifier_key_bytes(root_key: &[u8; 32], verifier_scope_kid: ScopeKid) -> [u8; 32] {
+    let mut material = Zeroizing::new([0u8; 40]);
+    material[0..32].copy_from_slice(root_key);
+    material[32..40].copy_from_slice(verifier_scope_kid.as_bytes());
+    blake3::derive_key(VERIFIER_KEY_CONTEXT, &*material)
 }
 
 /// Computes the 16-byte truncated BLAKE3 target binding hash:
@@ -92,17 +108,81 @@ pub fn compute_target_hash(target_slice: &[u8]) -> [u8; 16] {
     out
 }
 
-fn build_signing_transcript(
+fn build_mac_transcript(
     verifier_scope_kid: ScopeKid,
     subject_peer: PublicKey,
     header: &[u8; CAPABILITY_TOKEN_HEADER_LEN],
 ) -> [u8; TRANSCRIPT_LEN] {
     let mut msg = [0u8; TRANSCRIPT_LEN];
-    msg[0..17].copy_from_slice(SIGNING_DOMAIN);
+    msg[0..17].copy_from_slice(MAC_DOMAIN);
     msg[17..25].copy_from_slice(verifier_scope_kid.as_bytes());
     msg[25..57].copy_from_slice(subject_peer.as_bytes());
     msg[57..118].copy_from_slice(header);
     msg
+}
+
+/// Scope-isolated 256-bit symmetric verification key provisioned to one verifier Trust Scope.
+///
+/// Derived from an offline [`TokenIssuer`] root key and bound exclusively to one verifier's
+/// [`ScopeKid`], so compromising one verifier never allows forging tokens for any other scope.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct VerifierKey {
+    #[zeroize(skip)]
+    issuer_kid: [u8; 8],
+    key: [u8; 32],
+}
+
+impl VerifierKey {
+    /// Constructs a [`VerifierKey`] from `(issuer_kid, key)`, rejecting all-zero keys.
+    pub fn from_parts(issuer_kid: [u8; 8], key: [u8; 32]) -> Result<Self, PolicyError> {
+        let mut owned = Zeroizing::new(key);
+        if bool::from(owned.ct_eq(&[0u8; 32])) {
+            return Err(PolicyError::InvalidToken(
+                "refusing all-zero symmetric verifier key".into(),
+            ));
+        }
+        let vk = Self {
+            issuer_kid,
+            key: *owned,
+        };
+        owned.zeroize();
+        Ok(vk)
+    }
+
+    /// Returns the 8-byte issuer key identifier.
+    #[must_use]
+    pub const fn issuer_kid(&self) -> [u8; 8] {
+        self.issuer_kid
+    }
+
+    /// Returns the raw 32-byte verifier MAC key.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    /// Constant-time comparison against `other`.
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(self.issuer_kid.ct_eq(&other.issuer_kid) & self.key.ct_eq(&other.key))
+    }
+}
+
+impl PartialEq for VerifierKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.ct_eq(other)
+    }
+}
+
+impl Eq for VerifierKey {}
+
+impl fmt::Debug for VerifierKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifierKey")
+            .field("issuer_kid", &self.issuer_kid)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,16 +334,16 @@ pub struct CapabilityClaims {
 /// Convenience alias for [`CapabilityClaims`].
 pub type VerifiedClaims = CapabilityClaims;
 
-/// Canonical 125-byte Ed25519 capability token fitting natively inside Confluence Setup & Renewal
-/// frames (`<= CREDENTIAL_MAX`).
+/// Canonical 93-byte symmetric BLAKE3 MAC capability token fitting natively inside Confluence
+/// Setup & Renewal frames (`<= CREDENTIAL_MAX`).
 ///
 /// Layout: `version(1) | flags(1) | prefix_len(1) | serial(8) | not_before(8) | expires_at(8) |
-/// target_hash(16) | role_id(4) | tenant_id(4) | qos_profile(2) | issuer_kid(8) | signature(64)`.
+/// target_hash(16) | role_id(4) | tenant_id(4) | qos_profile(2) | issuer_kid(8) | mac(32)`.
 ///
-/// Redacts its cryptographic signature in `Debug` and zeroizes sensitive bytes on drop.
+/// Redacts its cryptographic MAC in `Debug` and zeroizes sensitive bytes on drop.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct CapabilityToken {
-    /// Wire format version (must be [`CAPABILITY_TOKEN_VERSION`] = `0x01`).
+    /// Wire format version (must be [`CAPABILITY_TOKEN_VERSION`] = `0x02`).
     pub version: u8,
     /// Raw permission & target flags byte (validated via [`TokenFlags`]).
     flags_raw: u8,
@@ -283,10 +363,10 @@ pub struct CapabilityToken {
     pub tenant_id: u32,
     /// QoS tier profile selector.
     pub qos_profile: u16,
-    /// 8-byte issuer CA key identifier.
+    /// 8-byte issuer key identifier.
     pub issuer_kid: [u8; 8],
-    /// 64-byte Ed25519 signature over the implicit scope+peer+header transcript.
-    pub signature: [u8; 64],
+    /// 32-byte BLAKE3 keyed MAC over the implicit scope+peer+header transcript.
+    pub mac: [u8; CAPABILITY_TOKEN_MAC_LEN],
 }
 
 impl CapabilityToken {
@@ -328,23 +408,23 @@ impl CapabilityToken {
         hdr
     }
 
-    /// Encodes this token into its exact 125-byte canonical big-endian wire representation.
+    /// Encodes this token into its exact 93-byte canonical big-endian wire representation.
     #[must_use]
     pub fn encode(&self) -> [u8; CAPABILITY_TOKEN_LEN] {
         let mut out = [0u8; CAPABILITY_TOKEN_LEN];
         out[0..CAPABILITY_TOKEN_HEADER_LEN].copy_from_slice(&self.encode_header());
-        out[CAPABILITY_TOKEN_HEADER_LEN..CAPABILITY_TOKEN_LEN].copy_from_slice(&self.signature);
+        out[CAPABILITY_TOKEN_HEADER_LEN..CAPABILITY_TOKEN_LEN].copy_from_slice(&self.mac);
         out
     }
 
-    /// Decodes and structurally validates a 125-byte canonical capability token.
+    /// Decodes and structurally validates a 93-byte canonical capability token.
     ///
-    /// Structural decoding does NOT verify the Ed25519 signature, wall clock, or CRL; use
+    /// Structural decoding does NOT verify the BLAKE3 MAC, wall clock, or CRL; use
     /// [`CaAuthorizer`] to perform cryptographic and policy verification.
     pub fn decode(bytes: &[u8]) -> Result<Self, PolicyError> {
         if bytes.len() != CAPABILITY_TOKEN_LEN {
             return Err(PolicyError::InvalidToken(
-                "capability token must be exactly 125 bytes".into(),
+                "capability token must be exactly 93 bytes".into(),
             ));
         }
 
@@ -417,8 +497,8 @@ impl CapabilityToken {
         let mut issuer_kid = [0u8; 8];
         issuer_kid.copy_from_slice(&bytes[53..61]);
 
-        let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bytes[61..125]);
+        let mut mac = [0u8; CAPABILITY_TOKEN_MAC_LEN];
+        mac.copy_from_slice(&bytes[61..CAPABILITY_TOKEN_LEN]);
 
         Ok(Self {
             version,
@@ -432,11 +512,11 @@ impl CapabilityToken {
             tenant_id,
             qos_profile,
             issuer_kid,
-            signature,
+            mac,
         })
     }
 
-    /// Wraps this encoded 125-byte token into a Confluence Core [`Credential`].
+    /// Wraps this encoded 93-byte token into a Confluence Core [`Credential`].
     pub fn to_credential(&self) -> Result<Credential, PolicyError> {
         let raw = Zeroizing::new(self.encode());
         Credential::from_slice(&raw[..])
@@ -457,7 +537,7 @@ impl fmt::Debug for CapabilityToken {
             .field("tenant_id", &self.tenant_id)
             .field("qos_profile", &self.qos_profile)
             .field("issuer_kid", &self.issuer_kid)
-            .field("signature", &"[REDACTED]")
+            .field("mac", &"[REDACTED]")
             .finish()
     }
 }
@@ -652,47 +732,63 @@ impl<'a> TokenSpec<'a> {
     }
 }
 
-/// Out-of-core Ed25519 capability token signer wrapping a zeroizing [`SigningKey`].
+/// Out-of-core symmetric capability token issuer wrapping a zeroizing 256-bit root key.
 ///
+/// Derives an isolated [`VerifierKey`] for each verifier [`ScopeKid`] so verifier nodes only hold
+/// their own scope-specific key and cannot forge tokens targeting any other Trust Scope.
 /// Includes a built-in monotonic serial generator (`allocate_serial()` / `issue_next()`).
 pub struct TokenIssuer {
-    signing_key: SigningKey,
+    root_key: Zeroizing<[u8; 32]>,
     issuer_kid: [u8; 8],
     next_serial: AtomicU64,
 }
 
 impl TokenIssuer {
-    /// Generates a fresh random Ed25519 CA signing key from the OS CSPRNG.
+    /// Generates a fresh random non-zero 256-bit issuer root key from the OS CSPRNG.
     #[must_use]
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        Self::from_signing_key(signing_key)
-    }
-
-    /// Wraps an existing `ed25519_dalek::SigningKey`.
-    #[must_use]
-    pub fn from_signing_key(signing_key: SigningKey) -> Self {
-        let vk = signing_key.verifying_key();
-        let issuer_kid = derive_issuer_kid(vk.as_bytes());
-        Self {
-            signing_key,
-            issuer_kid,
-            next_serial: AtomicU64::new(1),
+        let mut root = [0u8; 32];
+        loop {
+            OsRng.fill_bytes(&mut root);
+            if !bool::from(root.ct_eq(&[0u8; 32])) {
+                let issuer_kid = derive_issuer_kid(&root);
+                return Self {
+                    root_key: Zeroizing::new(root),
+                    issuer_kid,
+                    next_serial: AtomicU64::new(1),
+                };
+            }
         }
     }
 
-    /// Constructs a `TokenIssuer` from a 32-byte raw Ed25519 seed, zeroizing the local copy.
-    #[must_use]
-    pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
-        let seed = Zeroizing::new(seed);
-        let signing_key = SigningKey::from_bytes(&seed);
-        Self::from_signing_key(signing_key)
+    /// Constructs a `TokenIssuer` from a 32-byte raw root secret, rejecting all-zero keys and
+    /// zeroizing the local copy.
+    pub fn from_root_bytes(seed: [u8; 32]) -> Result<Self, PolicyError> {
+        let mut owned = Zeroizing::new(seed);
+        if bool::from(owned.ct_eq(&[0u8; 32])) {
+            return Err(PolicyError::InvalidConfig(
+                "refusing all-zero issuer root key".into(),
+            ));
+        }
+        let issuer_kid = derive_issuer_kid(&owned);
+        let root_key = Zeroizing::new(*owned);
+        owned.zeroize();
+        Ok(Self {
+            root_key,
+            issuer_kid,
+            next_serial: AtomicU64::new(1),
+        })
     }
 
-    /// Returns the CA's Ed25519 verifying key (safe to publish to verifiers).
+    /// Derives the isolated [`VerifierKey`] provisioned to the verifier identified by
+    /// `verifier_scope_kid`.
     #[must_use]
-    pub fn verifying_key(&self) -> VerifyingKey {
-        self.signing_key.verifying_key()
+    pub fn derive_verifier_key(&self, verifier_scope_kid: ScopeKid) -> VerifierKey {
+        let key = derive_verifier_key_bytes(&self.root_key, verifier_scope_kid);
+        VerifierKey {
+            issuer_kid: self.issuer_kid,
+            key,
+        }
     }
 
     /// Returns the derived 8-byte issuer key identifier.
@@ -711,7 +807,7 @@ impl TokenIssuer {
         }
     }
 
-    /// Signs and returns a canonical 125-byte [`CapabilityToken`] matching `spec`.
+    /// Mints and authenticates a canonical 93-byte [`CapabilityToken`] matching `spec`.
     pub fn issue(&self, spec: &TokenSpec<'_>) -> Result<CapabilityToken, PolicyError> {
         if spec.expires_at <= spec.not_before {
             return Err(PolicyError::InvalidToken(
@@ -782,14 +878,14 @@ impl TokenIssuer {
             tenant_id: spec.tenant_id,
             qos_profile: spec.qos_profile,
             issuer_kid: self.issuer_kid,
-            signature: [0u8; 64],
+            mac: [0u8; CAPABILITY_TOKEN_MAC_LEN],
         };
 
         let header = token.encode_header();
         let transcript =
-            build_signing_transcript(spec.verifier_scope_kid, spec.subject_peer, &header);
-        let sig = self.signing_key.sign(&transcript);
-        token.signature = sig.to_bytes();
+            build_mac_transcript(spec.verifier_scope_kid, spec.subject_peer, &header);
+        let verifier_key = self.derive_verifier_key(spec.verifier_scope_kid);
+        token.mac = *blake3::keyed_hash(verifier_key.as_bytes(), &transcript).as_bytes();
 
         Ok(token)
     }
@@ -800,7 +896,7 @@ impl TokenIssuer {
         self.issue(&spec)
     }
 
-    /// Signs a [`CapabilityToken`] and encodes it directly into a Confluence Core [`Credential`].
+    /// Mints a [`CapabilityToken`] and encodes it directly into a Confluence Core [`Credential`].
     pub fn issue_credential(&self, spec: &TokenSpec<'_>) -> Result<Credential, PolicyError> {
         self.issue(spec)?.to_credential()
     }
@@ -810,13 +906,13 @@ impl fmt::Debug for TokenIssuer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenIssuer")
             .field("issuer_kid", &self.issuer_kid)
-            .field("signing_key", &"[REDACTED]")
+            .field("root_key", &"[REDACTED]")
             .finish()
     }
 }
 
 // ---------------------------------------------------------------------------
-// CaAuthorizer (Strict Verifier + Multi-CA Rotation + CRL + Live Revocations)
+// CaAuthorizer (Symmetric Per-Verifier MAC + Multi-Issuer Rotation + CRL + Live Revocations)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,18 +924,20 @@ enum CrlWatermark {
 }
 
 struct CaState {
-    issuers: HashMap<[u8; 8], VerifyingKey>,
+    issuers: HashMap<[u8; 8], VerifierKey>,
     revoked_issuers: HashSet<[u8; 8]>,
     peer_crl: HashMap<PublicKey, CrlWatermark>,
 }
 
-/// Fail-closed Ed25519 capability token [`Authorizer`] bound to a specific `(scope_pk, scope_kid)`.
+/// Fail-closed symmetric BLAKE3 MAC capability token [`Authorizer`] bound to a specific
+/// `(scope_pk, scope_kid)`.
 ///
 /// Enforces:
-/// - Canonical 125-byte decoding & fail-closed 6-flag / `prefix_len` validation,
-/// - Strict canonical Ed25519 verification via [`VerifyingKey::verify_strict`],
+/// - Canonical 93-byte decoding & fail-closed 6-flag / `prefix_len` validation,
+/// - Constant-time per-verifier 256-bit BLAKE3 keyed MAC verification over the implicit
+///   `scope_kid + subject_peer + header` transcript,
 /// - `not_before`, `expires_at`, `max_token_ttl`, and `clock_skew` against injected [`WallClock`],
-/// - Multi-CA key rotation keyed by `issuer_kid` and revoked `issuer_kid` blocklist,
+/// - Multi-issuer key rotation keyed by `issuer_kid` and revoked `issuer_kid` blocklist,
 /// - Monotonic per-peer `serial` high-watermark CRL (rejecting `serial <= watermark`),
 /// - Live [`Revocation`] broadcasting via `revocation_channel(1024)` (compatible with
 ///   [`confluence_core::ScopeInstance::add_revocation_stream`]), and
@@ -892,8 +990,8 @@ impl CaAuthorizer {
         Self::new(scope_public_key, scope_public_key.scope_kid(), wall_clock)
     }
 
-    /// Pins a trusted CA Ed25519 verifying key during builder setup.
-    pub fn with_issuer(self, key: VerifyingKey) -> Result<Self, PolicyError> {
+    /// Pins a trusted per-verifier symmetric [`VerifierKey`] during builder setup.
+    pub fn with_issuer(self, key: VerifierKey) -> Result<Self, PolicyError> {
         self.add_issuer(key)?;
         Ok(self)
     }
@@ -959,17 +1057,17 @@ impl CaAuthorizer {
         self.scope_kid
     }
 
-    /// Pins a trusted CA Ed25519 verifying key at runtime (supports zero-downtime key rotation),
-    /// returning its derived 8-byte `issuer_kid`.
+    /// Pins a trusted per-verifier symmetric [`VerifierKey`] at runtime (supports zero-downtime
+    /// issuer rotation), returning its 8-byte `issuer_kid`.
     ///
-    /// Rejects small-order/weak verifying keys and previously revoked `issuer_kid`s.
-    pub fn add_issuer(&self, key: VerifyingKey) -> Result<[u8; 8], PolicyError> {
-        if key.is_weak() {
+    /// Rejects all-zero keys and previously revoked `issuer_kid`s.
+    pub fn add_issuer(&self, key: VerifierKey) -> Result<[u8; 8], PolicyError> {
+        if bool::from(key.as_bytes().ct_eq(&[0u8; 32])) {
             return Err(PolicyError::InvalidToken(
-                "refusing small-order Ed25519 CA verifying key".into(),
+                "refusing all-zero symmetric verifier key".into(),
             ));
         }
-        let kid = derive_issuer_kid(key.as_bytes());
+        let kid = key.issuer_kid();
         let mut st = self.state.write();
         if st.revoked_issuers.contains(&kid) {
             return Err(PolicyError::InvalidConfig(
@@ -1102,7 +1200,7 @@ impl CaAuthorizer {
         Ok(granted_ttl)
     }
 
-    /// Synchronously verifies a raw 125-byte capability token for `(peer, target)` and returns its
+    /// Synchronously verifies a raw 93-byte capability token for `(peer, target)` and returns its
     /// [`CapabilityClaims`] and granted lease TTL on success.
     pub fn verify_token(
         &self,
@@ -1110,7 +1208,7 @@ impl CaAuthorizer {
         target: TargetRef<'_>,
         raw: &[u8],
     ) -> Result<(CapabilityClaims, Duration), AuthDenied> {
-        // 1. Structural & wire-format checks (125 B, version 0x01, 6 flags, prefix_len, exp > nbf).
+        // 1. Structural & wire-format checks (93 B, version 0x02, 6 flags, prefix_len, exp > nbf).
         let token = CapabilityToken::decode(raw).map_err(|_| AuthDenied::Denied)?;
         let flags = token.flags();
 
@@ -1168,21 +1266,22 @@ impl CaAuthorizer {
             }
         }
 
-        // 5. Fast pre-verification wall-clock check before Ed25519 signature verification.
+        // 5. Fast pre-verification wall-clock check before MAC verification.
         let _ = self.check_wall_clock(token.not_before, token.expires_at)?;
 
         // 6. Issuer lookup, issuer revocation, and monotonic per-peer CRL check.
-        let verifying_key = {
+        let verifier_key = {
             let st = self.state.read();
 
             if st.revoked_issuers.contains(&token.issuer_kid) {
                 return Err(AuthDenied::Denied);
             }
 
-            let vk = *st
+            let vk = st
                 .issuers
                 .get(&token.issuer_kid)
-                .ok_or(AuthDenied::Denied)?;
+                .ok_or(AuthDenied::Denied)?
+                .clone();
 
             if let Some(floor) = st.peer_crl.get(&peer) {
                 match *floor {
@@ -1197,14 +1296,14 @@ impl CaAuthorizer {
             vk
         };
 
-        // 7. Strict canonical Ed25519 signature verification over implicit scope+peer+header transcript.
+        // 7. Constant-time BLAKE3 keyed MAC verification over implicit scope+peer+header transcript.
         let mut header = [0u8; CAPABILITY_TOKEN_HEADER_LEN];
         header.copy_from_slice(&raw[0..CAPABILITY_TOKEN_HEADER_LEN]);
-        let transcript = build_signing_transcript(self.scope_kid, peer, &header);
-        let signature = Signature::from_bytes(&token.signature);
-        verifying_key
-            .verify_strict(&transcript, &signature)
-            .map_err(|_| AuthDenied::Denied)?;
+        let transcript = build_mac_transcript(self.scope_kid, peer, &header);
+        let expected_mac = blake3::keyed_hash(verifier_key.as_bytes(), &transcript);
+        if !bool::from(expected_mac.as_bytes().ct_eq(&token.mac)) {
+            return Err(AuthDenied::Denied);
+        }
 
         // 8. Authoritative post-verification wall-clock recheck and remaining TTL calculation.
         let granted_ttl = self.check_wall_clock(token.not_before, token.expires_at)?;

@@ -1,4 +1,4 @@
-//! Normative v1 `Noise_IK` handshake, `HopKey`, and `SessionKeys` (Spec §4.4–4.5).
+//! Normative v2 `Noise_IKpsk1` handshake, `HopKey`, and `SessionKeys` (Spec §4.4–4.5).
 
 use core::fmt;
 
@@ -14,14 +14,18 @@ use crate::constants::{
     SETUP_FRESHNESS_WINDOW_MS,
 };
 use crate::crypto::cipher::ControlCipher;
-use crate::crypto::identity::{ScopeKeypair, compute_mac1, compute_mac2, derive_scope_kid};
+use crate::crypto::identity::{
+    PresharedKey, ScopeKeypair, compute_mac1, compute_mac2, derive_scope_kid,
+};
 use crate::crypto::replay::SetupReplay;
 use crate::error::CoreError;
 use crate::runtime::MonotonicTime;
+use crate::seam::auth::PskProvider;
 use crate::types::PublicKey;
 
-const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE3+confluence-v1";
+const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_IKpsk1_25519_ChaChaPoly_BLAKE3+confluence-v2";
 const LABEL_CHAINING_KEY: &[u8] = b"chaining key";
+const LABEL_PSK_HASH: &[u8] = b"psk hash";
 const LABEL_CIPHER_KEY: &[u8] = b"cipher key";
 const LABEL_HOP_CONTROL: &[u8] = b"confluence-v1 hop control";
 const LABEL_INIT_TO_RESP: &[u8] = b"initiator to responder";
@@ -90,6 +94,22 @@ impl NoiseState {
         let prk = Zeroizing::new(*blake3::keyed_hash(&self.ck, &*dh).as_bytes());
         self.ck = *blake3::keyed_hash(&prk, LABEL_CHAINING_KEY).as_bytes();
         self.k = *blake3::keyed_hash(&prk, LABEL_CIPHER_KEY).as_bytes();
+        self.n = 0;
+        Ok(())
+    }
+
+    /// Mixes a 256-bit pairwise [`PresharedKey`] via Noise `MixKeyAndHash` (3-output BLAKE3 KDF),
+    /// rejecting all-zero keys in constant time.
+    fn mix_key_and_hash(&mut self, psk: &PresharedKey) -> Result<(), CoreError> {
+        let raw = psk.as_bytes();
+        if bool::from(raw.ct_eq(&[0u8; 32])) {
+            return Err(CoreError::Authentication);
+        }
+        let prk = Zeroizing::new(*blake3::keyed_hash(&self.ck, raw).as_bytes());
+        self.ck = *blake3::keyed_hash(&prk, LABEL_CHAINING_KEY).as_bytes();
+        let temp_h = Zeroizing::new(*blake3::keyed_hash(&prk, LABEL_PSK_HASH).as_bytes());
+        self.k = *blake3::keyed_hash(&prk, LABEL_CIPHER_KEY).as_bytes();
+        self.mix_hash(&*temp_h);
         self.n = 0;
         Ok(())
     }
@@ -297,12 +317,14 @@ pub struct Initiator {
 }
 
 impl Initiator {
-    /// Builds Noise_IK Message 1 for `target_pk` bound to `tail_aad` and optional flood `cookie`.
+    /// Builds `Noise_IKpsk1` Message 1 for `target_pk` bound to `psk`, `tail_aad`, and optional
+    /// flood `cookie`.
     ///
     /// Output length is `120 + plaintext.len()` (or `136 + plaintext.len()` if `cookie` is `Some`).
     pub fn build_message1(
         local: &ScopeKeypair,
         target_pk: PublicKey,
+        psk: &PresharedKey,
         tail_aad: &[u8; 32],
         plaintext: &[u8],
         cookie: Option<&[u8; COOKIE_LEN]>,
@@ -319,6 +341,7 @@ impl Initiator {
         let tag_s = state.encrypt_into(local.public_key().as_bytes(), &mut enc_s)?;
 
         state.mix_key(local.diffie_hellman_raw(target_pk.as_bytes()))?;
+        state.mix_key_and_hash(psk)?;
 
         let mut enc_p = vec![0u8; plaintext.len()];
         let tag_p = state.encrypt_into(plaintext, &mut enc_p)?;
@@ -421,12 +444,14 @@ pub struct Responder {
 
 impl Responder {
     /// Phase 1: Verifies `mac1`, checks replay without inserting (`insert = false`),
-    /// decrypts Message 1, and enforces the `±30_000 ms` wall-clock freshness window.
+    /// decrypts Message 1 using the pairwise [`PresharedKey`] resolved from `psk_provider`,
+    /// and enforces the `±30_000 ms` wall-clock freshness window.
     ///
     /// Invalid `mac1` returns [`CoreError::BadMac`] with **zero heap allocations** and
-    /// **zero X25519 DH operations**.
+    /// **zero X25519 DH operations**. Missing or mismatched PSKs return [`CoreError::Authentication`].
     pub fn authenticate(
         local: &ScopeKeypair,
+        psk_provider: &dyn PskProvider,
         replay: &SetupReplay,
         base_segment: &[u8],
         tail_aad: &[u8; 32],
@@ -455,7 +480,13 @@ impl Responder {
         let mut s_i = [0u8; 32];
         state.decrypt_into(&base_segment[40..72], &tag_s, &mut s_i)?;
 
+        let peer_static = PublicKey::from_bytes(s_i);
         state.mix_key(local.diffie_hellman_raw(&s_i))?;
+
+        let psk = psk_provider
+            .psk_for(&peer_static)
+            .ok_or(CoreError::Authentication)?;
+        state.mix_key_and_hash(&psk)?;
 
         let ct_end = base_segment.len() - 32;
         let pt_len = ct_end - 88;
@@ -478,7 +509,7 @@ impl Responder {
         let hop_key = state.derive_hop_key();
         let responder = Self {
             state,
-            peer_static: PublicKey::from_bytes(s_i),
+            peer_static,
             peer_ephemeral: e_i,
             hop_key,
             ts_ms,
@@ -554,6 +585,7 @@ impl Responder {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::seam::auth::{NoPsk, PskStore};
 
     fn sample_pt(ts_ms: u64) -> Vec<u8> {
         let mut pt = Vec::new();
@@ -565,29 +597,80 @@ mod tests {
     }
 
     #[test]
-    fn noise_ik_roundtrip_asymmetric_keys_and_aad_binding() {
+    fn noise_ikpsk1_roundtrip_asymmetric_keys_and_aad_binding() {
         let origin = ScopeKeypair::generate();
         let dest = ScopeKeypair::generate();
+        let psk = PresharedKey::generate();
+        let dest_psks = PskStore::new().with_pair(origin.public_key(), psk.clone());
         let replay = SetupReplay::new(MonotonicTime::ZERO);
         let aad = *blake3::hash(b"prefix||tail").as_bytes();
         let now_wall = 1_700_000_000_000u64;
         let pt = sample_pt(now_wall);
 
         let (init, seg) =
-            Initiator::build_message1(&origin, dest.public_key(), &aad, &pt, None).unwrap();
+            Initiator::build_message1(&origin, dest.public_key(), &psk, &aad, &pt, None).unwrap();
         assert_eq!(seg.len(), SEGMENT_OVERHEAD + pt.len());
+
+        // Missing PSK fails closed with Authentication.
+        assert!(matches!(
+            Responder::authenticate(
+                &dest,
+                &NoPsk,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                now_wall
+            ),
+            Err(CoreError::Authentication)
+        ));
+
+        // 1-bit flipped PSK fails with Authentication.
+        let mut bad_psk_bytes = *psk.as_bytes();
+        bad_psk_bytes[0] ^= 0x01;
+        let bad_psks = PskStore::new().with_pair(
+            origin.public_key(),
+            PresharedKey::from_bytes(bad_psk_bytes).unwrap(),
+        );
+        assert!(matches!(
+            Responder::authenticate(
+                &dest,
+                &bad_psks,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                now_wall
+            ),
+            Err(CoreError::Authentication)
+        ));
 
         // Flip 1 bit of AAD -> MUST fail with Authentication.
         let mut bad_aad = aad;
         bad_aad[0] ^= 0x01;
         assert!(matches!(
-            Responder::authenticate(&dest, &replay, &seg, &bad_aad, MonotonicTime::ZERO, now_wall),
+            Responder::authenticate(
+                &dest,
+                &dest_psks,
+                &replay,
+                &seg,
+                &bad_aad,
+                MonotonicTime::ZERO,
+                now_wall
+            ),
             Err(CoreError::Authentication)
         ));
 
-        let (mut resp, dec_pt) =
-            Responder::authenticate(&dest, &replay, &seg, &aad, MonotonicTime::ZERO, now_wall)
-                .unwrap();
+        let (mut resp, dec_pt) = Responder::authenticate(
+            &dest,
+            &dest_psks,
+            &replay,
+            &seg,
+            &aad,
+            MonotonicTime::ZERO,
+            now_wall,
+        )
+        .unwrap();
         assert_eq!(&*dec_pt, &pt);
         assert_eq!(resp.peer_static(), origin.public_key());
         resp.commit(&replay, MonotonicTime::ZERO, now_wall).unwrap();
@@ -605,22 +688,29 @@ mod tests {
         let mut ack = resp_hk.seal_setup_hop_ack(1200, 30_000);
         assert_eq!(init_hk.open_setup_hop_ack(&ack), Ok((1200, 30_000)));
         ack[0] ^= 0x80;
-        assert_eq!(init_hk.open_setup_hop_ack(&ack), Err(CoreError::Authentication));
+        assert_eq!(
+            init_hk.open_setup_hop_ack(&ack),
+            Err(CoreError::Authentication)
+        );
 
         let mut err = resp_hk.seal_setup_error(1, 1152);
         assert_eq!(init_hk.open_setup_error(&err), Ok((1, 1152)));
         err[10] ^= 0x01;
-        assert_eq!(init_hk.open_setup_error(&err), Err(CoreError::Authentication));
+        assert_eq!(
+            init_hk.open_setup_error(&err),
+            Err(CoreError::Authentication)
+        );
     }
 
     #[test]
     fn all_zero_dh_output_is_rejected() {
         let origin = ScopeKeypair::generate();
+        let psk = PresharedKey::generate();
         let low_order_pk = PublicKey::from_bytes([0u8; 32]);
         let aad = [0u8; 32];
         let pt = sample_pt(1_700_000_000_000);
         assert!(matches!(
-            Initiator::build_message1(&origin, low_order_pk, &aad, &pt, None),
+            Initiator::build_message1(&origin, low_order_pk, &psk, &aad, &pt, None),
             Err(CoreError::Authentication)
         ));
     }
@@ -629,29 +719,63 @@ mod tests {
     fn freshness_boundary_exact_30000_ms() {
         let origin = ScopeKeypair::generate();
         let dest = ScopeKeypair::generate();
+        let psk = PresharedKey::generate();
+        let dest_psks = PskStore::new().with_pair(origin.public_key(), psk.clone());
         let replay = SetupReplay::new(MonotonicTime::ZERO);
         let aad = [7u8; 32];
         let ts = 1_700_000_000_000u64;
         let pt = sample_pt(ts);
         let (_init, seg) =
-            Initiator::build_message1(&origin, dest.public_key(), &aad, &pt, None).unwrap();
+            Initiator::build_message1(&origin, dest.public_key(), &psk, &aad, &pt, None).unwrap();
 
         // Exactly ±30_000 ms is accepted.
         assert!(
-            Responder::authenticate(&dest, &replay, &seg, &aad, MonotonicTime::ZERO, ts + 30_000)
-                .is_ok()
+            Responder::authenticate(
+                &dest,
+                &dest_psks,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                ts + 30_000
+            )
+            .is_ok()
         );
         assert!(
-            Responder::authenticate(&dest, &replay, &seg, &aad, MonotonicTime::ZERO, ts - 30_000)
-                .is_ok()
+            Responder::authenticate(
+                &dest,
+                &dest_psks,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                ts - 30_000
+            )
+            .is_ok()
         );
         // 30_001 ms fails with ClockSkew.
         assert!(matches!(
-            Responder::authenticate(&dest, &replay, &seg, &aad, MonotonicTime::ZERO, ts + 30_001),
+            Responder::authenticate(
+                &dest,
+                &dest_psks,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                ts + 30_001
+            ),
             Err(CoreError::ClockSkew)
         ));
         assert!(matches!(
-            Responder::authenticate(&dest, &replay, &seg, &aad, MonotonicTime::ZERO, ts - 30_001),
+            Responder::authenticate(
+                &dest,
+                &dest_psks,
+                &replay,
+                &seg,
+                &aad,
+                MonotonicTime::ZERO,
+                ts - 30_001
+            ),
             Err(CoreError::ClockSkew)
         ));
     }
